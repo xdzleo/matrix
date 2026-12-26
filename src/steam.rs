@@ -85,44 +85,40 @@ pub fn cover_url(appid: u32) -> String {
 pub fn normalize(name: &str) -> String {
     let lower = name.to_lowercase();
 
-    // Ano de lançamento entre parênteses: "(2019)".
-    let mut out = String::with_capacity(lower.len());
-    let bytes: Vec<char> = lower.chars().collect();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == '('
-            && i + 5 < bytes.len()
-            && bytes[i + 1..i + 5].iter().all(|c| c.is_ascii_digit())
-            && bytes[i + 5] == ')'
-        {
-            i += 6;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
+    /* CADA PASSO SÓ QUANDO HÁ O QUE FAZER. O nome passa por aqui aos milhares (o catálogo, os
+     * instalados, as capas), e quase nenhum tem ano, edição ou apóstrofo: cada passo que não ia
+     * achar nada ainda copiava o nome inteiro. */
+    // Ano de lançamento entre parênteses: "(2019)". São bytes ASCII: o corte nunca cai no meio
+    // de uma letra.
+    let mut out = lower;
+    let mut de = 0;
+    while let Some(at) = out[de..].find('(').map(|n| de + n) {
+        let ano = out.as_bytes().get(at + 1..at + 6).is_some_and(|b| b[..4].iter().all(u8::is_ascii_digit) && b[4] == b')');
+        if ano { out.replace_range(at..at + 6, ""); de = at; } else { de = at + 1; }
     }
 
-    // Nome de edição especial. A lista é a do Hydra.
+    // Nome de edição especial. A lista é a do Hydra. Só quando seguido de "edition": "Premium"
+    // sozinho pode ser parte do nome de verdade, e "Premium Edition" nunca é.
     const EDITIONS: [&str; 13] = [
-        "goty",
-        "deluxe",
-        "standard",
-        "ultimate",
-        "definitive",
-        "enhanced",
-        "collector's",
-        "collectors",
-        "premium",
-        "digital",
-        "limited",
-        "game of the year",
-        "reloaded",
+        "goty edition",
+        "deluxe edition",
+        "standard edition",
+        "ultimate edition",
+        "definitive edition",
+        "enhanced edition",
+        "collector's edition",
+        "collectors edition",
+        "premium edition",
+        "digital edition",
+        "limited edition",
+        "game of the year edition",
+        "reloaded edition",
     ];
-    for edition in EDITIONS {
-        // Só quando seguido de "edition": "Premium" sozinho pode ser parte do
-        // nome de verdade, e "Premium Edition" nunca é.
-        let needle = format!("{edition} edition");
-        while let Some(at) = out.find(&needle) {
+    for needle in EDITIONS {
+        if !out.contains(" edition") {
+            break;
+        }
+        while let Some(at) = out.find(needle) {
             out.replace_range(at..at + needle.len(), "");
         }
     }
@@ -140,8 +136,10 @@ pub fn normalize(name: &str) -> String {
         out.replace_range(before.len() - 4..at + " edition".len(), "");
     }
 
-    out = out.replace("director's cut", "");
-    out = out.replace("friend's pass", "");
+    if out.contains('\'') {
+        out = out.replace("director's cut", "");
+        out = out.replace("friend's pass", "");
+    }
 
     // Sublinhado, ponto e espaço rígido viram espaço; o resto que não é letra,
     // dígito ou espaço some.
@@ -163,7 +161,14 @@ pub fn normalize(name: &str) -> String {
     }
 
     // Espaços duplicados.
-    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut junto = String::with_capacity(cleaned.len());
+    for palavra in cleaned.split_whitespace() {
+        if !junto.is_empty() {
+            junto.push(' ');
+        }
+        junto.push_str(palavra);
+    }
+    junto
 }
 
 /// Letra acentuada para a letra base. Cobre latim, que é o que aparece.
@@ -785,6 +790,118 @@ impl Index {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A de antes, inteira, para comparar.
+    fn normalize_de_antes(name: &str) -> String {
+        let lower = name.to_lowercase();
+
+        // Ano de lançamento entre parênteses: "(2019)".
+        let mut out = String::with_capacity(lower.len());
+        let bytes: Vec<char> = lower.chars().collect();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == '('
+                && i + 5 < bytes.len()
+                && bytes[i + 1..i + 5].iter().all(|c| c.is_ascii_digit())
+                && bytes[i + 5] == ')'
+            {
+                i += 6;
+                continue;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+
+        // Nome de edição especial. A lista é a do Hydra.
+        const EDITIONS: [&str; 13] = [
+            "goty",
+            "deluxe",
+            "standard",
+            "ultimate",
+            "definitive",
+            "enhanced",
+            "collector's",
+            "collectors",
+            "premium",
+            "digital",
+            "limited",
+            "game of the year",
+            "reloaded",
+        ];
+        for edition in EDITIONS {
+            // Só quando seguido de "edition": "Premium" sozinho pode ser parte do
+            // nome de verdade, e "Premium Edition" nunca é.
+            let needle = format!("{edition} edition");
+            while let Some(at) = out.find(&needle) {
+                out.replace_range(at..at + needle.len(), "");
+            }
+        }
+        // "1998 Edition", "2016 Edition" — ano seguido de edição.
+        /* POR CARACTERE, NÃO POR BYTE: um nome com acento antes de " edition"
+         * ("Pokémon … Edition", "Über … Edition") cortava um `ü` ao meio e o
+         * programa caía — com `panic = "abort"`, o app inteiro. Os quatro últimos
+         * caracteres só podem ser um ano se forem dígitos ASCII, que têm um byte. */
+        while let Some(at) = out.find(" edition") {
+            let before = out[..at].trim_end();
+            let is_year = before.chars().rev().take(4).filter(|c| c.is_ascii_digit()).count() == 4;
+            if !is_year {
+                break;
+            }
+            out.replace_range(before.len() - 4..at + " edition".len(), "");
+        }
+
+        out = out.replace("director's cut", "");
+        out = out.replace("friend's pass", "");
+
+        // Sublinhado, ponto e espaço rígido viram espaço; o resto que não é letra,
+        // dígito ou espaço some.
+        let mut cleaned = String::with_capacity(out.len());
+        for ch in out.chars() {
+            if ch == '_' || ch == '.' || ch == '\u{a0}' {
+                cleaned.push(' ');
+            } else if ch.is_ascii_alphanumeric() || ch == ' ' {
+                cleaned.push(ch);
+            } else if matches!(ch, '\u{2019}' | '\u{2018}' | '\u{b4}' | '\u{2bc}') {
+                // Apóstrofo curvo some como o reto. Virar espaço fazia "Widower's Sky"
+                // da fonte, com o curvo, não casar com o da Steam.
+            } else if !ch.is_ascii() {
+                // Acentuado vira a letra sem acento quando é fácil, e some quando
+                // não é. Nome de jogo com acento é raro e a Steam costuma publicar
+                // sem.
+                cleaned.push(fold(ch));
+            }
+        }
+
+        // Espaços duplicados.
+        cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// O nome limpo é o mesmo de antes, letra por letra: nos casos de cada passo e em milhares
+    /// de misturas deles.
+    #[test]
+    fn o_nome_limpo_e_o_mesmo_de_antes() {
+        let partes = ["Hades", "(2019)", "((2019)", "(2019", "(20193)", "(１９９９)", " ", "  ", "GOTY Edition", "Deluxe Edition", "Premium", "Edition", " edition", "1998 Edition", "998 edition",
+            "Collector's Edition", "Collectors Edition", "Game of the Year Edition", "Director's Cut", "Friend's Pass", "'", "’", "Pokémon", "Über", "ÇA", "日本語", "İ", "ß", "_", ".", "\u{a0}",
+            "deluxe deluxe edition edition", "II", "™", "-", ":", "(1998) Edition", "2016(2017) edition", "goty (2019)edition"];
+        let mut n = 0x9E37_79B9u32;
+        let mut sorte = |ate: usize| { n ^= n << 13; n ^= n >> 17; n ^= n << 5; n as usize % ate };
+        for p in partes { assert_eq!(normalize(p), normalize_de_antes(p), "{p:?}"); }
+        for _ in 0..60_000 {
+            let mut nome = String::new();
+            for _ in 0..1 + sorte(6) { nome.push_str(partes[sorte(partes.len())]); if sorte(3) != 0 { nome.push(' '); } }
+            assert_eq!(normalize(&nome), normalize_de_antes(&nome), "{nome:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "medição"]
+    fn medida_do_nome_limpo() {
+        let nomes = ["Hades", "Red Dead Redemption 2", "The Witcher 3: Wild Hunt - Game of the Year Edition", "Marvel's Spider-Man Remastered", "Balatro", "Pokémon Legends", "ELDEN RING NIGHTREIGN", "Forza Horizon 5"];
+        for rodada in 0..5 {
+            let mede = |f: fn(&str) -> String| { let t = std::time::Instant::now(); for _ in 0..20_000 { for n in nomes { std::hint::black_box(f(std::hint::black_box(n))); } } t.elapsed().as_nanos() as f64 / (20_000 * nomes.len()) as f64 };
+            println!("rodada {rodada}: antes {:.0} ns, agora {:.0} ns por nome", mede(normalize_de_antes), mede(normalize));
+        }
+    }
 
     /// Títulos reais do catálogo que ficavam sem capa (auditoria de 2026-11-08).
     #[test]
