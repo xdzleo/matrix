@@ -646,6 +646,14 @@ fn guia(queue: &EventQueue, at: u64, fonte: u8) {
     queue.push(InputEvent::new(Kind::Guide, at));
 }
 
+const GUIA_PROCURA: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Sem nenhum controle no XInput não há guia para ler: a vigia só volta na próxima procura, em
+/// vez de acordar 125 vezes por segundo para não fazer nada.
+fn espera_do_guia(ligado: &[bool; 4]) -> std::time::Duration {
+    if ligado.contains(&true) { std::time::Duration::from_millis(8) } else { GUIA_PROCURA }
+}
+
 /// A vigia do guia pelo XInput. Só o botão do guia: o resto do controle continua com a
 /// leitura principal. Parada quando há controle bloqueado (de outra tela): o XInput não
 /// sabe qual aparelho é qual e obedeceria ao guia de todos.
@@ -667,11 +675,11 @@ unsafe fn vigiar_guia(queue: &EventQueue, stop: &AtomicBool) {
     }
     let mut segurado: [Segurado; 4] = Default::default();
     let mut ligado = [false; 4];
-    let mut volta = 0u32;
+    let mut procurado: Option<std::time::Instant> = None;
     while !stop.load(Ordering::Acquire) {
         // Controle desligado é conferido uma vez por segundo; ligado, a cada 8 ms.
-        let procurar = volta % 125 == 0;
-        volta = volta.wrapping_add(1);
+        let procurar = procurado.is_none_or(|t| t.elapsed() >= GUIA_PROCURA);
+        if procurar { procurado = Some(std::time::Instant::now()); }
         let bloqueado = ALGUM_BLOQUEADO.load(Ordering::Acquire);
         for slot in 0..4usize {
             if !ligado[slot] && !procurar {
@@ -683,7 +691,7 @@ unsafe fn vigiar_guia(queue: &EventQueue, stop: &AtomicBool) {
             // O toque sai do `Segurado`, ao soltar.
             segurado[slot].update(down && !bloqueado, qpc(), queue, FONTE_VIGIA);
         }
-        std::thread::sleep(std::time::Duration::from_millis(8));
+        std::thread::sleep(espera_do_guia(&ligado));
     }
 }
 
@@ -1685,6 +1693,16 @@ mod tests {
 
     fn event(kind: Kind) -> InputEvent {
         InputEvent::new(kind, 0)
+    }
+
+    #[test]
+    fn a_vigia_do_guia_so_corre_com_controle() {
+        assert_eq!(espera_do_guia(&[false; 4]), GUIA_PROCURA);
+        for slot in 0..4 {
+            let mut ligado = [false; 4];
+            ligado[slot] = true;
+            assert_eq!(espera_do_guia(&ligado).as_millis(), 8);
+        }
     }
 
     #[test]
