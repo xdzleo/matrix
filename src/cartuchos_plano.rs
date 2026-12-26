@@ -216,6 +216,16 @@ fn pacote(id: &str) -> String { format!("m{id}") }
 /// Onde o Matrix diz ao plugin o que já foi obtido.
 pub fn obtidas(raiz: &Path, id: &str) -> PathBuf { pasta_do_jogo(raiz, id).join("obtidas.json") }
 
+/// Do que o plano depende e que muda sem o Matrix saber: os atalhos e as imagens de cada conta, e
+/// os arquivos do plugin. Igual à de antes, o plano sairia igual.
+pub fn marca(steam: &Path) -> Vec<(PathBuf, Option<SystemTime>)> {
+    let dados = plugin::pasta_dos_dados(steam);
+    let das_contas = crate::atalhos::contas(steam).into_iter().flat_map(|c| [c.join("shortcuts.vdf"), c.join("grid")]);
+    let do_plugin = ["library_metadata.json", "steam_store.json", "game_choices.json", "pack_choices.json"].map(|n| dados.join(n));
+    das_contas.chain(do_plugin).chain([plugin::pasta_do_plugin(steam).join("plugin.json")])
+        .map(|p| { let m = std::fs::metadata(&p).and_then(|m| m.modified()).ok(); (p, m) }).collect()
+}
+
 /// O que falta gravar para a Steam ficar com estes jogos. Sem jogos, desfaz tudo.
 ///
 /// `desligar`: a opção está saindo, então até a lembrança do que a pessoa apagou vai embora.

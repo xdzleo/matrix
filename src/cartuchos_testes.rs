@@ -228,3 +228,61 @@ fn levar_de_verdade() {
     for x in &prontos { plano::gravar_obtidas(&raiz, x); }
     plano::executar(&raiz, &p, &livro).unwrap();
 }
+
+#[test]
+fn a_marca_muda_quando_a_steam_ou_o_plugin_mexem_nos_arquivos() {
+    let steam = std::env::temp_dir().join(format!("matrix-marca-{}", std::process::id()));
+    let config = steam.join("userdata").join("12").join("config");
+    let dados = steam.join("millennium").join("config").join("steam-cartridges");
+    for d in [&config, &dados] { std::fs::create_dir_all(d).unwrap(); }
+    let atalhos = config.join("shortcuts.vdf");
+    let quando = |p: &Path, s: u64| std::fs::File::options().append(true).open(p).unwrap().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(s)).unwrap();
+    std::fs::write(&atalhos, "a").unwrap();
+    quando(&atalhos, 1000);
+    let antes = plano::marca(&steam);
+    assert_eq!(antes, plano::marca(&steam), "sem mudança, a marca é a mesma");
+    assert!(antes.iter().any(|(p, m)| *p == atalhos && m.is_some()));
+    quando(&atalhos, 2000);
+    let outra = plano::marca(&steam);
+    assert_ne!(antes, outra, "os atalhos mudaram");
+    std::fs::create_dir(config.join("grid")).unwrap();
+    let com_grade = plano::marca(&steam);
+    assert_ne!(outra, com_grade, "a pasta das imagens nasceu");
+    let escolhas = antes.iter().map(|(p, _)| p).find(|p| p.ends_with("game_choices.json")).unwrap();
+    std::fs::create_dir_all(escolhas.parent().unwrap()).unwrap();
+    std::fs::write(escolhas, "{}").unwrap();
+    assert_ne!(com_grade, plano::marca(&steam), "a pessoa escolheu no plugin");
+    let _ = std::fs::remove_dir_all(steam);
+}
+
+/// Quanto custa cada olhada enquanto a Steam segue aberta: refazer o plano e só conferir. Só lê a
+/// Steam de verdade; `MATRIX_COPIA` é uma cópia de `cartuchos` e `cartuchos.json`.
+#[test]
+#[ignore = "mede com os dados desta máquina"]
+fn medida_da_espera_pela_steam() {
+    let raiz = PathBuf::from(std::env::var_os("MATRIX_COPIA").expect("MATRIX_COPIA"));
+    let steam = crate::installed::steam_root().unwrap();
+    let livro = Livro::ler(&raiz);
+    let prontos: Vec<Pronto> = ids_do_livro(&livro).iter().filter_map(|id| preparo::ler(&raiz, id))
+        .map(|p| Pronto { jogo: p.jogo.clone(), ficha: Arc::new(p), escolhidas: Default::default() }).collect();
+    let shell = raiz.join("vitrine_shell.exe");
+    let mut somas = plano::Somas::default();
+    let vista = crate::steam_overlay::Aberta::achar();
+    let marca = plano::marca(&steam);
+    let (mut antes, mut depois) = (Vec::new(), Vec::new());
+    for _ in 0..40 {
+        let t = Instant::now();
+        let _ = plugin::detectar(Some(steam.clone()));
+        let livro = Livro::ler(&raiz);
+        let _ = plano::planejar(&Lugar { steam: &steam, raiz: &raiz, shell: &shell }, &prontos, &livro, &mut somas, false).nada(&livro);
+        let _ = crate::steam_overlay::steam_aberta();
+        antes.push(t.elapsed().as_secs_f64() * 1000.0);
+        let t = Instant::now();
+        let _ = plugin::detectar(Some(steam.clone()));
+        let igual = vista.as_ref().is_some_and(|v| v.segue()) && plano::marca(&steam) == marca;
+        depois.push(t.elapsed().as_secs_f64() * 1000.0);
+        assert!(igual, "a Steam fechou ou mexeu nos arquivos no meio da medida");
+    }
+    for v in [&mut antes, &mut depois] { v.sort_by(f64::total_cmp); }
+    println!("{} jogos; refazer o plano: mediana {:.2} ms, pior {:.2}; só conferir: mediana {:.3} ms, pior {:.3}", prontos.len(), antes[20], antes[39], depois[20], depois[39]);
+}
