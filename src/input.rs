@@ -478,8 +478,13 @@ static BRUTO: std::sync::Mutex<Bruto> = std::sync::Mutex::new(Bruto { botoes: 0,
 pub fn bruto() -> Bruto {
     *BRUTO.lock().unwrap_or_else(|e| e.into_inner())
 }
+/// Quem quer ver os botões de cada leitura sem ficar perguntando (o mouse do controle, que dorme).
+pub static AO_LER: std::sync::OnceLock<fn(u32)> = std::sync::OnceLock::new();
 pub(crate) fn publicar(b: Bruto) {
     *BRUTO.lock().unwrap_or_else(|e| e.into_inner()) = b;
+    if let Some(avisar) = AO_LER.get() {
+        avisar(b.botoes);
+    }
 }
 /// Os botões do XInput e os mesmos nos bits do GameInput.
 const PARES: [(u16, u32); 14] = [(0x1, bit::CIMA), (0x2, bit::BAIXO), (0x4, bit::ESQUERDA), (0x8, bit::DIREITA), (0x10, bit::MENU), (0x20, bit::VIEW),
