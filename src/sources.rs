@@ -3046,21 +3046,53 @@ fn decode_entities(text: &str) -> String {
 /// Detalhes de um jogo: o disco primeiro (uma semana), a loja depois. Falha
 /// de rede devolve o que houver no disco, mesmo velho.
 /// Todas as fichas guardadas no disco, para a memória (ver `fichas` no laço).
-pub fn fichas_guardadas() -> Vec<GameInfo> {
-    let Some(raiz) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).map(|p| p.join("Vitrine")) else {
-        return Vec::new();
-    };
+///
+/// UMA DE CADA VEZ. Eram todos os arquivos lidos para a memória e só depois interpretados: com
+/// cinquenta mil fichas, cento e cinquenta megabytes só para passar, e o heap ficava com o buraco.
+pub fn fichas_guardadas() -> crate::fichas::Guardadas {
+    std::env::var_os("LOCALAPPDATA").map(|p| fichas_de(&PathBuf::from(p).join("Vitrine"))).unwrap_or_default()
+}
+
+fn fichas_de(raiz: &std::path::Path) -> crate::fichas::Guardadas {
+    use std::io::Read;
+    let mut prontas = crate::fichas::Guardadas::default();
+    // Quais artes existem numa leitura só da pasta: perguntar por ficha eram duas idas ao disco.
+    let artes: std::collections::HashSet<std::ffi::OsString> = std::fs::read_dir(hero_cache(raiz).root())
+        .map(|e| e.flatten().map(|e| e.file_name()).collect()).unwrap_or_default();
+    let mut bytes = Vec::new();
+    for e in std::fs::read_dir(raiz.join("detalhes-v3")).into_iter().flatten().flatten() {
+        bytes.clear();
+        if std::fs::File::open(e.path()).and_then(|mut f| f.read_to_end(&mut bytes)).is_err() { continue; }
+        let Ok(mut info) = serde_json::from_slice::<GameInfo>(&bytes) else { continue };
+        let arte = crate::covers::Cache::file_name(&hero_key(info.appid));
+        info.hero = ["bc7g", "bc7"].iter().any(|x| artes.contains(std::ffi::OsStr::new(&format!("{arte}.{x}"))));
+        prontas.guardar(&info);
+    }
+    prontas.enxugar();
+    prontas
+}
+
+/// O que a leitura em lote guarda é o que a ficha aberta sozinha diz, com e sem arte no disco.
+#[test]
+fn as_fichas_do_disco_vem_todas_e_iguais() {
+    let raiz = std::env::temp_dir().join(format!("vitrine-fichas-{}", std::process::id()));
+    std::fs::create_dir_all(raiz.join("detalhes-v3")).unwrap();
     let artes = hero_cache(&raiz);
-    std::fs::read_dir(raiz.join("detalhes-v3"))
-        .map(|e| e.flatten().filter_map(|e| std::fs::read(e.path()).ok()).collect::<Vec<_>>())
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|b| serde_json::from_slice::<GameInfo>(b).ok())
-        .map(|mut i| {
-            i.hero = artes.get_exists(&hero_key(i.appid));
-            i
-        })
-        .collect()
+    for id in 1..40u32 {
+        let f = GameInfo { appid: id, name: format!("Jogo {id}"), screenshots: vec![format!("https://x/{id}.jpg")], ..Default::default() };
+        std::fs::write(raiz.join("detalhes-v3").join(format!("{id}.json")), serde_json::to_vec(&f).unwrap()).unwrap();
+        if id % 3 == 0 { std::fs::create_dir_all(artes.root()).unwrap(); std::fs::write(artes.root().join(format!("{}.bc7", crate::covers::Cache::file_name(&hero_key(id)))), b"x").unwrap(); }
+    }
+    std::fs::write(raiz.join("detalhes-v3").join("sem-ficha.txt"), "9\n").unwrap();
+    std::fs::write(raiz.join("detalhes-v3").join("77.json"), "{cortado").unwrap();
+    let mut tela = crate::fichas::Fichas::default();
+    tela.juntar(fichas_de(&raiz));
+    for id in 1..40u32 {
+        let f = tela.get(&id).unwrap();
+        assert_eq!((f.name.as_str(), f.hero, f.hero), (format!("Jogo {id}").as_str(), id % 3 == 0, artes.get_exists(&hero_key(id))));
+    }
+    assert!(!tela.contains_key(&77) && !tela.contains_key(&0));
+    let _ = std::fs::remove_dir_all(&raiz);
 }
 
 /// A ficha guardada no disco, sem rede e sem fila: é o que a tela lê no quadro do

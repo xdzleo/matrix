@@ -53,6 +53,8 @@ mod teclado_flutuante;
 mod wake;
 mod fan_nct;
 mod launchbox_fichas;
+mod fichas;
+mod mapa_junto;
 mod extras_console;
 mod atalhos;
 mod cartuchos;
@@ -3724,7 +3726,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut hero_saindo: Option<String> = None;
     /* AS FICHAS JÁ BUSCADAS, por appid. Abrir um jogo que o foco já visitou (ou que já
      * foi aberto) mostra tudo no primeiro quadro, sem esperar ida nenhuma à rede. */
-    let mut fichas: std::collections::HashMap<u32, sources::GameInfo> = Default::default();
+    let mut fichas = fichas::Fichas::default();
     let mut ultimo_foco = 0u32;
     // Desde quando o foco da grade está nesta capa: 3 s parado e o trailer entra nela.
     let mut foco_desde = Instant::now();
@@ -7425,9 +7427,7 @@ unsafe fn run() -> windows::core::Result<()> {
             fichas.insert(info.appid, info);
         }
         if let Ok(guardadas) = fichas_do_disco.try_recv() {
-            for info in guardadas {
-                fichas.entry(info.appid).or_insert(info);
-            }
+            fichas.juntar(guardadas);
         }
         while let Ok(nome) = capas_refeitas.try_recv() {
             cover_array.trocar(nome);
@@ -11499,7 +11499,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 let desde = Instant::now();
                 // A já buscada entra neste mesmo quadro; a rede só confirma e traz a arte.
                 // A guardada no disco também, no mesmo quadro: só um jogo nunca visto espera a rede.
-                ui.detail_info = fichas.get(&appid).cloned().or_else(|| sources::ficha_guardada(appid));
+                ui.detail_info = fichas.get(&appid).map(|i| (*i).clone()).or_else(|| sources::ficha_guardada(appid));
                 if let Some(info) = ui.detail_info.as_ref() {
                     fichas.insert(appid, info.clone());
                 }
@@ -11842,9 +11842,9 @@ unsafe fn run() -> windows::core::Result<()> {
             }
         }
         if ui.home_info.as_ref().map(|i| i.appid) != Some(appid_destaque).filter(|&a| a > 0)
-            || (appid_destaque > 0 && ui.home_info.as_ref() != fichas.get(&appid_destaque))
+            || (appid_destaque > 0 && ui.home_info.as_ref() != fichas.get(&appid_destaque).as_deref())
         {
-            ui.home_info = (appid_destaque > 0).then(|| fichas.get(&appid_destaque).cloned()).flatten();
+            ui.home_info = (appid_destaque > 0).then(|| fichas.get(&appid_destaque).map(|i| (*i).clone())).flatten();
         }
         /* A ARTE EM TELA CHEIA (LB e RB). Por baixo fica a arte larga de sempre, que já está
          * na placa; a grande entra por cima quando a thread a entrega e a anterior sumiu. */
@@ -11922,6 +11922,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 if dos_jogos != ui.loja_artes || das_fotos != ui.loja_fotos { (ui.loja_artes, ui.loja_fotos) = (dos_jogos, das_fotos); dirty = true; }
             }
             let info = if xboxish::na_loja(&ui) && ultimo_foco > 0 { fichas.get(&ultimo_foco) } else { None };
+            let info = info.as_deref();
             // A ficha guardada de antes pode não ter a nota de quem jogou: as listas têm.
             let nota = info.filter(|i| i.reviews_total == 0).and_then(|i| ui.listas.notas.get(&i.appid)).filter(|n| n.total > 0).map(|n| (n.total, n.pct));
             let igual = match (ui.loja_info.as_ref(), info) {
