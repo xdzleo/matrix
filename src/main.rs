@@ -272,6 +272,7 @@ mod xbox_social;
 mod steam_loja;
 mod protomini;
 mod redes;
+mod reduzir;
 mod steam_amigos;
 mod ubi_social;
 mod social_screen;
@@ -1016,6 +1017,21 @@ float3 midia_nitida(Texture2D<float4> t, float2 uv, float2 passo) {
         + t.SampleLevel(atlas_sampler, uv + float2(d.x, -d.y), 0).rgb + t.SampleLevel(atlas_sampler, uv + float2(-d.x, d.y), 0).rgb) * 0.25;
 }
 
+// As capas e os icones tambem nao tem versoes menores. `aperto` e quantos texels cabem num
+// pixel da tela; as quatro leituras se afastam conforme ele, e ate 1,6 uma leitura ja e o melhor.
+// Medido contra a reducao direta do original (40 capas): 170 px de largura, 35,0 -> 41,8 dB;
+// 230, 41,2 -> 43,8; acima de 320 nada muda, nem o custo.
+float4 capa_nitida(Texture2DArray<float4> t, float3 uv, float2 passo) {
+    float tw, th, fatias;
+    t.GetDimensions(tw, th, fatias);
+    float aperto = max(passo.x * tw, passo.y * th);
+    if (aperto < 1.6) { return t.SampleLevel(atlas_sampler, uv, 0); }
+    float2 a = passo * saturate((aperto - 1.0) * 0.62) * float2(0.125, 0.375);
+    float2 b = passo * saturate((aperto - 1.0) * 0.62) * float2(0.375, -0.125);
+    return (t.SampleLevel(atlas_sampler, float3(uv.xy + a, uv.z), 0) + t.SampleLevel(atlas_sampler, float3(uv.xy - a, uv.z), 0)
+        + t.SampleLevel(atlas_sampler, float3(uv.xy + b, uv.z), 0) + t.SampleLevel(atlas_sampler, float3(uv.xy - b, uv.z), 0)) * 0.25;
+}
+
 struct VSIn {
     uint vid : SV_VertexID;
     float4 rect : RECT;
@@ -1470,14 +1486,14 @@ float4 shade(VSOut i) {
     }
     if (i.params.z > 4.5) {
         float coverage = saturate(0.5 - d) * i.fill.a;
-        float4 art = icons.Sample(atlas_sampler, float3(i.t, i.params.w));
+        float4 art = capa_nitida(icons, float3(i.t, i.params.w), fwidth(i.t));
         // Com borda, o ícone sai recortado pelo alfa dele (`QuadList::icone_solto`).
         if (i.border.a > 0.0) { coverage *= art.a; }
         return float4(art.rgb * coverage, coverage);
     }
     if (i.params.z > 3.5) {
         float coverage = saturate(0.5 - d) * i.fill.a;
-        float3 art = covers.Sample(atlas_sampler, float3(i.uv, i.params.w)).rgb;
+        float3 art = capa_nitida(covers, float3(i.uv, i.params.w), fwidth(i.uv)).rgb;
         return float4(art * coverage, coverage);
     }
     // Meio pixel de cada lado da borda: suavização sem passo extra.

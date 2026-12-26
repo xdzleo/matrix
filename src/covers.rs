@@ -135,8 +135,8 @@ fn fitted_size(sw: u32, sh: u32, w: u32, h: u32) -> (u32, u32) {
 
 /// Decodifica uma imagem qualquer e devolve RGBA no tamanho pedido.
 ///
-/// O filtro é o bicúbico de alta qualidade, que é o melhor que o WIC oferece
-/// para redução. Fant seria mais rápido e borraria mais; para arte que a pessoa
+/// A imagem opaca que diminui passa pelo Lanczos daqui; no resto o filtro é o bicúbico de
+/// alta qualidade, que é o melhor que o WIC oferece para redução. Fant seria mais rápido e borraria mais; para arte que a pessoa
 /// olha de perto, a diferença aparece nas letras do título impresso na capa.
 pub fn decode_to_rgba(
     bytes: &[u8],
@@ -159,6 +159,16 @@ pub fn decode_to_rgba(
             WICDecodeMetadataCacheOnLoad,
         )?;
         let frame = decoder.GetFrame(0)?;
+
+        // Imagem opaca que diminui: o Lanczos guarda mais do original (ver `reduzir`). Com
+        // alfa ele não ganha, e para ampliar o bicúbico basta.
+        let (mut de_w, mut de_h) = (0u32, 0u32);
+        frame.GetSize(&mut de_w, &mut de_h)?;
+        if (width < de_w || height < de_h) && width <= de_w && height <= de_h && width > 0 && height > 0 && sem_alfa(&frame.GetPixelFormat()?) {
+            let converter = factory.CreateFormatConverter()?;
+            converter.Initialize(&frame, &GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+            return crate::reduzir::reduzir(&converter.cast()?, (de_w as usize, de_h as usize), (width as usize, height as usize));
+        }
 
         let scaler = factory.CreateBitmapScaler()?;
         scaler.Initialize(
@@ -183,6 +193,11 @@ pub fn decode_to_rgba(
         converter.CopyPixels(std::ptr::null(), stride, &mut pixels)?;
         Ok(pixels)
     }
+}
+
+/// Os formatos sem transparência em que as artes chegam.
+fn sem_alfa(formato: &GUID) -> bool {
+    [GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat24bppRGB, GUID_WICPixelFormat32bppBGR, GUID_WICPixelFormat8bppGray].contains(formato)
 }
 
 /// Baixa, redimensiona e comprime — o caminho completo de uma capa.
