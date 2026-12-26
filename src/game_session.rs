@@ -11,6 +11,8 @@ pub struct Game {
     pub xbox_account: String,
     /// O jeito de abrir que a pessoa escolheu, no jogo da Steam que tem mais de um.
     pub inicio: Option<u32>,
+    /// O emulador que está rodando este jogo, quando a pessoa o abriu por fora.
+    pub emulador: Option<PathBuf>,
 }
 pub enum Command { Launch(Game), Resume, ProcessExited, Shutdown, Close, Capture(crate::game_capture::Kind), Metrics,
     /// Quick resume: leva o jogo aberto para o SSD; fecha um dos guardados.
@@ -79,6 +81,8 @@ impl Service {
             // A última olhada inteira nos processos e nas janelas, e a janela que ela achou.
             let mut olhada:Option<(Instant,crate::bridge_model::Target)>=None;
             let raizes = raizes_de_jogos();
+            // Quem diz qual jogo está no emulador aberto por fora (ver `emulador_aberto`).
+            let mut emuladores:Vec<crate::emulador_aberto::Vigia>=Vec::new();
             loop {
                 let command = if active.is_some() {
                     let delay=active.as_ref().filter(|s|!s.started).map_or(Duration::from_millis(500),|s|s.deadline().saturating_sub(s.waiting.elapsed()).min(Duration::from_millis(500)))
@@ -98,7 +102,7 @@ impl Service {
                     match commands.recv_timeout(Duration::from_secs(2)) {
                         Ok(c) => Some(c),
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if let Some(s) = adotar(&raizes) {
+                            if let Some(s) = adotar(&raizes,&mut emuladores) {
                                 if let Some(store) = store.as_mut() {
                                     if let Err(e) = store.begin(s.saved(now())) { let _ = events.send(Event::Notice(e.to_string())); }
                                     let _ = events.send(Event::History(store.history()));
@@ -228,6 +232,28 @@ impl Service {
                     }
                     None => {}
                 }
+                /* O JOGO DO EMULADOR ABERTO POR FORA: descoberto depois da janela, ou trocado pelo menu do
+                 * próprio emulador. O processo é o mesmo; a sessão passa a ser do outro jogo, sem mexer na tela. */
+                if let Some(s)=active.as_mut() {
+                    let dele=s.game.emulador.clone().filter(|_|s.started).and_then(|exe|Some((s.processes.iter().find(|p|p.path()==Some(exe.as_path()))?.pid,exe)));
+                    emuladores.retain(|v|dele.as_ref().is_some_and(|d|d.0==v.pid));
+                    let agora=dele.map(|(pid,exe)|crate::emulador_aberto::vigiar(&mut emuladores,pid,&exe).resposta());
+                    if let Some(crate::emulador_aberto::Resposta::Jogo(j))=agora {
+                        if j.alvo!=s.game.target {
+                            eprintln!("sessão: o emulador está com {}",j.nome);
+                            s.last_alive=Instant::now();
+                            finish(&mut store,s,&events);
+                            s.game=Game{target:j.alvo,name:j.nome,emulador:s.game.emulador.take(),..Default::default()};
+                            s.counted=Instant::now();
+                            if let Some(store)=store.as_mut(){
+                                if let Err(e)=store.begin(s.saved(now())){let _=events.send(Event::Notice(e.to_string()));}
+                                let _=events.send(Event::History(store.history()));
+                            }
+                            checkpoint=Instant::now();
+                            let _=events.send(Event::Adopted(s.game.clone()));
+                        }
+                    }
+                }
                 if let Some(s) = active.as_mut() {
                     /* COM O JOGO ASSENTADO, QUASE NADA. Olhar todos os processos e janelas do PC
                      * custa alguns milissegundos, e duas vezes por segundo era a maior conta da
@@ -287,7 +313,8 @@ impl Service {
                     /* JANELA COM BORDA VIRA TELA CHEIA, e o executável que de fato é
                      * o jogo (achado só agora, fora da pasta prevista) fica marcado
                      * para a próxima abertura. */
-                    if s.started && crate::tela_cheia::ligada() {
+                    // O emulador aberto por fora fica como a pessoa o deixou: em janela é em janela.
+                    if s.started && s.game.emulador.is_none() && crate::tela_cheia::ligada() {
                         if let Some(t)=s.window(){guarda.conferir(crate::bridge_win::hwnd(&t));}
                         for p in s.processes.iter().filter(|p|p.was_game) {
                             if let Some(exe)=p.path(){ if marcados.insert(exe.to_path_buf()){crate::tela_cheia::marcar_dpi(exe);} }
@@ -544,7 +571,9 @@ impl Session {
         }).collect();
         if !processes.iter().any(is_game_process){return None;}
         let root=pasta_da_loja(saved.steam_id,&saved.target);
-        Some(Self{game:Game{target:saved.target.clone(),name:saved.name.clone(),steam_id:saved.steam_id,xbox_id:saved.xbox_id,..Default::default()},
+        // O emulador que já rodava: o que ele tem aberto agora é que diz o jogo.
+        let emulador=processes.iter().filter_map(Process::path).find(|p|crate::emulador_aberto::sistema(p).is_some()).map(Path::to_path_buf);
+        Some(Self{game:Game{target:saved.target.clone(),name:saved.name.clone(),steam_id:saved.steam_id,xbox_id:saved.xbox_id,emulador,..Default::default()},
             root,processes,last_alive:Instant::now(),opened:Instant::now(),waiting:Instant::now(),started:true,counted:Instant::now(),nao_guarda:false})
     }
     fn launch(game: Game) -> Result<Self, String> {
@@ -707,7 +736,7 @@ fn e_jogo(c: &Candidata, eu: &Path) -> bool {
     c.tres_d && (c.tela_cheia || c.numa_pasta_de_jogos)
 }
 
-fn adotar(raizes: &[PathBuf]) -> Option<Session> {
+fn adotar(raizes: &[PathBuf], emuladores: &mut Vec<crate::emulador_aberto::Vigia>) -> Option<Session> {
     struct Visita { janelas: Vec<(HWND, u32)> }
     unsafe extern "system" fn visitar(hwnd: HWND, data: LPARAM) -> BOOL {
         let v = &mut *(data.0 as *mut Visita);
@@ -722,6 +751,7 @@ fn adotar(raizes: &[PathBuf]) -> Option<Session> {
     unsafe { let _ = EnumWindows(Some(visitar), LPARAM(&mut v as *mut _ as isize)); }
     let eu = std::env::current_exe().unwrap_or_default();
     let mut vistos = std::collections::HashSet::new();
+    emuladores.retain(|e| v.janelas.iter().any(|j| j.1 == e.pid));
     for (hwnd, pid) in v.janelas {
         if !vistos.insert(pid) { continue; }
         let Some(p) = Process::open(pid) else { continue };
@@ -729,6 +759,23 @@ fn adotar(raizes: &[PathBuf]) -> Option<Session> {
         if !unsafe { game_window(&p, hwnd) } { continue; }
         let tela_cheia = cobre_o_monitor(hwnd);
         let numa_pasta_de_jogos = raizes.iter().any(|r| owned_path(r, &exe));
+        /* UM EMULADOR: o jogo é a ROM dele. Com ela descoberta, vale até em janela, que é como a
+         * maioria dos emuladores abre; só com o menu dele na tela, é como qualquer programa. */
+        let e_emulador = crate::emulador_aberto::sistema(&exe).is_some();
+        if e_emulador {
+            use crate::emulador_aberto::{vigiar, Resposta};
+            match vigiar(emuladores, pid, &exe).resposta() {
+                // Na próxima volta (2 s) a resposta já está aí.
+                Resposta::Procurando => continue,
+                Resposta::Jogo(j) => {
+                    let mut p = p; p.was_game = true;
+                    eprintln!("sessão: jogo adotado {} no emulador {}", j.nome, exe.display());
+                    return Some(Session { game: Game { target: j.alvo, name: j.nome, emulador: Some(exe), ..Default::default() }, root: None, processes: vec![p],
+                        last_alive: Instant::now(), opened: Instant::now(), waiting: Instant::now(), started: true, counted: Instant::now(), nao_guarda: false });
+                }
+                Resposta::Nenhum => {}
+            }
+        }
         // Só lê os módulos de quem já passou do resto (é a parte cara).
         let mut c = Candidata { exe: exe.clone(), tela_cheia, numa_pasta_de_jogos, tres_d: true };
         if !e_jogo(&c, &eu) { continue; }
@@ -743,7 +790,7 @@ fn adotar(raizes: &[PathBuf]) -> Option<Session> {
         let root = steam.as_ref().map(|g| g.install_dir.clone());
         let game = match steam {
             Some(g) => Game { target: g.target.clone(), name: g.name.clone(), steam_id: g.app_id, ..Default::default() },
-            None => Game { target: exe.to_string_lossy().into_owned(), name: nome, ..Default::default() },
+            None => Game { target: exe.to_string_lossy().into_owned(), name: nome, emulador: e_emulador.then(|| exe.clone()), ..Default::default() },
         };
         let mut p = p; p.was_game = true;
         eprintln!("sessão: jogo adotado {} ({})", game.name, exe.display());
@@ -763,7 +810,7 @@ mod adocao {
     #[test]
     #[ignore]
     fn adota_o_que_esta_rodando() {
-        let s = adotar(&raizes_de_jogos()).expect("nenhum jogo adotado");
+        let s = adotar(&raizes_de_jogos(), &mut Vec::new()).expect("nenhum jogo adotado");
         println!("ADOTADO: nome='{}' alvo='{}' steam={}", s.game.name, s.game.target, s.game.steam_id);
     }
 

@@ -121,6 +121,7 @@ mod installed;
 mod jogos_abertura;
 mod jogos_no_disco;
 mod emulators;
+mod emulador_aberto;
 mod emu_baixar;
 mod emu_config;
 mod conquistas_emu;
@@ -6046,10 +6047,13 @@ unsafe fn run() -> windows::core::Result<()> {
                         /* QUEM VIGIA AS CONQUISTAS DESTE JOGO: o RetroArch pelo log;
                          * qualquer outro jogo do PC, os arquivos dos emuladores da
                          * Steam (é o caso dos repacks). */
-                        match emulators::system_of(&game.target) {
+                        /* ABERTO POR FORA, o registro é o do emulador que está rodando, que pode ser
+                         * outra instalação e não a configurada aqui. Sem saber o jogo, o próprio
+                         * registro do emulador ainda diz as conquistas. */
+                        match emulators::system_of(&game.target).or_else(|| game.emulador.as_deref().and_then(emulador_aberto::sistema)) {
                             Some(system) => {
                                 repack_watch = None;
-                                retro_watch = emulators::configured_executable(&game.target)
+                                retro_watch = game.emulador.clone().or_else(|| emulators::configured_executable(&game.target))
                                     .and_then(|exe| conquistas_extra::RetroWatch::start(system, &exe, &game.name, tempo_jogado(&ui, &game.target), recovered || adotado));
                             }
                             None => {
@@ -6067,7 +6071,10 @@ unsafe fn run() -> windows::core::Result<()> {
                                 });
                             }
                         }
+                        // Trocou de jogo dentro do emulador: o anterior deixa de ser o que se joga.
+                        let havia = presenca_do_jogo.is_some();
                         presenca_do_jogo = xbox_do_jogo(&mut game, &lib, xbox_games.as_deref());
+                        if havia && presenca_do_jogo.is_none() { service.send(xbox::Command::PresenceStop); }
                         if let Some(title_id) = presenca_do_jogo { service.send(xbox::Command::PresenceStart { title_id }); }
                         if let Some(title_id) = game.xbox_id {
                             /* O GTA VI tem o vigia do arquivo do mod, que já avisa; o do Xbox
@@ -7127,7 +7134,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 if let Some(i) = (0..lib.len()).find(|&i| lib.target(i) == alvo) {
                     let xbox_id = xbox_loja::title_id(&exe);
                     if let Some(t) = xbox_id { lib.title_id[i] = t; }
-                    let game = game_session::Game { inicio: None,
+                    let game = game_session::Game { inicio: None, emulador: None,
                         target: format!("{}{}", xbox_loja::JOGAR, exe.display()),
                         name: lib.title(i).to_owned(),
                         steam_id: 0,
@@ -8299,7 +8306,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     } else if matches!(console_action,Action::FecharGuardado(_)) {
                         sessions.send(game_session::Command::Descartar(chave));
                     } else if let Some(g)=retomar::lista().into_iter().find(|g|g.jogo.target==chave) {
-                        let game=game_session::Game{inicio:None,target:g.jogo.target.clone(),name:g.jogo.name.clone(),steam_id:g.jogo.steam_id,xbox_id:g.jogo.xbox_id,xbox_account:service.account_id()};
+                        let game=game_session::Game{inicio:None,emulador:None,target:g.jogo.target.clone(),name:g.jogo.name.clone(),steam_id:g.jogo.steam_id,xbox_id:g.jogo.xbox_id,xbox_account:service.account_id()};
                         // O da loja do Xbox abre por outro endereço que o da Biblioteca: vale o nome.
                         let i=(0..lib.len()).find(|&i|lib.target(i)==game.target).or_else(||(0..lib.len()).find(|&i|lib.source[i]!=library::Source::Catalogue&&lib.title(i)==game.name));
                         abrindo=i.and_then(|i|tela_do_jogo(&lib,&nomes_steam,i,active_game.as_ref(),&game.target)).or_else(||Some(tela_abrindo::Abrindo::nova(game.name.clone(),game.steam_id,-1)));
@@ -9461,7 +9468,7 @@ unsafe fn run() -> windows::core::Result<()> {
                             let xbox_id = xbox_loja::title_id(&pasta.join("MicrosoftGame.Config"));
                             if let Some(t) = xbox_id { lib.title_id[game] = t; }
                             let (alvo_lib, indice_lib) = (lib.target(game).to_owned(), game);
-                            let jogo = game_session::Game { inicio: None,
+                            let jogo = game_session::Game { inicio: None, emulador: None,
                                 target: alvo_pacote, name: lib.title(game).to_owned(), steam_id: 0,
                                 xbox_id, xbox_account: service.account_id(),
                             };
@@ -9572,7 +9579,7 @@ unsafe fn run() -> windows::core::Result<()> {
                              * continuasse ali, o jogo abriria atrás dela e a
                              * pessoa veria o menu. */
                             let (alvo_lib, indice_lib) = (lib.target(game).to_owned(), game);
-                            let game = game_session::Game { inicio: None,
+                            let game = game_session::Game { inicio: None, emulador: None,
                                 target: uri.clone(), name: lib.title(game).to_owned(),
                                 steam_id: if lib.source[game] == library::Source::Steam { lib.title_id[game] as u32 } else { 0 },
                                 xbox_id: presence_title_for(&lib, game, xbox_games.as_deref()),

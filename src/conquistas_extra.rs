@@ -638,6 +638,9 @@ pub fn conquistas_funcionam(alvo: &str, nome: &str, steam_id: u32, xbox: bool) -
         return Ok(());
     }
     let exe = Path::new(alvo);
+    if crate::emulador_aberto::sistema(exe).is_some() {
+        return Err("não descobri qual jogo está aberto neste emulador".into());
+    }
     let Some(dll) = steam_api_dir(exe) else { return Err("este jogo não tem emulador da Steam".into()) };
     let dir = dll.parent().unwrap_or(Path::new("."));
     let settings = dir.join("steam_settings");

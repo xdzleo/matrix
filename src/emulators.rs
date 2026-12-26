@@ -404,7 +404,7 @@ fn raizes(setup: &Setup) -> Vec<PathBuf> {
     out
 }
 
-fn is_rom(system: System, path: &Path, explicit: bool) -> bool {
+pub(crate) fn is_rom(system: System, path: &Path, explicit: bool) -> bool {
     let name = path
         .file_name()
         .unwrap_or_default()
@@ -973,7 +973,7 @@ fn sem_verbatim(p: &Path) -> PathBuf {
 }
 
 /// A chave de um caminho para comparar: sem o `\\?\`, com `\` e em minúsculas.
-fn chave(p: &Path) -> String {
+pub(crate) fn chave(p: &Path) -> String {
     sem_verbatim(p).to_string_lossy().replace('/', "\\").to_ascii_lowercase()
 }
 
@@ -1098,6 +1098,19 @@ fn installed(games: Vec<Game>) -> Vec<crate::installed::Game> {
             install_dir: game.rom.parent().unwrap_or(Path::new("")).into(),
         }})
         .collect()
+}
+/// Um arquivo de jogo que não está na lista, como se estivesse.
+pub fn de_arquivo(system: System, rom: &Path) -> crate::installed::Game {
+    let rom = sem_verbatim(rom);
+    let game = Game { name: game_name(&rom), system, rom };
+    crate::installed::Game {
+        target: target(&game),
+        name: nome_na_tela(&game),
+        app_id: 0,
+        cover_url: crate::classic_art::key(&game),
+        store: crate::installed::Store::Classics,
+        install_dir: game.rom.parent().unwrap_or(Path::new("")).into(),
+    }
 }
 /// Procura de novo e grava o resultado: o que um download que terminou chama.
 pub fn rescan() -> Result<Vec<crate::installed::Game>, String> {
