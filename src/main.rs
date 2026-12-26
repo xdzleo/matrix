@@ -16798,8 +16798,8 @@ fn a_segunda_versao_acha_o_cartao_do_jogo() {
     // O mesmo nome noutro console: vale o que tem a opção baixada.
     let ps2 = lib.push("Jogo", library::Source::Catalogue, 0, 0);
     lib.set_target(ps2, "https://exemplo.org/ps2-ntsc.zip");
-    let entrada = |uri: &str, outra: &str| sources::Entry { options: opcoes::de_teste(&[("", "Jogo", uri), ("", "Jogo", outra)]), ..Default::default() };
-    let catalogo = catalogo_pronto::Pronto::novo(std::sync::Arc::new(vec![entrada(lib.target(cartao), "https://exemplo.org/pc-2.zip"), entrada(lib.target(ps2), "https://exemplo.org/ps2-pal.zip")]));
+    let opcoes = opcoes::varios_de_teste(&[&[("", "Jogo", lib.target(cartao)), ("", "Jogo", "https://exemplo.org/pc-2.zip")], &[("", "Jogo", lib.target(ps2)), ("", "Jogo", "https://exemplo.org/ps2-pal.zip")]]);
+    let catalogo = catalogo_pronto::Pronto::novo(std::sync::Arc::new(opcoes.into_iter().map(|options| sources::Entry { options, ..Default::default() }).collect()));
     let acha = |uri: &str| cartao_do_catalogo(&lib, "Jogo", |i| opcao_do_cartao(&lib, i, &catalogo, |u| u == uri));
     assert_eq!(acha("https://exemplo.org/ps2-pal.zip"), Some(ps2));
     assert_eq!(acha("https://exemplo.org/pc-2.zip"), Some(cartao));

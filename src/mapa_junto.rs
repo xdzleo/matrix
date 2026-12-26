@@ -86,6 +86,7 @@ impl Blocos {
         self.0.get((onde >> Self::BITS) as usize).and_then(|b| b.get(onde as usize & ((1 << Self::BITS) - 1)..)).unwrap_or_default()
     }
 
+    #[cfg(test)]
     pub fn bytes(&self) -> usize { self.0.iter().map(Vec::len).sum() }
 }
 

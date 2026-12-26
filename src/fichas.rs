@@ -9,8 +9,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-/// Quantas fichas abertas ficam à mão: a em foco, a do destaque, a da ficha e as de há pouco.
-const ABERTAS: usize = 16;
+/// Quantas fichas abertas ficam à mão. A loja do tema Xbox pergunta por umas quinze a cada quadro.
+const ABERTAS: usize = 32;
 
 /// As fichas guardadas. É o que a linha de leitura entrega à tela.
 #[derive(Default)]
@@ -31,6 +31,7 @@ impl Guardadas {
         self.onde.get(&appid).map(|&onde| ler(self.blocos.de(onde)))
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize { self.onde.len() }
 
     /// Tudo foi lido: a tabela fica do tamanho certo.

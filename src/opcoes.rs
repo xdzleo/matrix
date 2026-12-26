@@ -2,7 +2,7 @@
 //! soltos no heap: o nome da fonte repetido em todas, e metade dos endereços é a mesma lista de
 //! rastreadores de sempre. Aqui cada opção é um trecho curto num bloco só, com o que se repete
 //! guardado uma vez, e volta igual, letra por letra, quando a tela ou a fila pedem.
-use crate::mapa_junto::{por_tamanho, por_texto, tirar_tamanho, tirar_texto, Blocos, MapaJunto};
+use crate::mapa_junto::{conta, por_tamanho, por_texto, tirar_tamanho, tirar_texto, Blocos, MapaJunto};
 use std::sync::Arc;
 
 #[derive(Default)]
@@ -30,23 +30,49 @@ pub struct Opcao<'a> {
     pub title: &'a str,
     pub file_size: &'a str,
     /// A plataforma, como a fonte diz ("ps2"); vazia nas de PC.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub platform: &'a str,
     data: &'a [u8],
-    /// Começo, miolo (com o infohash em bytes) e fim.
-    endereco: (&'a str, Miolo, &'a [u8], &'a str),
+    endereco: Endereco<'a>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Endereco<'a> {
+    comeco: &'a str,
+    tipo: Miolo,
+    /// Com o infohash em bytes, conforme o tipo.
+    miolo: &'a [u8],
+    fim: &'a str,
+}
+
+impl Endereco<'_> {
+    /// Se é este, sem montar o texto.
+    fn e(&self, outro: &str) -> bool {
+        let Some(meio) = outro.as_bytes().strip_prefix(self.comeco.as_bytes()).and_then(|r| r.strip_suffix(self.fim.as_bytes())) else { return false };
+        if self.tipo == Miolo::Texto { return meio == self.miolo; }
+        let (Some((h, resto)), Some((escrito, sobra))) = (self.miolo.split_at_checked(20), meio.split_at_checked(40)) else { return false };
+        let casas = self.tipo.casas();
+        let mut hash = [0u8; 40];
+        for (p, x) in hash.chunks_exact_mut(2).zip(h) { (p[0], p[1]) = (casas[(x >> 4) as usize], casas[(x & 15) as usize]); }
+        hash == escrito && resto == sobra
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Miolo { Texto, HashMinusculo, HashMaiusculo }
 
+impl Miolo {
+    fn casas(self) -> &'static [u8; 16] { if self == Miolo::HashMaiusculo { b"0123456789ABCDEF" } else { b"0123456789abcdef" } }
+}
+
 impl Opcao<'_> {
     pub fn uri(&self) -> String {
-        let (comeco, tipo, miolo, fim) = self.endereco;
+        let Endereco { comeco, tipo, miolo, fim } = self.endereco;
         let mut s = String::with_capacity(comeco.len() + miolo.len() + fim.len() + 20);
         s.push_str(comeco);
         let mut resto = miolo;
         if tipo != Miolo::Texto {
-            let casas = if tipo == Miolo::HashMinusculo { b"0123456789abcdef" } else { b"0123456789ABCDEF" };
+            let casas = tipo.casas();
             let (h, r) = miolo.split_at(miolo.len().min(20));
             for x in h { for casa in [x >> 4, x & 15] { s.push(char::from(casas[casa as usize])); } }
             resto = r;
@@ -73,6 +99,13 @@ fn data_em_numero(t: &str) -> Option<u64> {
     let b = t.as_bytes();
     let certa = b.len() == 24 && b.iter().zip(b"0000-00-00T00:00:00.000Z").all(|(c, m)| if *m == b'0' { c.is_ascii_digit() } else { c == m });
     certa.then(|| b.iter().filter(|c| c.is_ascii_digit()).fold(0, |n, c| n * 10 + u64::from(c - b'0')))
+}
+
+fn tirar_bytes<'a>(b: &'a [u8], em: &mut usize) -> &'a [u8] {
+    let n = tirar_tamanho(b, em);
+    let t = b.get(*em..em.saturating_add(n)).unwrap_or_default();
+    *em += t.len();
+    t
 }
 
 fn infohash(t: &[u8]) -> Option<(Miolo, [u8; 20])> {
@@ -123,12 +156,7 @@ impl Juntando {
         let mut b = std::mem::take(&mut self.rascunho);
         b.clear();
         for n in nomes { por_tamanho(&mut b, n); }
-        por_texto(&mut b, titulo);
-        por_texto(&mut b, tamanho);
-        match data_em_numero(data) {
-            Some(n) => { b.extend_from_slice(&[9, 1]); b.extend_from_slice(&n.to_le_bytes()); }
-            None => { por_tamanho(&mut b, data.len() + 1); b.push(0); b.extend_from_slice(data.as_bytes()); }
-        }
+        // O endereço logo no começo: é por ele que a tela procura o jogo (ver `PorEndereco`).
         match infohash(miolo.as_bytes()) {
             Some((tipo, h)) => {
                 b.push(tipo as u8);
@@ -137,6 +165,12 @@ impl Juntando {
                 b.extend_from_slice(&miolo.as_bytes()[40..]);
             }
             None => { b.push(0); por_texto(&mut b, miolo); }
+        }
+        por_texto(&mut b, titulo);
+        por_texto(&mut b, tamanho);
+        match data_em_numero(data) {
+            Some(n) => { b.extend_from_slice(&[9, 1]); b.extend_from_slice(&n.to_le_bytes()); }
+            None => { por_tamanho(&mut b, data.len() + 1); b.push(0); b.extend_from_slice(data.as_bytes()); }
         }
         let onde = self.textos.blocos.guardar(&b);
         self.linhas.push((jogo, onde));
@@ -162,28 +196,68 @@ impl Juntando {
 }
 
 impl Textos {
+    fn nome(&self, n: usize) -> &str { self.nomes.get(n).map_or("", |n| n) }
+
+    /// Os números da fonte e da plataforma e o endereço, que é como todo trecho começa.
+    fn comeco<'a>(&'a self, b: &'a [u8], em: &mut usize) -> ([usize; 2], Endereco<'a>) {
+        let [fonte, plataforma, comeco, fim] = std::array::from_fn(|_| tirar_tamanho(b, em));
+        let tipo = match b.get(*em) { Some(1) => Miolo::HashMinusculo, Some(2) => Miolo::HashMaiusculo, _ => Miolo::Texto };
+        *em += 1;
+        ([fonte, plataforma], Endereco { comeco: self.nome(comeco), tipo, miolo: tirar_bytes(b, em), fim: self.nome(fim) })
+    }
+
     fn opcao(&self, onde: u32) -> Opcao<'_> {
         let b = self.blocos.de(onde);
         let mut em = 0;
-        let [source_name, platform, comeco, fim] = std::array::from_fn(|_| self.nomes.get(tirar_tamanho(b, &mut em)).map_or("", |n| &**n));
+        let ([fonte, plataforma], endereco) = self.comeco(b, &mut em);
         let title = tirar_texto(b, &mut em);
         let file_size = tirar_texto(b, &mut em);
-        let trecho = |em: &mut usize| {
-            let n = tirar_tamanho(b, em);
-            let t = b.get(*em..em.saturating_add(n)).unwrap_or_default();
-            *em += t.len();
-            t
-        };
-        let data = trecho(&mut em);
-        let tipo = match b.get(em) { Some(1) => Miolo::HashMinusculo, Some(2) => Miolo::HashMaiusculo, _ => Miolo::Texto };
-        em += 1;
-        let miolo = trecho(&mut em);
-        Opcao { source_name, title, file_size, platform, data, endereco: (comeco, tipo, miolo, fim) }
+        Opcao { source_name: self.nome(fonte), title, file_size, platform: self.nome(plataforma), data: tirar_bytes(b, &mut em), endereco }
+    }
+}
+
+/// O endereço da primeira opção de cada jogo → a posição dele no catálogo.
+#[derive(Default)]
+pub struct PorEndereco {
+    de: Arc<Textos>,
+    /// Pela conta do endereço: (o resto da conta, o jogo mais um, o trecho da opção). Zero é vaga
+    /// livre, e o tamanho é potência de dois.
+    vagas: Vec<(u32, u32, u32)>,
+}
+
+impl PorEndereco {
+    pub fn novo<'a>(jogos: impl ExactSizeIterator<Item = &'a Opcoes> + DoubleEndedIterator + Clone) -> Self {
+        let Some(de) = jogos.clone().find_map(|o| o.de.clone()) else { return Self::default() };
+        let mut vagas = vec![(0, 0, 0); (jogos.len() * 4 / 3 + 1).next_power_of_two()];
+        // Do último para o primeiro: no endereço repetido, a busca acha antes o último.
+        for (n, o) in jogos.enumerate().rev() {
+            let Some(primeira) = o.first() else { continue };
+            // Um catálogo é montado de uma vez, e os textos dele são os mesmos em todos os jogos.
+            debug_assert!(o.de.as_ref().is_some_and(|d| Arc::ptr_eq(d, &de)));
+            let c = conta(primeira.uri().as_bytes());
+            let mut i = c as usize & (vagas.len() - 1);
+            while vagas[i].1 != 0 { i = (i + 1) & (vagas.len() - 1); }
+            vagas[i] = ((c >> 32) as u32, n as u32 + 1, de.onde[o.ini as usize]);
+        }
+        Self { de, vagas }
+    }
+
+    pub fn get(&self, uri: &str) -> Option<u32> {
+        let c = conta(uri.as_bytes());
+        let mascara = self.vagas.len().checked_sub(1)?;
+        let mut i = c as usize & mascara;
+        loop {
+            let (resto, n, onde) = self.vagas[i];
+            let n = n.checked_sub(1)?;
+            if resto == (c >> 32) as u32 && self.de.comeco(self.de.blocos.de(onde), &mut 0).1.e(uri) { return Some(n); }
+            i = (i + 1) & mascara;
+        }
     }
 }
 
 impl Opcoes {
     pub fn len(&self) -> usize { (self.fim - self.ini) as usize }
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool { self.len() == 0 }
 
     pub fn get(&self, n: usize) -> Option<Opcao<'_>> {
@@ -200,10 +274,16 @@ impl std::fmt::Debug for Opcoes {
 
 /// Um jogo com estas opções: (fonte, título, endereço).
 #[cfg(test)]
-pub fn de_teste(opcoes: &[(&str, &str, &str)]) -> Opcoes {
+pub fn de_teste(opcoes: &[(&str, &str, &str)]) -> Opcoes { varios_de_teste(&[opcoes]).remove(0) }
+
+/// Os jogos de um catálogo, cada um com as opções dele.
+#[cfg(test)]
+pub fn varios_de_teste(jogos: &[&[(&str, &str, &str)]]) -> Vec<Opcoes> {
     let mut j = Juntando::default();
-    for (fonte, titulo, uri) in opcoes { j.por(0, fonte, titulo, "", "", uri, ""); }
-    j.pronto(1).remove(0)
+    for (n, opcoes) in jogos.iter().enumerate() {
+        for (fonte, titulo, uri) in *opcoes { j.por(n as u32, fonte, titulo, "", "", uri, ""); }
+    }
+    j.pronto(jogos.len())
 }
 
 #[cfg(test)]
@@ -236,6 +316,10 @@ mod tests {
             assert_eq!(o.len(), c.len());
             assert!(o.iter().map(|o| (o.title.to_string(), o.uri(), o.upload_date(), o.platform.to_string())).eq(c.iter().cloned()));
         }
+        // Comparar sem montar é o mesmo que montar e comparar.
+        let primeiras: Vec<_> = prontas[0].iter().take(uris.len() * 2).collect();
+        for u in uris { for o in &primeiras { assert_eq!(o.endereco.e(u), o.uri() == u, "{u} {}", o.uri()); } }
+        assert!(uris.iter().all(|u| prontas.iter().any(|p| p.iter().any(|o| o.endereco.e(u)))));
         assert!(prontas[3].is_empty() && prontas[3].first().is_none() && prontas[0].get(99_999).is_none());
         assert_eq!((prontas[0].first().unwrap().source_name, prontas[0].first().unwrap().file_size), ("FitGirl", "1.1 GB"));
         assert!(Opcoes::default().iter().next().is_none());

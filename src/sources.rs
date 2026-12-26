@@ -2612,7 +2612,7 @@ fn best_link_wins_over_first_link() {
     assert!(best_uri(uris.iter().map(String::as_str)).unwrap().starts_with("magnet:"));
     let hosters = vec!["https://gofile.io/d/x".to_string(), "https://pixeldrain.com/u/abc123".to_string()];
     assert_eq!(best_uri(hosters.iter().map(String::as_str)), Some("https://pixeldrain.com/u/abc123"));
-    assert_eq!(best_uri(&["ftp://x".to_string()]), None);
+    assert_eq!(best_uri(["ftp://x"].into_iter()), None);
 }
 
 /// O que a ficha mostra de um jogo, vindo da loja Steam: o mesmo tipo de
