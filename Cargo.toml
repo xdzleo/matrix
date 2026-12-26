@@ -16,6 +16,10 @@ publish = false
 license = "GPL-3.0-only"
 description = "Biblioteca de jogos nativa: Win32 + DirectX 12, com conta e conquistas do Xbox"
 
+[features]
+# As medidas de `src/bancada.rs`. Nunca no que se publica.
+bancada = []
+
 [dependencies]
 base64 = "0.22"
 windows-core = "0.58"

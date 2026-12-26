@@ -247,6 +247,7 @@ mod temas;
 mod matrix;
 mod catalogo_pronto;
 mod medida_ajustes;
+mod bancada;
 mod matrix_inicio;
 mod matrix_intro;
 mod matrix_menu;
@@ -2636,7 +2637,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 segurar = true;
                 scroll_seconds = args.next().and_then(|v| v.parse().ok()).unwrap_or(10);
             }
-            "--medir-ajustes" => { args.next(); }
+            "--medir-ajustes" | "--amostras" => { args.next(); }
             "--repro-scroll" => repro_scroll = true,
             "--idle" => {
                 // Mede o peso EM REPOUSO, que e o estado em que um menu de
@@ -5300,6 +5301,7 @@ unsafe fn run() -> windows::core::Result<()> {
         }};
     }
     while running {
+        bancada::volta();
         if medir_ajustes.as_mut().is_some_and(medida_ajustes::Medida::comeca) { break; }
         if BENCH_FIM.load(std::sync::atomic::Ordering::Acquire) { break; }
         if frame == 0 { boot_mark("laco: inicio"); }
@@ -7611,6 +7613,7 @@ unsafe fn run() -> windows::core::Result<()> {
         }
 
         let cpu_start = Instant::now();
+        bancada::quadro();
         if let Some(m) = medir_ajustes.as_mut() { m.servicos_prontos(); }
 
         // A memória do quadro anterior volta inteira ao custo de uma atribuição.
@@ -12735,6 +12738,7 @@ unsafe fn run() -> windows::core::Result<()> {
         }
 
         guardar_amostra(&mut cpu_times, cpu_start.elapsed().saturating_sub(pacing_wait).as_secs_f64() * 1000.0);
+        bancada::fim();
         if frame == 0 { boot_mark("quadro 0 gravado"); }
         /* AS IMAGENS AO VIVO DA TROCA DE APLICATIVO andam junto com os cartões: o mesmo
          * desenho, no mesmo quadro. Fora da troca, nenhuma fica registrada. */
@@ -12896,6 +12900,7 @@ unsafe fn run() -> windows::core::Result<()> {
         }
     }
 
+    bancada::gravar();
     println!("biblioteca final: {} títulos, {} visíveis",lib.len(),visible.len());
     if let Some(path) = shot.as_ref() {
         // A cópia já terminou: o laço espera a barreira de sincronia depois de
