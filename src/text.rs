@@ -207,21 +207,27 @@ impl Font {
     pub fn wrap(&self, text: &str, limit: f32, max_lines: usize) -> Vec<String> {
         let mut lines: Vec<String> = Vec::new();
         let mut current = String::new();
+        // A largura de `current`, somada letra a letra na mesma ordem de `measure`: medir a linha
+        // inteira de novo a cada palavra dava no mesmo número.
+        let mut largura = 0.0;
         // As linhas acabaram com texto sobrando.
         let mut sobrou = false;
 
         for word in text.split_whitespace() {
-            let candidate = if current.is_empty() {
-                word.to_string()
-            } else {
-                format!("{current} {word}")
-            };
-
-            if self.measure(&candidate) <= limit || current.is_empty() {
-                current = candidate;
+            if current.is_empty() {
+                current.push_str(word);
+                largura = self.measure(word);
+                continue;
+            }
+            let nova = word.chars().fold(largura + self.glyph(' ').advance, |w, c| w + self.glyph(c).advance);
+            if nova <= limit {
+                current.push(' ');
+                current.push_str(word);
+                largura = nova;
             } else {
                 lines.push(std::mem::take(&mut current));
-                current = word.to_string();
+                current.push_str(word);
+                largura = self.measure(word);
                 if lines.len() == max_lines {
                     sobrou = true;
                     break;
@@ -239,7 +245,11 @@ impl Font {
          * sem reticências ("… Skyrim Special Edition" sem o "Anniversary" nem "…"). */
         if lines.len() == max_lines {
             if let Some(last) = lines.last_mut() {
-                *last = if sobrou { self.elide(&format!("{last} {current}"), limit) } else { self.elide(last, limit) };
+                if sobrou {
+                    *last = self.elide(&format!("{last} {current}"), limit);
+                } else if self.measure(last) > limit {
+                    *last = self.elide(last, limit);
+                }
             }
         }
         lines
@@ -783,7 +793,7 @@ unsafe fn pick_family(dc: HDC, families: &[&str]) -> Vec<u16> {
  * conjunto de caracteres, este arquivo (o código que rasteriza), a tabela
  * `head` de cada fonte que o GDI de fato escolheu (versão e checksum do
  * arquivo), as pastas de fontes do sistema e do usuário (instalar ou remover
- * uma fonte muda a substituição) e a suavização do sistema. Qualquer diferença
+ * uma fonte muda a substituição), o GDI e a suavização do sistema. Qualquer diferença
  * e o atlas é rasterizado de novo e regravado. */
 
 const CACHE_MAGIC: &[u8; 8] = b"VTATLAS6";
@@ -1251,6 +1261,47 @@ mod cache_tests {
         assert!(tela(18).coverage == build(&familias, &[FontKey::new(18, Weight::Normal)]).unwrap().coverage);
         assert!(std::fs::metadata(pasta.join(&ficou[0])).is_ok());
         let _ = std::fs::remove_dir_all(&pasta);
+    }
+
+    /// A quebra de antes, que montava e media a linha inteira a cada palavra: a de agora dá as
+    /// mesmas linhas, em qualquer texto, largura e letra (a do PS5ish tem passo com fração).
+    #[test]
+    fn a_quebra_e_a_mesma_de_antes() {
+        fn de_antes(f: &Font, text: &str, limit: f32, max_lines: usize) -> Vec<String> {
+            let (mut lines, mut current, mut sobrou) = (Vec::<String>::new(), String::new(), false);
+            for word in text.split_whitespace() {
+                let candidate = if current.is_empty() { word.to_string() } else { format!("{current} {word}") };
+                if f.measure(&candidate) <= limit || current.is_empty() {
+                    current = candidate;
+                } else {
+                    lines.push(std::mem::take(&mut current));
+                    current = word.to_string();
+                    if lines.len() == max_lines { sobrou = true; break; }
+                }
+            }
+            if lines.len() < max_lines && !current.is_empty() { lines.push(current); current = String::new(); }
+            if lines.len() == max_lines {
+                if let Some(last) = lines.last_mut() {
+                    *last = if sobrou { f.elide(&format!("{last} {current}"), limit) } else { f.elide(last, limit) };
+                }
+            }
+            lines
+        }
+        let atlas = build(&["Segoe UI"], &[FontKey::new(20, Weight::Normal), FontKey { px: 30, weight: Weight::Normal, family: Some(crate::ps5ish::FINA) }]).unwrap();
+        let textos = ["", " ", "a", "The Elder Scrolls V  Skyrim\tSpecial Edition\nAnniversary", "Ação, coração e pão — “aspas” 日本語 fim",
+            "umapalavrasemespacomuitomaislargaquealinhainteiradotexto curta", "a b c d e f g h i j k l m n o p q r s t u v w x y z", "  borda dos dois lados  "];
+        for f in &atlas.fonts {
+            for t in textos {
+                for limite in (0..600).step_by(7).map(|l| l as f32 * 0.73) {
+                    for max in 0..5 { assert_eq!(f.wrap(t, limite, max), de_antes(f, t, limite, max), "{t:?} em {limite}, {max} linhas"); }
+                }
+                // Bem no limite: a largura exata de cada começo do texto.
+                for n in 1..=t.split_whitespace().count() {
+                    let limite = f.measure(&t.split_whitespace().take(n).collect::<Vec<_>>().join(" "));
+                    assert_eq!(f.wrap(t, limite, 3), de_antes(f, t, limite, 3), "{t:?} em {limite}");
+                }
+            }
+        }
     }
 
     /// O título que não cabe nas linhas termina em reticências; o que cabe fica inteiro.

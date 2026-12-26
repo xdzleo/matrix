@@ -100,21 +100,42 @@ pub fn com_valor(texto: &str, valor: &str) -> Option<String> {
     Some(linhas.join(quebra) + quebra)
 }
 
-pub(crate) fn steam_aberta() -> bool {
+pub(crate) fn steam_aberta() -> bool { pid_da_steam().is_some() }
+
+fn pid_da_steam() -> Option<u32> {
     use windows::Win32::{Foundation::CloseHandle, System::Diagnostics::ToolHelp::*};
     unsafe {
-        let Ok(foto) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return false };
+        let Ok(foto) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return None };
         let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-        let mut achou = false;
+        let mut achou = None;
         let mut mais = Process32FirstW(foto, &mut e).is_ok();
         while mais {
             let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
-            if String::from_utf16_lossy(&e.szExeFile[..n]).eq_ignore_ascii_case("steam.exe") { achou = true; break; }
+            if String::from_utf16_lossy(&e.szExeFile[..n]).eq_ignore_ascii_case("steam.exe") { achou = Some(e.th32ProcessID); break; }
             mais = Process32NextW(foto, &mut e).is_ok();
         }
         let _ = CloseHandle(foto);
         achou
     }
+}
+
+/// O processo da Steam de agora, para saber se ela ainda está aberta sem varrer os processos.
+pub(crate) struct Aberta(windows::Win32::Foundation::HANDLE);
+// SAFETY: a alça é só deste objeto, e o Windows aceita esperar nela de qualquer thread.
+unsafe impl Send for Aberta {}
+impl Aberta {
+    pub(crate) fn achar() -> Option<Self> { Self::do_pid(pid_da_steam()?) }
+    fn do_pid(pid: u32) -> Option<Self> {
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+        unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid).ok().map(Self) }
+    }
+    pub(crate) fn segue(&self) -> bool {
+        use windows::Win32::{Foundation::WAIT_TIMEOUT, System::Threading::WaitForSingleObject};
+        unsafe { WaitForSingleObject(self.0, 0) == WAIT_TIMEOUT }
+    }
+}
+impl Drop for Aberta {
+    fn drop(&mut self) { unsafe { let _ = windows::Win32::Foundation::CloseHandle(self.0); } }
 }
 
 fn steam(raiz: &Path, args: &[&str]) {
@@ -197,6 +218,19 @@ pub fn antes_do_jogo(alvo: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::com_valor;
+
+    #[test]
+    fn a_alca_diz_quando_o_processo_acabou() {
+        use std::os::windows::process::CommandExt;
+        let mut p = std::process::Command::new("cmd.exe").args(["/c", "set /p x="]).creation_flags(0x0800_0000)
+            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let a = super::Aberta::do_pid(p.id()).unwrap();
+        assert!(a.segue());
+        drop(p.stdin.take());
+        p.wait().unwrap();
+        assert!(!a.segue(), "o processo acabou e a alça ainda o dá por aberto");
+        assert!(super::Aberta::do_pid(0).is_none());
+    }
 
     const BASE: &str = "\"UserLocalConfigStore\"\n{\n\t\"Broadcast\"\n\t{\n\t\t\"Permissions\"\t\t\"1\"\n\t}\n\t\"system\"\n\t{\n\t\t\"OverlayLogCleanupDone\"\t\t\"1\"\n\t\t\"PushToTalkKey\"\t\t\"0\"\n\t}\n\t\"WebStorage\"\n\t{\n\t\t\"x\"\t\t\"{\\\"a\\\":1}\"\n\t}\n}\n";
 

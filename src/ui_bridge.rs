@@ -965,7 +965,7 @@ impl Worker {
             self.skip_step();
             // O mouse do controle (`mouse_controle`) é quem age na janela apresentada em modo mouse.
             let apresentada = if self.kind == Mode::Mouse { self.active.as_ref().map_or(0, |t| bridge_win::hwnd(t).0 as usize) } else { 0 };
-            crate::mouse_controle::ASSISTENTE_MOUSE.store(apresentada, Ordering::Release);
+            crate::mouse_controle::janela_do_assistente(apresentada);
             if moving {
                 self.motion();
             }

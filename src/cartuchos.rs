@@ -132,7 +132,7 @@ impl Servico {
         let _ = std::thread::Builder::new().name("matrix-cartuchos".into()).spawn(move || {
             crate::prioridade::abaixo_da_tela();
             let Some(baixador) = Baixador::novo() else { return };
-            Trabalho { raiz, shell, rx, estado: e, aviso: a, baixador, somas: Default::default(), jogos: None, em_jogo: false, sujo: true, fechar: None, prontos: Vec::new(), ausentes: HashMap::new(), zip: None }.laco();
+            Trabalho { raiz, shell, rx, estado: e, aviso: a, baixador, somas: Default::default(), jogos: None, em_jogo: false, sujo: true, fechar: None, prontos: Vec::new(), ausentes: HashMap::new(), zip: None, vista: None }.laco();
         });
         Self { tx, estado, aviso }
     }
@@ -248,6 +248,8 @@ struct Trabalho {
     /// Jogos na Steam que não vieram na biblioteca, e desde quando.
     ausentes: HashMap<String, Instant>,
     zip: Option<(Versao, Vec<u8>)>,
+    /// O que falta espera esta Steam fechar, e os arquivos dela estavam assim.
+    vista: Option<(crate::steam_overlay::Aberta, Vec<(PathBuf, Option<std::time::SystemTime>)>)>,
 }
 
 impl Trabalho {
@@ -262,19 +264,29 @@ impl Trabalho {
             // Um jogo ausente é olhado de novo quando a carência dele acaba.
             let espera = if self.ausentes.is_empty() { espera } else { espera.min(CARENCIA.as_secs()) };
             let espera = if self.sujo && !self.em_jogo && (self.jogos.is_some() || !e.ligado) { 0 } else { espera };
+            let mut so_a_hora = false;
             match self.rx.recv_timeout(Duration::from_secs(espera)) {
                 Ok(p) => { self.atender(p); while let Ok(p) = self.rx.try_recv() { self.atender(p); } }
-                Err(mpsc::RecvTimeoutError::Timeout) => { if espera >= CARENCIA.as_secs() { self.sujo |= !self.ausentes.is_empty() || self.prontos.iter().any(|p| p.ficha.parcial); } }
+                Err(mpsc::RecvTimeoutError::Timeout) => { so_a_hora = true; if espera >= CARENCIA.as_secs() { self.sujo |= !self.ausentes.is_empty() || self.prontos.iter().any(|p| p.ficha.parcial); } }
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
             }
             if self.em_jogo {
                 if self.fechar.take() == Some(true) { self.dizer("Feche o jogo antes: a Steam não é fechada com um jogo aberto".into()); }
                 continue;
             }
+            /* A STEAM SEGUE ABERTA E NADA MUDOU: refazer o plano inteiro (80 ms de processador com
+             * uns cem jogos) a cada cinco segundos, com a Steam aberta o dia todo, só para achar o
+             * mesmo e não poder gravar. Fechada, ou com um arquivo diferente, a conta é refeita. */
+            if so_a_hora && !self.sujo && self.ainda_espera() { continue; }
             crate::prioridade::ceder();
             if self.sujo && !self.preparar() { continue; }
             self.aplicar();
         }
+    }
+
+    fn ainda_espera(&self) -> bool {
+        let Some((steam, marca)) = &self.vista else { return false };
+        steam.segue() && self.detectar().is_some_and(|s| plano::marca(&s) == *marca)
     }
 
     fn publicar(&self, f: impl FnOnce(&mut Estado)) {
@@ -291,7 +303,8 @@ impl Trabalho {
     fn detectar(&self) -> Option<PathBuf> {
         let d = plugin::detectar(crate::installed::steam_root());
         let steam = d.steam.clone();
-        self.publicar(|e| if e.deteccao != d { e.deteccao = d; });
+        // Publicar pede um quadro à tela: só com novidade.
+        if self.estado.lock().unwrap_or_else(|e| e.into_inner()).deteccao != d { self.publicar(|e| e.deteccao = d); }
         steam
     }
 
@@ -411,6 +424,7 @@ impl Trabalho {
     fn aplicar(&mut self) {
         let fechar = self.fechar.take();
         let ligado = self.ligado();
+        self.vista = None;
         let livro = Livro::ler(&self.raiz);
         if !ligado && livro.vazio() && self.zip.is_none() {
             self.publicar(|e| { e.falta_tirar = false; e.pendentes = 0; e.levados = 0; });
@@ -427,6 +441,8 @@ impl Trabalho {
             return self.publicar(|e| e.problema = Some("falta o vitrine_shell.exe na pasta do Matrix, e os atalhos não abririam".into()));
         }
         let lugar = Lugar { steam: &steam, raiz: &self.raiz, shell: &self.shell };
+        // Antes do plano: o que mudar enquanto ele é feito conta como mudança.
+        let marca = com_jogos.then(|| plano::marca(&steam));
         let previsto = com_jogos.then(|| plano::planejar(&lugar, &self.prontos, &livro, &mut self.somas, !ligado));
         let ha_trabalho = previsto.as_ref().is_some_and(|p| !p.nada(&livro)) || self.zip.is_some();
         let mut feito = previsto;
@@ -447,7 +463,11 @@ impl Trabalho {
                 (plugin, p, r)
             });
             match fez {
-                None => { self.zip = zip; esperando = true; }
+                None => {
+                    self.zip = zip;
+                    esperando = true;
+                    self.vista = marca.and_then(|m| Some((crate::steam_overlay::Aberta::achar()?, m)));
+                }
                 Some((instalado, p, r)) => {
                     self.publicar(|e| e.plugin_pronto = None);
                     match instalado {

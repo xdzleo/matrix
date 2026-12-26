@@ -20,12 +20,13 @@ use crate::ponteiro::{self, Botao, Recado};
 use crate::teclado_flutuante;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Foundation::{HANDLE, HWND, POINT, RECT};
+use windows::Win32::System::Threading::SetEvent;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// A Tungsten soltou a tela: o mouse do controle pode agir.
-pub static LIVRE: AtomicBool = AtomicBool::new(false);
+pub static LIVRE: Livre = Livre(AtomicBool::new(false));
 /// O processo do jogo aberto pela Tungsten (0 sem jogo): nunca é mexido.
 pub static JOGO_PID: AtomicU32 = AtomicU32::new(0);
 /// A pessoa desligou o mouse (View + Menu). Vale até ligar de novo.
@@ -38,6 +39,53 @@ pub static ASSISTENTE_MOUSE: AtomicUsize = AtomicUsize::new(0);
 /// mouse antigo dele (só LB, RB e Menu, que são do assistente).
 pub static NO_ASSISTENTE: AtomicBool = AtomicBool::new(false);
 static TUNGSTEN: AtomicUsize = AtomicUsize::new(0);
+
+/* FORA DO MODO LIVRE A THREAD DORME DE VERDADE. Ela acordava 40 vezes por segundo, com o jogo
+ * aberto também, só para ver que não era a vez dela. Quem muda isso é o próprio aplicativo, e
+ * agora ele avisa: o modo livre começou, o assistente apresentou uma janela em modo mouse, View
+ * e Menu foram apertados juntos, ou a Tungsten está saindo. */
+/// O modo livre. Ligar acorda a thread do mouse.
+pub struct Livre(AtomicBool);
+impl Livre {
+    pub fn load(&self, ordem: Ordering) -> bool {
+        self.0.load(ordem)
+    }
+    pub fn store(&self, livre: bool, ordem: Ordering) {
+        self.0.store(livre, ordem);
+        if livre {
+            acordar();
+        }
+    }
+}
+/// O evento em que a thread dorme (0: ela ainda não nasceu, ou já saiu).
+static ACORDA: AtomicUsize = AtomicUsize::new(0);
+/// Algo que a thread do mouse precisa ver mudou.
+fn acordar() {
+    let evento = ACORDA.load(Ordering::Acquire);
+    if evento != 0 {
+        let _ = unsafe { SetEvent(HANDLE(evento as *mut _)) };
+    }
+}
+/// O assistente apresentou uma janela em modo mouse (0: nenhuma).
+pub fn janela_do_assistente(janela: usize) {
+    if ASSISTENTE_MOUSE.swap(janela, Ordering::AcqRel) != janela && janela != 0 {
+        acordar();
+    }
+}
+/// O controle mudou (toda leitura passa por aqui): só o par View + Menu interessa a quem dorme.
+fn viu_botoes(botoes: u32) {
+    static JUNTOS: AtomicBool = AtomicBool::new(false);
+    let juntos = os_dois(botoes);
+    if JUNTOS.load(Ordering::Relaxed) != juntos {
+        JUNTOS.store(juntos, Ordering::Relaxed);
+        if juntos {
+            acordar();
+        }
+    }
+}
+fn os_dois(botoes: u32) -> bool {
+    botoes & (bit::VIEW | bit::MENU) == (bit::VIEW | bit::MENU)
+}
 
 /* A TUNGSTEN NA FRENTE COM O MODO LIVRE LIGADO. Fechado ou minimizado o aplicativo, o Windows
  * passa a frente para a Tungsten sem ela pedir: o mouse não age nela e ela, no modo livre,
@@ -215,6 +263,7 @@ pub fn iniciar(tungsten: HWND) {
         ponteiro::consertar();
     }
     RODANDO.store(true, Ordering::Release);
+    let _ = input::AO_LER.set(viu_botoes);
     if std::thread::Builder::new().name("vitrine-mouse".into()).spawn(move || unsafe { laco() }).is_err() {
         RODANDO.store(false, Ordering::Release);
     }
@@ -224,6 +273,7 @@ pub fn iniciar(tungsten: HWND) {
 /// mudou de tamanho), o botão do mouse ficava apertado no Windows sem ninguém para soltar.
 pub fn encerrar() {
     PARAR.store(true, Ordering::Release);
+    acordar();
     for _ in 0..60 {
         if !RODANDO.load(Ordering::Acquire) {
             break;
@@ -364,6 +414,17 @@ impl Estado {
     fn segurando(&self) -> bool {
         self.esquerdo || self.direito || self.meio
     }
+    /// Nada em andamento: as voltas podem ser espaçadas.
+    fn descanso(&self) -> bool {
+        !self.ativo && !self.segurando() && self.combo.is_none() && self.ponteiro_em.is_none() && !teclado_flutuante::aberto()
+    }
+    /// Em descanso e sem lugar para mouse: só um aviso (`acordar`) muda alguma coisa. Esperar
+    /// também o par View + Menu ser solto e a saída do modo livre ser vista mantém o resto
+    /// igual ao que era com as voltas.
+    fn pode_dormir(&self, livre: bool, janela_do_assistente: usize) -> bool {
+        self.descanso() && !self.combo_sujo && !self.livre && !self.teclado_antes && self.teclas_do_mouse.is_none()
+            && !livre && janela_do_assistente == 0
+    }
     fn ao_ponteiro(&self, r: Recado) {
         if let Some(p) = &self.ponteiro {
             let _ = p.send(r);
@@ -473,13 +534,22 @@ unsafe fn laco() {
     // Os testes não mexem no cursor de quem está no PC.
     e.ponteiro = if cfg!(test) { None } else { ponteiro::iniciar() };
     let mut quando = Instant::now();
+    // A medição compara com as voltas de antes, que são as de quem não conseguiu o evento.
+    let evento = if cfg!(test) && std::env::var_os("MATRIX_MOUSE_ANTES").is_some() { None } else { CreateEventW(None, false, false, None).ok() };
+    ACORDA.store(evento.map_or(0, |e| e.0 as usize), Ordering::Release);
     loop {
         /* FORA DE USO, QUASE PARADO. As 250 voltas por segundo são do cursor; com o jogo ou a
          * Tungsten na frente, só o combinado de ligar o mouse (meio segundo segurado) e a
          * permissão (a cada 100 ms) são olhados. */
-        let descanso = !e.ativo && !e.segurando() && e.combo.is_none() && e.ponteiro_em.is_none() && !teclado_flutuante::aberto();
-        let passo_ms = if descanso { 25 } else { 4 };
-        match relogio {
+        let passo_ms = if e.descanso() { 25 } else { 4 };
+        let dormir = evento.filter(|_| e.pode_dormir(LIVRE.load(Ordering::Acquire), ASSISTENTE_MOUSE.load(Ordering::Acquire)) && !PARAR.load(Ordering::Acquire));
+        if let Some(evento) = dormir {
+            // Com as mensagens: a thread tem janela, e quem fala com ela não pode ficar esperando.
+            MsgWaitForMultipleObjectsEx(Some(&[evento]), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            // Os botões de agora, e não os de quando dormiu: um solto no meio não é um botão que
+            // acaba de ser solto.
+            e.antes = sem_travados(&mut e, &input::bruto());
+        } else { match relogio {
             Some(r) => {
                 let vence = -10_000i64 * passo_ms as i64; // em unidades de 100 ns (negativo: relativo)
                 if SetWaitableTimer(r, &vence, 0, None, None, false).is_ok() {
@@ -489,10 +559,13 @@ unsafe fn laco() {
                 }
             }
             None => std::thread::sleep(Duration::from_millis(passo_ms)),
-        }
+        } }
         if PARAR.load(Ordering::Acquire) {
             soltar_tudo(&mut e);
             mostrar_cursor(&mut e, false);
+            // O evento fica: quem leu o número dele agora mesmo ainda pode usá-lo, e o processo
+            // está saindo.
+            ACORDA.store(0, Ordering::Release);
             RODANDO.store(false, Ordering::Release);
             return;
         }
@@ -573,7 +646,7 @@ unsafe fn laco() {
 /// View + Menu segurados meio segundo: liga ou desliga o mouse (um jogo que a Tungsten
 /// não reconheceu, por exemplo). Um som diz qual.
 unsafe fn combo(e: &mut Estado, b: &Bruto, agora: Instant) {
-    let os_dois = b.botoes & (bit::VIEW | bit::MENU) == (bit::VIEW | bit::MENU);
+    let os_dois = os_dois(b.botoes);
     if os_dois {
         e.combo_sujo = true;
     }
@@ -1377,6 +1450,67 @@ mod tests {
         assert!(!RODANDO.load(Ordering::Acquire));
         LIVRE.store(false, Ordering::Release);
         *GRAVANDO.lock().unwrap() = None;
+    }
+    /// A thread parada, com o jogo ou a Tungsten na frente: `MATRIX_MOUSE_ANTES=1` para a de antes.
+    #[test]
+    #[ignore = "medição"]
+    fn medida_da_thread_parada() {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn QueryProcessCycleTime(processo: HANDLE, ciclos: *mut u64) -> i32;
+        }
+        iniciar(HWND::default());
+        std::thread::sleep(Duration::from_millis(500));
+        let ciclos = || unsafe { let mut c = 0u64; let _ = QueryProcessCycleTime(windows::Win32::System::Threading::GetCurrentProcess(), &mut c); c };
+        for _ in 0..5 {
+            let antes = ciclos();
+            std::thread::sleep(Duration::from_secs(4));
+            println!("{:.3} milhões de ciclos por segundo", (ciclos() - antes) as f64 / 4e6);
+        }
+        encerrar();
+        assert!(!RODANDO.load(Ordering::Acquire));
+    }
+    /// Dorme só quando nada pode mudar sem aviso, e cada coisa que muda avisa.
+    #[test]
+    fn a_thread_dorme_so_sem_lugar_para_mouse_e_e_avisada() {
+        let e = Estado::novo();
+        assert!(e.pode_dormir(false, 0));
+        assert!(!e.pode_dormir(true, 0) && !e.pode_dormir(false, 7), "modo livre ou janela do assistente: a frente é vigiada");
+        let agora = Instant::now();
+        for (o_que, e) in [
+            ("agindo", Estado { ativo: true, ..Estado::novo() }),
+            ("botão apertado", Estado { esquerdo: true, ..Estado::novo() }),
+            ("View + Menu contando", Estado { combo: Some((agora, false)), ..Estado::novo() }),
+            ("um dos dois ainda apertado", Estado { combo_sujo: true, ..Estado::novo() }),
+            ("o cursor é o do controle", Estado { ponteiro_em: Some(1080), ..Estado::novo() }),
+            ("a saída do modo livre não foi vista", Estado { livre: true, ..Estado::novo() }),
+            ("o teclado acabou de fechar", Estado { teclado_antes: true, ..Estado::novo() }),
+        ] {
+            assert!(!e.pode_dormir(false, 0), "{o_que}");
+        }
+
+        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+        let evento = unsafe { CreateEventW(None, false, false, None) }.unwrap();
+        let avisou = || unsafe { WaitForSingleObject(evento, 0) } == windows::Win32::Foundation::WAIT_OBJECT_0;
+        ACORDA.store(evento.0 as usize, Ordering::Release);
+        let livre = Livre(AtomicBool::new(false));
+        livre.store(false, Ordering::Release);
+        assert!(!avisou());
+        livre.store(true, Ordering::Release);
+        assert!(avisou() && livre.load(Ordering::Acquire));
+        viu_botoes(bit::VIEW | bit::A);
+        assert!(!avisou());
+        viu_botoes(bit::VIEW | bit::MENU);
+        assert!(avisou());
+        // Segurado não avisa de novo; solto e apertado outra vez, sim.
+        viu_botoes(bit::VIEW | bit::MENU | bit::A);
+        assert!(!avisou());
+        viu_botoes(0);
+        viu_botoes(bit::VIEW | bit::MENU);
+        assert!(avisou());
+        viu_botoes(0);
+        ACORDA.store(0, Ordering::Release);
+        let _ = unsafe { windows::Win32::Foundation::CloseHandle(evento) };
     }
     #[test]
     fn velocidade_acompanha_a_tela() {

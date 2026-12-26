@@ -251,6 +251,7 @@ mod temas;
 mod matrix;
 mod catalogo_pronto;
 mod medida_ajustes;
+mod bancada;
 mod matrix_inicio;
 mod matrix_intro;
 mod matrix_menu;
@@ -2660,7 +2661,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 segurar = true;
                 scroll_seconds = args.next().and_then(|v| v.parse().ok()).unwrap_or(10);
             }
-            "--medir-ajustes" => { args.next(); }
+            "--medir-ajustes" | "--amostras" => { args.next(); }
             "--repro-scroll" => repro_scroll = true,
             "--idle" => {
                 // Mede o peso EM REPOUSO, que e o estado em que um menu de
@@ -3556,6 +3557,8 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut capa_ps5_srv: Option<capa_ps5::Servico> = None;
     let mut cartao_srv: Option<cartao_360::Servico> = None;
     let mut ps5_pedidas: Vec<(u32, String)> = Vec::new();
+    // De quais jogos as chaves de `ps5_pedidas` foram feitas.
+    let mut ps5_vistos = capa_ps5::Vistos::default();
     let mut guia_srv: Option<guia_pc::Servico> = None;
     let mut guia_lido_em: Option<Instant> = None;
     // O vídeo de fundo do PS5ish: o jogo em destaque, desde quando, e a hora de começar.
@@ -5181,6 +5184,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let pipeline_ms = antes_do_pipeline.elapsed().as_secs_f64() * 1000.0;
     boot_mark("pipeline recebido");
     while running {
+        bancada::volta();
         if medir_ajustes.as_mut().is_some_and(medida_ajustes::Medida::comeca) { break; }
         if BENCH_FIM.load(std::sync::atomic::Ordering::Acquire) { break; }
         if frame == 0 { boot_mark("laco: inicio"); }
@@ -7495,6 +7499,7 @@ unsafe fn run() -> windows::core::Result<()> {
         }
 
         let cpu_start = Instant::now();
+        bancada::quadro();
         if let Some(m) = medir_ajustes.as_mut() { m.servicos_prontos(); }
 
         // A memória do quadro anterior volta inteira ao custo de uma atribuição.
@@ -11156,30 +11161,47 @@ unsafe fn run() -> windows::core::Result<()> {
                     _ => Vec::new(),
                 }
             };
-            let (mut pedidas, mut pedidos) = (Vec::new(), Vec::new());
-            for g in jogos.into_iter().filter(|&g| (g as usize) < lib.len()) {
+            // Cada jogo com o número dele na Steam. Jogo de console antigo tem a caixa dele; um nome
+            // igual na loja seria outro jogo.
+            let jogos: Vec<(u32, u32)> = jogos.into_iter().filter(|&g| (g as usize) < lib.len()).filter_map(|g| {
                 let i = g as usize;
                 let appid = match lib.appid[i] {
                     0 if lib.source[i] == library::Source::Xbox => nomes_steam.get(lib.title(i)).copied().unwrap_or(0),
                     appid => appid,
                 };
-                // Jogo de console antigo tem a caixa dele; um nome igual na loja seria outro jogo.
-                if lib.source[i] == library::Source::Classics || (lib.source[i] == library::Source::Catalogue && appid == 0) { continue; }
-                pedidas.push((g, if no_360 { cartao_360::chave(lib.title(i)) } else { capa_ps5::chave(lib.title(i)) }));
-                pedidos.push(capa_ps5::Jogo { nome: lib.title(i).to_string(), appid, arte: String::new() });
-            }
+                (lib.source[i] != library::Source::Classics && (lib.source[i] != library::Source::Catalogue || appid != 0)).then_some((g, appid))
+            }).collect();
             // As dos jogos do perfil vêm do endereço que o Xbox deu, tenha a pessoa o jogo ou não.
-            for url in xboxish::capas_do_perfil(&ui) {
+            let do_perfil = xboxish::capas_do_perfil(&ui);
+            // A última captura, no cartão do centro de controle: já chega pronta no cache.
+            let foto = ui.ps5.pc.foto.as_ref().filter(|_| ps5_guia::no_controle(&ui)).map(|f| f.chave.as_str());
+            let novas = capa_ps5_srv.as_ref().is_some_and(capa_ps5::Servico::chegou) | cartao_srv.as_ref().is_some_and(cartao_360::Servico::chegou);
+            /* OS MESMOS DO QUADRO ANTERIOR, AS MESMAS CHAVES. A chave é o nome do jogo limpo como o
+             * da Steam, e era refeita para cada jogo da tela em todo quadro: até 1.500 pedidos de
+             * memória por quadro, para dar sempre no mesmo. */
+            let mesmos = !novas && ps5_pedidas.len() == jogos.len() + do_perfil.len() + foto.is_some() as usize
+                && ps5_vistos.sao(no_360, jogos.iter().map(|&(g, appid)| (g, appid, lib.title(g as usize))), &do_perfil, foto);
+            if mesmos {
+                for &fatia in ui.ps5_capas.values() {
+                    cover_array.usar(fatia);
+                }
+            } else {
+            ps5_vistos = capa_ps5::Vistos::novo(no_360, jogos.iter().map(|&(g, appid)| (g, appid, lib.title(g as usize))), &do_perfil, foto);
+            let foto = foto.map(str::to_string);
+            let (mut pedidas, mut pedidos) = (Vec::new(), Vec::new());
+            for (g, appid) in jogos {
+                let nome = lib.title(g as usize);
+                pedidas.push((g, if no_360 { cartao_360::chave(nome) } else { capa_ps5::chave(nome) }));
+                pedidos.push(capa_ps5::Jogo { nome: nome.to_string(), appid, arte: String::new() });
+            }
+            for url in do_perfil {
                 pedidas.push((xboxish::vaga_da_capa(&url), capa_ps5::chave_da_arte(&url)));
                 pedidos.push(capa_ps5::Jogo { nome: String::new(), appid: 0, arte: url });
             }
-            // A última captura, no cartão do centro de controle: já chega pronta no cache.
-            let foto = ui.ps5.pc.foto.as_ref().filter(|_| ps5_guia::no_controle(&ui)).map(|f| f.chave.clone());
             if let Some(chave) = foto {
                 if !ps5_pedidas.iter().any(|p| p.1 == chave) { cover_array.arte_nova(); }
                 pedidas.push((ps5_guia::FOTO, chave));
             }
-            let novas = capa_ps5_srv.as_ref().is_some_and(capa_ps5::Servico::chegou) | cartao_srv.as_ref().is_some_and(cartao_360::Servico::chegou);
             if novas {
                 cover_array.arte_nova();
             }
@@ -11200,6 +11222,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 for &fatia in ui.ps5_capas.values() {
                     cover_array.usar(fatia);
                 }
+            }
             }
         }
         let subiram = cover_array.flush(&cmd_list);
@@ -12025,6 +12048,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 if troca && !ui.motion.reduced { ui.motion.midia_troca.restart(); }
                 ui.media_ready = true;
             }
+            media_player.devolver(q);
             ui.media_demora = false;
             dirty = true;
         }
@@ -12620,6 +12644,7 @@ unsafe fn run() -> windows::core::Result<()> {
         }
 
         guardar_amostra(&mut cpu_times, cpu_start.elapsed().saturating_sub(pacing_wait).as_secs_f64() * 1000.0);
+        bancada::fim();
         if frame == 0 { boot_mark("quadro 0 gravado"); }
         /* AS IMAGENS AO VIVO DA TROCA DE APLICATIVO andam junto com os cartões: o mesmo
          * desenho, no mesmo quadro. Fora da troca, nenhuma fica registrada. */
@@ -12781,6 +12806,7 @@ unsafe fn run() -> windows::core::Result<()> {
         }
     }
 
+    bancada::gravar();
     println!("biblioteca final: {} títulos, {} visíveis",lib.len(),visible.len());
     if let Some(path) = shot.as_ref() {
         // A cópia já terminou: o laço espera a barreira de sincronia depois de
