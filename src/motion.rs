@@ -224,6 +224,11 @@ impl Mola {
         self.live = true;
     }
 
+    /// A régua andou `quanto` por baixo dela (entrou um item antes): na tela, tudo no lugar.
+    pub fn deslocar(&mut self, quanto: f32) {
+        self.value += quanto;
+    }
+
     pub fn step(&mut self, target: f32, rate: f32, dt: f32, eps: f32) -> bool {
         if !self.live {
             self.snap(target);

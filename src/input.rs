@@ -595,6 +595,8 @@ fn guia_repetido(ultimo: u64, at: u64, fonte: u8, janela_ticks: u64) -> bool {
 /// para a troca, sem passar pelo menu rápido. Antes o toque valia no aperto, e segurar
 /// abria o menu rápido primeiro.
 pub const GUIA_SEGURADO_MS: f64 = 600.0;
+/// O que o Matrix prepara quando o botão desce (o `vitrine_shell`, que também escuta, não tem o que preparar).
+pub static AO_APERTAR_O_GUIA: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 static ULTIMO_SEGURADO: AtomicU64 = AtomicU64::new(0);
 
 /// O botão segurado, visto por uma escuta. Cada escuta tem o seu; o mesmo aperto visto
@@ -617,6 +619,10 @@ impl Segurado {
             }
             *self = Self::default();
             return;
+        }
+        if self.desde.is_none() {
+            // Pode virar a troca de aplicativo: as imagens dela já acham o compositor pronto.
+            if let Some(f) = AO_APERTAR_O_GUIA.get() { f(); }
         }
         let desde = *self.desde.get_or_insert(at);
         if !self.disparou && ticks_to_ms(at.saturating_sub(desde)) >= GUIA_SEGURADO_MS {

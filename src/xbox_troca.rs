@@ -59,7 +59,7 @@ fn no_meio(ui: &UiState) -> f32 {
     ui.motion.list.get(if c.row == 1 { c.pick } else { c.selected }.min(ui.janelas.len()) as f32)
 }
 
-/// (janela, retângulo, opacidade) de cada imagem ao vivo, para `alternar::Miniaturas::mostrar`.
+/// (janela, retângulo, opacidade) de cada imagem ao vivo.
 pub fn previas(ui: &UiState, w: f32, h: f32) -> Vec<(usize, [f32; 4], f32)> {
     let (s, p) = (regua(w, h).s, chegou(ui));
     cartoes(w, h, ui.janelas.len() + 1, no_meio(ui)).iter().filter(|c| c.i > 0)

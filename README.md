@@ -207,3 +207,9 @@ listados nas notas de cada versão. As licenças vão junto na instalação.
 
 <sub>O Matrix não é afiliado à NVIDIA, à Microsoft, à Sony, à Valve, à Ubisoft nem às outras marcas citadas, nem ao filme de
 mesmo nome. As marcas e as artes dos jogos são dos seus donos.</sub>
+
+## Licença
+
+O Matrix é software livre, sob a [GPL-3.0](LICENSE). A prévia ao vivo da barra, o pouso das janelas
+arrastadas e a detecção de tela cheia são do [Smooth](https://github.com/fursonek/smooth), de fursonek
+(em [`src/smooth`](src/smooth)). O que veio de outros projetos segue a licença de cada um.

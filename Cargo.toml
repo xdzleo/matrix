@@ -13,6 +13,7 @@ version = "3.2.2"
 edition = "2021"
 rust-version = "1.95"
 publish = false
+license = "GPL-3.0-only"
 description = "Biblioteca de jogos nativa: Win32 + DirectX 12, com conta e conquistas do Xbox"
 
 [dependencies]
@@ -144,6 +145,8 @@ features = [
   "Win32_System_Diagnostics_Debug",
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_Graphics_DirectComposition",
+  # A matriz das miniaturas ao vivo da barra (ver `src/smooth`).
+  "Foundation_Numerics",
   # O jogo ao vivo atrás do menu rápido (ver `src/jogo_atras.rs`).
   "Graphics_Capture",
   "Graphics_DirectX",

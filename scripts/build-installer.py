@@ -87,6 +87,9 @@ def main():
     # O servico do celular. Em media/: as versoes ate a 3.1 recusam a atualizacao inteira se
     # vier um programa que elas nao conhecem ao lado do vitrine.exe (ver `celular_servico`).
     add(RELEASE/'matrix_celular.exe', 'media/celular/matrix_celular.exe')
+    add(ROOT/'LICENSE', 'licenses/LICENSE')
+    for name in ['LICENSE-MIT', 'LICENSE-APACHE']:
+        add(ROOT/'src/smooth'/name, 'licenses/smooth/'+name)
     for name in ['LICENSE', 'LEIAME.md']:
         add(ROOT/'native/trophynx'/name, 'licenses/trophynx/'+name)
     for name in ['LICENSE.txt', 'provenance.json']:

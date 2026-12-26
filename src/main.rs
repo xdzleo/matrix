@@ -38,6 +38,11 @@ mod saida_da_pessoa;
 mod inicio_steam;
 mod pergunta_steam;
 mod barra_console;
+mod barra_icones;
+mod barra_previa;
+mod janelas_vivas;
+mod troca_viva;
+mod smooth;
 mod encaixe;
 mod memoria_telas;
 #[cfg(test)]
@@ -3857,7 +3862,7 @@ unsafe fn run() -> windows::core::Result<()> {
     if open_quick {ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Quick);}
     // A troca de aplicativo com janelas inventadas: só para fotografar a tela.
     if shot.is_some() && std::env::args().any(|a| a == "--trocar-exemplo") {
-        ui.janelas = ["Vodka Launcher", "Navegador", "Explorador de Arquivos"].iter().map(|t| alternar::Janela { hwnd: 0, titulo: (*t).into(), icone: String::new(), slot: -1 }).collect();
+        ui.janelas = ["Vodka Launcher", "Navegador", "Explorador de Arquivos"].iter().map(|t| alternar::Janela { hwnd: 0, titulo: (*t).into(), icone: String::new(), slot: -1, ..Default::default() }).collect();
         ui.screen = layout::Screen::Console; ui.console.open(console_model::Page::Switcher); ui.console.selected = 1;
     }
     // O gerenciador de tarefas e os apps com os dados desta máquina: só para fotografar (`--shot ... --tarefas-exemplo [--tarefas-armado]`).
@@ -4240,6 +4245,9 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut baterias_versao=0u32;
     let (power_tx,power_rx)=wake::channel::<Result<console_model::PowerAction,String>>();
     let mut clock_at=Instant::now();
+    /* De quanto em quanto tempo, no mínimo, a barra se refaz quando algo muda (ms). A rajada de
+     * avisos já chega junta de `janelas_vivas`. */
+    const BARRA_JA:u64=4;
     /* A SEÇÃO TELA ABERTA RELÊ AS TELAS (ver o laço). Fora da janela: os monitores que o
      * Windows conhece passam pelo registro, e a leitura não pode segurar um quadro. */
     const TELAS_A_CADA:std::time::Duration=std::time::Duration::from_secs(2);
@@ -5113,8 +5121,9 @@ unsafe fn run() -> windows::core::Result<()> {
     let _foreground_watch=console_guard::ForegroundWatch::new(hwnd,background_test);
     let mut game_window:Option<bridge_model::Target>=None;
     // A troca de aplicativo: a lista de janelas lida em segundo plano, e as imagens ao vivo.
-    let (janelas_tx,janelas_rx)=std::sync::mpsc::channel::<Vec<alternar::Janela>>();
-    let mut miniaturas=alternar::Miniaturas::default();
+    let mut troca=troca_viva::Troca::default();
+    if !background_test {let _=input::AO_APERTAR_O_GUIA.set(smooth::miniaturas::warm_soon);}
+    let mut miniaturas=smooth::miniaturas::Thumbs::new(hwnd.0 as isize);
     // O gerenciador de tarefas e a lista de apps da barra da troca (ver `painel_pc`).
     let painel_pc_srv=painel_pc::Servico::iniciar();
     let mut apps_pedidos = false;
@@ -5247,6 +5256,49 @@ unsafe fn run() -> windows::core::Result<()> {
         });
     }
     let mut medir_ajustes = background_test.then(medida_ajustes::Medida::dos_argumentos).flatten();
+    /* O QUE A BARRA DO CONSOLE PEDIU: o clique, atendido no começo da volta, e o controle, no meio
+     * dela. `$dividida` nasce a cada volta. */
+    macro_rules! barra_fazer {
+        ($acao:expr, $dividida:expr) => {{
+            match $acao {
+                barra_console::Acao::Trazer(alvo)=>{
+                    barra_console::soltar(false);
+                    // O launcher tido como "a janela do jogo" vem como aplicativo (ver a troca de aplicativo).
+                    let do_jogo=game_window.as_ref().is_some_and(|g|g.hwnd as usize==alvo)&&!mouse_controle::interface_de_app(HWND(alvo as *mut _));
+                    if do_jogo&&active_game.is_some(){
+                        resume_auto=false;resume_de_novo=None;DASHBOARD_REQUESTED.with(|v|v.set(false));FOCUS_RETURN.with(|v|v.set(None));
+                        sessions.send(game_session::Command::Resume);
+                    } else {
+                        jogo_sem_foco::menu(false);
+                        mouse_controle::LIVRE.store(true,std::sync::atomic::Ordering::Release);
+                        mouse_controle::abrindo();
+                        let veio=alternar::trazer(alvo,hwnd);
+                        // O Windows pode recusar, ou desfazer a troca um instante depois: o pedido segue até o app ficar lá.
+                        alternar::garantir(alternar::Esperado::Janela(alvo),hwnd);
+                        if veio&&barra_console::pelo_controle()&&!$dividida{encaixe::cursor_junto(alvo);}
+                    }
+                }
+                barra_console::Acao::Minimizar(alvo)=>{
+                    let alvo=HWND(alvo as *mut _);
+                    // Quem não aceita o pedido aceita o comando do próprio menu.
+                    if !ShowWindowAsync(alvo,SW_MINIMIZE).as_bool(){let _=PostMessageW(alvo,WM_SYSCOMMAND,WPARAM(SC_MINIMIZE as usize),LPARAM(0));}
+                }
+                barra_console::Acao::Abrir{atalho,exe,tela}=>{
+                    barra_console::soltar(false);
+                    mouse_controle::abrindo();
+                    mouse_controle::LIVRE.store(true,std::sync::atomic::Ordering::Release);
+                    encaixe::nascer_em(exe.clone(),tela,barra_console::pelo_controle()&&!$dividida);
+                    alternar::garantir(alternar::Esperado::App{exe,nome:atalho.file_stem().map(|n|n.to_string_lossy().into_owned()).unwrap_or_default()},hwnd);
+                    // Quem abre é o Explorer, e ele demora a responder: o laço não espera.
+                    foco_trava::liberar();
+                    let _=std::thread::Builder::new().name("matrix-abrir".into()).spawn(move||launch::abrir_sem_admin(&atalho.to_string_lossy()));
+                }
+                barra_console::Acao::Fechar(alvo)=>alternar::fechar(alvo),
+                barra_console::Acao::Forcar(alvo)=>alternar::forcar(alvo),
+            }
+            dirty=true;
+        }};
+    }
     while running {
         if medir_ajustes.as_mut().is_some_and(medida_ajustes::Medida::comeca) { break; }
         if BENCH_FIM.load(std::sync::atomic::Ordering::Acquire) { break; }
@@ -5337,7 +5389,8 @@ unsafe fn run() -> windows::core::Result<()> {
             if active_game.is_some() { DASHBOARD_REQUESTED.with(|v| v.set(true)); }
             dirty = true;
         }
-        let barras_a_cada = std::time::Duration::from_millis(if barras_mudou { 40 }
+        if ui.esconder_barra && !background_test && !console_test { janelas_vivas::preparar(); }
+        let barras_a_cada = std::time::Duration::from_millis(if barras_mudou { BARRA_JA }
             else if active_game.is_some() && launcher_stage.is_none() && !DASHBOARD_REQUESTED.with(std::cell::Cell::get) && frente_das_barras != hwnd
                 && !barra_console::focada() && !mouse_controle::LIVRE.load(std::sync::atomic::Ordering::Relaxed) { 1000 } else { 200 });
         if barras_em.elapsed() >= barras_a_cada {
@@ -5586,6 +5639,9 @@ unsafe fn run() -> windows::core::Result<()> {
         if !running {
             break;
         }
+        /* O CLIQUE NA BARRA VALE JÁ, antes de tudo o que o quadro ainda faria. Ele não é um motivo
+         * para desenhar, e com a tela parada só era visto quando outra coisa pedisse um quadro. */
+        for acao in barra_console::cliques() { barra_fazer!(acao, dividida); }
 
         if supervisor.as_mut().is_some_and(|link|link.tick()) {
             // Recovery owns input while the user decides. Never replay a queued
@@ -7499,7 +7555,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 if ui.screen==layout::Screen::Console && ui.console.page==console_model::Page::Performance { wait.at(Some(metric_at+std::time::Duration::from_secs(1))); }
             }
             // A barra do console, a do Windows e a frente trancada: cinco vezes por segundo, uma com o jogo na frente.
-            if ui.esconder_barra && !background_test { wait.at(Some(barras_em + if barras_mudou { std::time::Duration::from_millis(40) } else { barras_a_cada })); }
+            if ui.esconder_barra && !background_test { wait.at(Some(barras_em + if barras_mudou { std::time::Duration::from_millis(BARRA_JA) } else { barras_a_cada })); }
             // Foreground handoff retries are bounded to 1.5 s after Guide.
             if FOCUS_RETURN.with(|v|v.get().is_some()) { wait.after(std::time::Duration::from_millis(50)); }
             // O jogo em tela cheia exclusiva larga o topo sem avisar: a ordem é conferida de perto nos primeiros segundos.
@@ -8021,40 +8077,8 @@ unsafe fn run() -> windows::core::Result<()> {
                 dirty=true;
             }
         }
-        if let Some(acao)=barra_console::clique() { barra_acoes.push(acao); }
-        for acao in std::mem::take(&mut barra_acoes) {
-            match acao {
-                barra_console::Acao::Trazer(alvo)=>{
-                    barra_console::soltar(false);
-                    // O launcher tido como "a janela do jogo" vem como aplicativo (ver a troca de aplicativo).
-                    let do_jogo=game_window.as_ref().is_some_and(|g|g.hwnd as usize==alvo)&&!mouse_controle::interface_de_app(HWND(alvo as *mut _));
-                    if do_jogo&&active_game.is_some(){
-                        resume_auto=false;resume_de_novo=None;DASHBOARD_REQUESTED.with(|v|v.set(false));FOCUS_RETURN.with(|v|v.set(None));
-                        sessions.send(game_session::Command::Resume);
-                    } else {
-                        jogo_sem_foco::menu(false);
-                        mouse_controle::LIVRE.store(true,std::sync::atomic::Ordering::Release);
-                        mouse_controle::abrindo();
-                        let veio=alternar::trazer(alvo,hwnd);
-                        // O Windows pode recusar, ou desfazer a troca um instante depois: o pedido segue até o app ficar lá.
-                        alternar::garantir(alternar::Esperado::Janela(alvo),hwnd);
-                        if veio&&barra_console::pelo_controle()&&!dividida{encaixe::cursor_junto(alvo);}
-                    }
-                }
-                barra_console::Acao::Minimizar(alvo)=>{let _=ShowWindowAsync(HWND(alvo as *mut _),SW_MINIMIZE);}
-                barra_console::Acao::Abrir{atalho,exe,tela}=>{
-                    barra_console::soltar(false);
-                    mouse_controle::abrindo();
-                    mouse_controle::LIVRE.store(true,std::sync::atomic::Ordering::Release);
-                    encaixe::nascer_em(exe.clone(),tela,barra_console::pelo_controle()&&!dividida);
-                    alternar::garantir(alternar::Esperado::App{exe,nome:atalho.file_stem().map(|n|n.to_string_lossy().into_owned()).unwrap_or_default()},hwnd);
-                    launch::abrir_sem_admin(&atalho.to_string_lossy());
-                }
-                barra_console::Acao::Fechar(alvo)=>alternar::fechar(alvo),
-                barra_console::Acao::Forcar(alvo)=>alternar::forcar(alvo),
-            }
-            dirty=true;
-        }
+        barra_acoes.extend(barra_console::cliques());
+        for acao in std::mem::take(&mut barra_acoes) { barra_fazer!(acao, dividida); }
         if frame == 0 { boot_mark("laco: controle"); }
         let mut console_action=console_model::Action::None;
         if medir_ajustes.as_mut().is_some_and(medida_ajustes::Medida::entrar) { console_action=console_model::Action::Settings; }
@@ -8101,10 +8125,7 @@ unsafe fn run() -> windows::core::Result<()> {
             else if !matches!(ui.console.page,Page::Quick|Page::Switcher) {ui.console_previous=layout::Screen::Console;}
             ui.screen=layout::Screen::Console;ui.console.open(Page::Switcher);ui.keyboard=None;
             // A lista sai já (é rápida); os ícones que ainda não existem chegam depois.
-            icon_array.arte_nova();
-            ui.janelas=alternar::listar(hwnd);
-            for j in ui.janelas.iter_mut().filter(|j|!j.icone.is_empty()) {j.slot=icon_array.pedir(&j.icone);}
-            alternar::pedir(hwnd,janelas_tx.clone(),0);
+            troca.abrir(&mut ui,&mut icon_array,hwnd);
             menu_espera=None;
             focus_dashboard(hwnd);dirty=true;
             pending=Pending{quit:pending.quit,test_switch:pending.test_switch,..Default::default()};
@@ -8158,15 +8179,9 @@ unsafe fn run() -> windows::core::Result<()> {
             if let Some((sel,armado))=foto_sel.filter(|_|painel_pc::linhas(&ui)>0) {ui.console.selected=sel.min(painel_pc::linhas(&ui)-1);ui.console.confirm_yes=armado;foto_sel=None;}
             icons_dirty=true;dirty=true;
         }
-        while let Ok(lista)=janelas_rx.try_recv() {
-            if ui.screen==layout::Screen::Console&&ui.console.page==console_model::Page::Switcher||ps5_guia::no_seletor(&ui) {
-                icon_array.arte_nova();
-                ui.janelas=lista;
-                ui.console.janelas_mudaram(ui.janelas.len());
-                for j in ui.janelas.iter_mut().filter(|j|!j.icone.is_empty()) {j.slot=icon_array.pedir(&j.icone);}
-                dirty=true;
-            }
-        }
+        // Com a lista na tela, a janela que abre ou fecha entra e sai dela na hora.
+        let lista_na_tela=!background_test&&VISIVEL.with(std::cell::Cell::get)&&troca_viva::na_tela(&ui);
+        if troca.andar(&mut ui,&mut icon_array,lista_na_tela) {dirty=true;}
         /* CHAMADA TOCANDO, EM QUALQUER TELA: A atende e B recusa, antes da tela ver os
          * botões (o Início e os painéis gastam o controle logo abaixo, e ali o A abria o
          * jogo em vez de atender). O resto do controle continua com a tela; no tema Xbox a
@@ -8460,16 +8475,8 @@ unsafe fn run() -> windows::core::Result<()> {
                     }
                 }
                 /* X FECHA O APLICATIVO DO CARTÃO: o mesmo pedido do X da janela. Ele sai da
-                 * lista já, e a lista é lida de novo daqui a pouco: o programa que perguntou
-                 * se salva continua aberto, e volta. */
-                Action::CloseWindow(i)=>{
-                    if i>=1&&i<=ui.janelas.len(){
-                        let janela=ui.janelas.remove(i-1);
-                        ui.console.janelas_mudaram(ui.janelas.len());
-                        alternar::fechar(janela.hwnd);
-                        alternar::pedir(hwnd,janelas_tx.clone(),700);
-                    }
-                }
+                 * lista já; o programa que perguntou se salva continua aberto, e volta. */
+                Action::CloseWindow(i)=>troca.fechar(&mut ui,i),
                 /* O GERENCIADOR DE TAREFAS E OS APPS (a barra de baixo da troca). A lista sai
                  * de uma thread própria (`painel_pc`); a dos processos é lida de novo a cada 2 s
                  * enquanto a página está aberta. */
@@ -8505,16 +8512,12 @@ unsafe fn run() -> windows::core::Result<()> {
                 }
                 // O B de uma página da barra: a troca de novo, com a lista de janelas de agora.
                 Action::VoltarATroca=>{
-                    icon_array.arte_nova();
-                    ui.janelas=alternar::listar(hwnd);
-                    ui.console.janelas_mudaram(ui.janelas.len());
-                    for j in ui.janelas.iter_mut().filter(|j|!j.icone.is_empty()) {j.slot=icon_array.pedir(&j.icone);}
-                    alternar::pedir(hwnd,janelas_tx.clone(),0);
+                    troca.abrir(&mut ui,&mut icon_array,hwnd);
                 }
                 // A área de trabalho: a Tungsten se esconde, como o Minimizar da energia.
                 Action::Desktop=>{
                     ui.console.open(console_model::Page::Home);ui.screen=layout::Screen::Console;
-                    jogo_sem_foco::menu(false);miniaturas.limpar();
+                    jogo_sem_foco::menu(false);miniaturas.release();
                     resume_auto=false;resume_de_novo=None;DASHBOARD_REQUESTED.with(|v|v.set(false));FOCUS_RETURN.with(|v|v.set(None));
                     mouse_controle::LIVRE.store(true,std::sync::atomic::Ordering::Release);
                     let _=SetWindowPos(hwnd,HWND_NOTOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
@@ -12736,9 +12739,9 @@ unsafe fn run() -> windows::core::Result<()> {
         /* AS IMAGENS AO VIVO DA TROCA DE APLICATIVO andam junto com os cartões: o mesmo
          * desenho, no mesmo quadro. Fora da troca, nenhuma fica registrada. */
         if ui.screen==layout::Screen::Console&&ui.console.page==console_model::Page::Switcher&&!background_test {
-            miniaturas.mostrar(hwnd,&console_layout::previas(&ui,width as f32,height as f32));
-        } else if !miniaturas.vazia() {
-            miniaturas.limpar();
+            miniaturas.animate(&console_layout::imagens(&ui,width as f32,height as f32));
+        } else if !miniaturas.is_empty() {
+            miniaturas.release();
         }
         // `DXGI_STATUS_*`: não é erro, mas o quadro não foi para a tela.
         let mut entregue=true;

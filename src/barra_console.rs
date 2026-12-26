@@ -42,8 +42,13 @@
 //! pedido de administrador esperando sumiam junto. Aqui o ícone deles fica aceso até a
 //! pessoa ir lá.
 //!
+//! A PRÉVIA (`barra_previa`): o cursor parado num ícone, ou o foco do controle nele, mostra as
+//! janelas do programa ao vivo. No controle, cima e baixo escolhem uma delas: é a que o A traz
+//! e o X fecha.
+//!
 //! POR EVENTOS: o Windows avisa quando uma janela abre, fecha ou vem para a frente, e a
-//! barra se refaz na hora. A conferência de 200 em 200 ms fica só de garantia.
+//! barra se refaz na hora. Quem ouve, lista e lê os fixados é `janelas_vivas`, e quem lê os
+//! ícones é `barra_icones`, cada um na sua thread: aqui só se compara e se pinta.
 //!
 //! TOMAR A FRENTE: o botão do controle não conta como entrada para o Windows, e quem não
 //! recebeu a última entrada não pode trazer janela nenhuma. A barra registra uma tecla de
@@ -53,6 +58,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use crate::janelas_vivas::Fixado;
 use std::time::{Duration, Instant};
 use windows::core::{w, Interface, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -81,6 +87,10 @@ const ATALHO_FOCO: i32 = 0x5655;
 const SAIU_O_CURSOR: u32 = 0x02A3;
 /// O relógio da animação do cursor em cima de um ícone.
 const RELOGIO_DO_CURSOR: usize = 0x5656;
+/// O cursor parou num ícone: hora da prévia.
+const RELOGIO_DA_PREVIA: usize = 0x5658;
+/// Um ícone lido chegou (de outra thread).
+const CHEGOU_ICONE: u32 = WM_APP + 0x31;
 /// Quanto leva para o ícone acender ou apagar por inteiro, em segundos.
 const ACENDER: f32 = 0.11;
 /// Quanto tempo a barra espera a frente chegar pela tecla de atalho antes de desistir.
@@ -93,39 +103,91 @@ pub struct Item {
     /// O executável, em minúsculas (vazio num fixado que não aponta para um).
     pub exe: String,
     pub atalho: Option<PathBuf>,
-    /// As janelas dele, da mais recente para a mais antiga, com o título de cada uma.
+    /// As janelas dele, com o título de cada uma, na ordem em que apareceram.
     pub janelas: Vec<(usize, String)>,
+    /// A usada por último.
+    pub recente: usize,
     /// A tela (contada da esquerda, de 1) das janelas dele, quando nenhuma está na tela
     /// desta barra; 0 nos outros casos.
     pub tela: u8,
     /// Pedindo atenção.
     pub chama: bool,
+    /// O nome do app para o Windows; vazio no programa comum.
+    pub aumid: String,
 }
 
 impl Item {
-    /// O caminho de onde sai o ícone: o atalho (o ícone que a pessoa vê na barra do
-    /// Windows) ou o executável.
+    /// De onde sai o ícone: o atalho (o que a pessoa vê na barra do Windows), o app da Loja (o
+    /// executável dele quase nunca tem o ícone certo), o executável ou, sem nenhum, a janela.
     fn chave_icone(&self) -> String {
-        self.atalho.as_ref().map(|a| a.to_string_lossy().into_owned()).unwrap_or_else(|| self.exe.clone())
+        if let Some(a) = &self.atalho {
+            return a.to_string_lossy().into_owned();
+        }
+        if da_loja(&self.aumid) && (self.exe.is_empty() || self.exe.contains(r"\windowsapps\") || self.exe.contains(r"\systemapps\")) {
+            return format!(r"shell:AppsFolder\{}", self.aumid);
+        }
+        match self.janelas.first() {
+            Some((h, _)) if self.exe.is_empty() => crate::barra_icones::da_janela(*h),
+            _ => self.exe.clone(),
+        }
     }
 }
 
+/// O nome é de um app empacotado (família e app)?
+fn da_loja(aumid: &str) -> bool {
+    aumid.contains('!')
+}
+
 /// Junta os fixados e as janelas abertas: cada janela vai para o fixado do mesmo
-/// programa; as que sobram viram um item por programa, na ordem em que aparecem.
-pub fn juntar(fixados: &[(PathBuf, String, String)], janelas: &[crate::alternar::Janela]) -> Vec<Item> {
+/// programa; as que sobram viram um item por programa, na ordem em que aparecem. O mesmo
+/// programa é o mesmo nome de app ou o mesmo executável, menos quando são dois apps da Loja: há
+/// vários que rodam dentro do mesmo.
+pub fn juntar(fixados: &[Fixado], janelas: &[crate::alternar::Janela]) -> Vec<Item> {
     let mut itens: Vec<Item> = fixados
         .iter()
-        .map(|(lnk, exe, nome)| Item { nome: nome.clone(), exe: exe.clone(), atalho: Some(lnk.clone()), janelas: Vec::new(), tela: 0, chama: false })
+        .map(|f| Item { nome: f.nome.clone(), exe: f.exe.clone(), atalho: Some(f.atalho.clone()), aumid: f.aumid.clone(), ..Default::default() })
         .collect();
     for j in janelas {
-        let exe = j.icone.strip_prefix("app-icone:").unwrap_or("").to_string();
-        let dono = if exe.is_empty() { None } else { itens.iter_mut().find(|i| i.exe == exe) };
+        let exe = j.icone.strip_prefix("app-icone:").unwrap_or("");
+        let dono = itens
+            .iter()
+            .position(|i| !j.aumid.is_empty() && i.aumid == j.aumid && (i.atalho.is_some() || da_loja(&j.aumid)))
+            .or_else(|| itens.iter().position(|i| !exe.is_empty() && i.exe == exe && !(da_loja(&i.aumid) && da_loja(&j.aumid))));
         match dono {
-            Some(i) => i.janelas.push((j.hwnd, j.titulo.clone())),
-            None => itens.push(Item { nome: j.titulo.clone(), exe, atalho: None, janelas: vec![(j.hwnd, j.titulo.clone())], tela: 0, chama: false }),
+            Some(i) => itens[i].janelas.push((j.hwnd, j.titulo.clone())),
+            None => itens.push(Item { nome: j.titulo.clone(), exe: exe.to_string(), aumid: j.aumid.clone(), janelas: vec![(j.hwnd, j.titulo.clone())], ..Default::default() }),
         }
     }
     itens
+}
+
+impl Item {
+    fn mais_recente(&self) -> Option<&(usize, String)> {
+        self.janelas.iter().find(|j| j.0 == self.recente).or(self.janelas.first())
+    }
+}
+
+/// NINGUÉM TROCA DE LUGAR. O Windows lista as janelas da mais recente para a mais antiga, e a
+/// barra dançava a cada clique: o ícone que se ia apertar já era outro. O que estava na barra
+/// fica onde estava, e o que nasceu vai para o fim; as janelas de um programa, igual.
+fn assentar(itens: &mut Vec<Item>, antes: &[Item]) {
+    let mut lugares = Vec::with_capacity(itens.len());
+    for (i, item) in itens.iter_mut().enumerate() {
+        item.recente = item.janelas.first().map_or(0, |j| j.0);
+        let velho = antes.iter().position(|v| if item.atalho.is_some() { v.atalho == item.atalho } else { v.atalho.is_none() && v.janelas.iter().any(|(h, _)| item.janelas.iter().any(|(n, _)| n == h)) });
+        if let Some(v) = velho {
+            let ordem = |h: usize| antes[v].janelas.iter().position(|j| j.0 == h).unwrap_or(usize::MAX);
+            item.janelas.sort_by_key(|j| ordem(j.0));
+        }
+        lugares.push(match velho {
+            _ if item.atalho.is_some() => (0, i),
+            Some(v) => (1, v),
+            None => (2, i),
+        });
+    }
+    let mut com_lugar: Vec<_> = lugares.into_iter().zip(std::mem::take(itens)).collect();
+    com_lugar.sort_by_key(|c| c.0);
+    itens.extend(com_lugar.into_iter().map(|c| c.1));
 }
 
 /// O que o A faz num item. `frente`: a janela que está na frente agora. Um programa com
@@ -133,7 +195,7 @@ pub fn juntar(fixados: &[(PathBuf, String, String)], janelas: &[crate::alternar:
 pub fn acao_de(item: &Item, frente: usize, tela: isize) -> Option<Acao> {
     match item.janelas.iter().position(|(h, _)| *h == frente) {
         Some(i) if item.janelas.len() > 1 => Some(Acao::Trazer(item.janelas[(i + 1) % item.janelas.len()].0)),
-        _ => match item.janelas.first() {
+        _ => match item.mais_recente() {
             Some((h, _)) => Some(Acao::Trazer(*h)),
             None => item.atalho.clone().map(|atalho| Acao::Abrir { atalho, exe: item.exe.clone(), tela }),
         },
@@ -165,6 +227,8 @@ struct Barra {
     mexendo: Option<Instant>,
     itens: Vec<Item>,
     foco: usize,
+    /// A janela escolhida com cima e baixo, entre as do ícone em foco.
+    escolha: Option<usize>,
     focada: bool,
     /// Pedido de frente feito agora, ainda sem resposta.
     pedido_em: Option<Instant>,
@@ -177,7 +241,6 @@ struct Barra {
     fonte: HFONT,
     fonte_peq: HFONT,
     altura_fonte: i32,
-    icones: HashMap<String, Option<HBITMAP>>,
     minuto: u16,
     cursor: Cursor,
 }
@@ -234,6 +297,7 @@ impl Barra {
             mexendo: None,
             itens: Vec::new(),
             foco: 0,
+            escolha: None,
             focada: false,
             pedido_em: None,
             anterior: HWND::default(),
@@ -243,7 +307,6 @@ impl Barra {
             fonte: HFONT::default(),
             fonte_peq: HFONT::default(),
             altura_fonte: 0,
-            icones: HashMap::new(),
             minuto: u16::MAX,
             cursor: Cursor::default(),
         }
@@ -262,52 +325,126 @@ impl Barra {
                 let _ = DeleteObject(f);
             }
         }
-        for i in self.icones.into_values().flatten() {
-            let _ = DeleteObject(i);
+        if crate::barra_previa::da_barra(self.hwnd.0 as usize) {
+            crate::barra_previa::fechar();
         }
         let _ = DestroyWindow(self.hwnd);
     }
 }
 
-unsafe extern "system" fn evento(_: windows::Win32::UI::Accessibility::HWINEVENTHOOK, _: u32, h: HWND, objeto: i32, _: i32, _: u32, _: u32) {
-    // Só janelas de verdade, as de primeiro nível (um menu ou botão mostrado também avisa).
-    if h.0.is_null() || objeto != OBJID_WINDOW.0 {
-        return;
+impl Barra {
+    /// O mais escondido que ela fica: sem luz acesa e sem prévia.
+    unsafe fn sumir(&mut self) {
+        self.cursor.refazer(self.itens.len(), None);
+        if crate::barra_previa::da_barra(self.hwnd.0 as usize) {
+            crate::barra_previa::fechar();
+        }
+        let _ = KillTimer(self.hwnd, RELOGIO_DA_PREVIA);
+        let _ = ShowWindow(self.hwnd, SW_HIDE);
     }
-    if GetAncestor(h, GA_ROOT) != h {
-        return;
+
+    /// A janela em que o A e o X mexem agora: a escolhida ou a que o A traria.
+    fn alvo_do_foco(&self) -> Option<usize> {
+        let i = self.itens.get(self.foco)?;
+        self.escolha.filter(|e| i.janelas.iter().any(|(h, _)| h == e)).or_else(|| match acao_de(i, self.anterior.0 as usize, self.tela) {
+            Some(Acao::Trazer(h)) => Some(h),
+            _ => None,
+        })
     }
-    if e_barra(h.0 as usize) {
-        return;
+
+    /// O pedido da prévia do ícone `i`.
+    fn previa_de(&self, i: usize) -> Option<crate::barra_previa::Pedido> {
+        let (item, r) = (self.itens.get(i)?, self.faixa);
+        let (x, lado) = *posicoes(self.itens.len(), r.right - r.left, r.bottom - r.top).get(i)?;
+        let tela = crate::monitors::rect_of_id(self.tela).unwrap_or(r);
+        Some(crate::barra_previa::Pedido {
+            barra: self.hwnd.0 as usize,
+            meio: r.left + x + lado / 2,
+            topo: r.top,
+            tela,
+            altura: r.bottom - r.top,
+            icone: item.chave_icone(),
+            janelas: item.janelas.clone(),
+            escolhida: self.focada.then(|| self.alvo_do_foco()).flatten(),
+        })
     }
-    MUDOU.set(true);
+
+    /// Com o controle na barra, a prévia é a do ícone em foco, sem esperar.
+    fn previa_do_foco(&self) {
+        if !self.focada {
+            return;
+        }
+        match self.previa_de(self.foco).filter(|_| self.arrumando.is_none()) {
+            Some(p) => crate::barra_previa::mostrar(p),
+            None => crate::barra_previa::fechar(),
+        }
+    }
+
+    /// A lista mudou com a prévia aberta: ela segue o programa que mostrava.
+    fn acertar_previa(&self) {
+        if self.focada {
+            return self.previa_do_foco();
+        }
+        if !crate::barra_previa::da_barra(self.hwnd.0 as usize) {
+            return;
+        }
+        let Some(icone) = crate::barra_previa::icone() else { return };
+        match self.itens.iter().position(|i| i.chave_icone() == icone).and_then(|i| self.previa_de(i)) {
+            Some(p) => crate::barra_previa::acertar(p),
+            None => crate::barra_previa::fechar(),
+        }
+    }
+
+    /// Todos os tamanhos por que os ícones passam: primeiro o parado, de todos.
+    fn pedir_icones(&self) {
+        let lados = lados_do_icone(self.faixa.bottom - self.faixa.top);
+        let chaves: Vec<String> = self.itens.iter().map(Item::chave_icone).collect();
+        for parte in [&lados[..1], &lados[1..]] {
+            for c in &chaves {
+                crate::barra_icones::pedir(c, parte);
+            }
+        }
+    }
+}
+
+/// O lado do ícone numa barra desta altura, e os maiores, até o de baixo do cursor.
+fn lados_do_icone(altura: i32) -> Vec<i32> {
+    let parado = lado_parado(altura);
+    (parado..=lado_com_luz(parado, 1.)).step_by(2).collect()
+}
+
+fn lado_parado(altura: i32) -> i32 {
+    ((altura as f32) * 0.62) as i32
+}
+
+/// Lê os ícones dos fixados antes de a barra aparecer pela primeira vez (da thread das janelas).
+pub fn aquecer_icones(fixados: &[Fixado]) {
+    let mut alturas: Vec<i32> = crate::encaixe::telas().iter().map(|t| faixa(t, None)).map(|r| r.bottom - r.top).collect();
+    alturas.sort();
+    alturas.dedup();
+    let itens = juntar(fixados, &[]);
+    for a in alturas {
+        for i in &itens {
+            crate::barra_icones::pedir(&i.chave_icone(), &lados_do_icone(a));
+        }
+    }
+}
+
+/// Um ícone ficou pronto (de outra thread): as barras se pintam de novo.
+pub fn chegou_icone() {
+    for j in &JANELAS {
+        let h = j.load(std::sync::atomic::Ordering::Acquire);
+        if h != 0 {
+            unsafe {
+                let _ = PostMessageW(HWND(h as *mut _), CHEGOU_ICONE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
 }
 
 /// Alguma janela abriu, fechou, mudou de tela ou veio para a frente desde a última vez?
-/// Os avisos chegam pela fila de mensagens desta thread, que já acorda o laço.
 pub fn mudou() -> bool {
-    MUDOU.take()
-}
-
-/// Liga os avisos do Windows enquanto há barra à vista; sem barra, nada fica ligado.
-unsafe fn avisos(ligar: bool) {
-    use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent};
-    GANCHOS.with(|g| {
-        let mut g = g.borrow_mut();
-        if ligar && g.is_empty() {
-            let fora = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
-            for (a, b) in [(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND), (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND), (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND), (EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE)] {
-                let h = SetWinEventHook(a, b, None, Some(evento), 0, 0, fora);
-                if !h.is_invalid() {
-                    g.push(h);
-                }
-            }
-        } else if !ligar {
-            for h in g.drain(..) {
-                let _ = UnhookWinEvent(h);
-            }
-        }
-    });
+    crate::janelas_vivas::mudou()
 }
 
 /// A janela da barra e se ela está em foco, para a thread do mouse do controle (que não vê
@@ -332,29 +469,26 @@ fn marcar_foco(b: &mut Barra, foco: bool) {
 
 thread_local! {
     static BARRAS: RefCell<Vec<Barra>> = const { RefCell::new(Vec::new()) };
-    static FIXADOS: RefCell<(Option<Instant>, Vec<(PathBuf, String, String)>)> = const { RefCell::new((None, Vec::new())) };
     /// O último pedido veio do controle (o cursor acompanha a janela) ou do mouse?
     static PELO_CONTROLE: Cell<bool> = const { Cell::new(false) };
-    /// A barra clicada, o ícone e o botão do mouse.
-    static CLIQUE: Cell<Option<(usize, usize, u32)>> = const { Cell::new(None) };
-    static GANCHOS: RefCell<Vec<windows::Win32::UI::Accessibility::HWINEVENTHOOK>> = const { RefCell::new(Vec::new()) };
+    /// O que o mouse pediu, na barra e na prévia, e o laço ainda não fez.
+    static PEDIDAS: RefCell<Vec<Acao>> = const { RefCell::new(Vec::new()) };
     /// As janelas que piscaram pedindo atenção e ainda não foram vistas.
     static CHAMANDO: RefCell<std::collections::HashSet<usize>> = RefCell::new(Default::default());
     /// A janela que já recebeu o pedido de fechar, e quando.
     static FECHANDO: Cell<Option<(usize, Instant)>> = const { Cell::new(None) };
     /// As janelas já vistas no modo livre; a que não está aqui acabou de nascer.
     static CONHECIDAS: RefCell<Option<std::collections::HashSet<usize>>> = const { RefCell::new(None) };
-    static MUDOU: Cell<bool> = const { Cell::new(false) };
     static CLASSE: Cell<bool> = const { Cell::new(false) };
 }
 
 /// A pasta dos atalhos fixados na barra do Windows.
-fn pasta_fixados() -> Option<PathBuf> {
+pub fn pasta_fixados() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("APPDATA")?).join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar"))
 }
 
-/// Os fixados: (atalho, executável em minúsculas, nome), na ordem em que foram fixados.
-fn ler_fixados() -> Vec<(PathBuf, String, String)> {
+/// Os fixados, na ordem da barra do Windows.
+pub fn ler_fixados() -> Vec<Fixado> {
     let Some(pasta) = pasta_fixados() else { return Vec::new() };
     let Ok(lista) = std::fs::read_dir(pasta) else { return Vec::new() };
     let mut atalhos: Vec<(std::time::SystemTime, PathBuf)> = lista
@@ -369,10 +503,10 @@ fn ler_fixados() -> Vec<(PathBuf, String, String)> {
     atalhos
         .into_iter()
         .map(|p| {
-            let exe = unsafe { destino(&p) }.unwrap_or_default().to_lowercase();
+            let (exe, aumid) = unsafe { destino(&p) }.unwrap_or_default();
             let nome = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
             let nome = nome_do_fixado(nome, &exe);
-            (p, exe, nome)
+            Fixado { atalho: p, exe, nome, aumid }
         })
         .collect()
 }
@@ -383,9 +517,9 @@ fn nome_do_fixado(nome: String, exe: &str) -> String {
     if nosso && matches!(nome.as_str(), "Tungsten" | "Vitrine") { "Matrix".into() } else { nome }
 }
 
-/// O executável para onde o atalho aponta. Um atalho de app da Loja não aponta para
-/// arquivo nenhum: vazio.
-unsafe fn destino(lnk: &std::path::Path) -> Option<String> {
+/// O executável para onde o atalho aponta, em minúsculas, e o nome do app para o Windows. Um
+/// atalho de app da Loja não aponta para arquivo nenhum: vazio, e o nome é que diz qual é.
+unsafe fn destino(lnk: &std::path::Path) -> Option<(String, String)> {
     use windows::Win32::System::Com::*;
     use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
     crate::covers::init_com();
@@ -394,10 +528,15 @@ unsafe fn destino(lnk: &std::path::Path) -> Option<String> {
     let largo: Vec<u16> = lnk.as_os_str().encode_wide_z();
     arquivo.Load(PCWSTR(largo.as_ptr()), STGM_READ).ok()?;
     let mut caminho = [0u16; 520];
-    link.GetPath(&mut caminho, std::ptr::null_mut(), 0).ok()?;
+    let _ = link.GetPath(&mut caminho, std::ptr::null_mut(), 0);
     let n = caminho.iter().position(|&c| c == 0).unwrap_or(caminho.len());
-    let s = String::from_utf16_lossy(&caminho[..n]);
-    (!s.is_empty()).then_some(s)
+    let mut exe = String::from_utf16_lossy(&caminho[..n]).to_lowercase();
+    let aumid = link.cast().ok().and_then(|l| crate::alternar::nome_na_loja(&l)).unwrap_or_default();
+    // O Explorador de Arquivos é fixado sem dizer o arquivo.
+    if exe.is_empty() && aumid.eq_ignore_ascii_case("Microsoft.Windows.Explorer") {
+        exe = format!(r"{}\explorer.exe", std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).to_lowercase();
+    }
+    Some((exe, aumid))
 }
 
 trait Largo {
@@ -408,18 +547,6 @@ impl Largo for std::ffi::OsStr {
         use std::os::windows::ffi::OsStrExt;
         self.encode_wide().chain(Some(0)).collect()
     }
-}
-
-/// O ícone do arquivo (atalho ou executável), já com o alfa multiplicado, como o Shell dá.
-unsafe fn icone(caminho: &str, lado: i32) -> Option<HBITMAP> {
-    use windows::Win32::UI::Shell::{IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT};
-    if caminho.is_empty() {
-        return None;
-    }
-    crate::covers::init_com();
-    let largo: Vec<u16> = caminho.encode_utf16().chain(Some(0)).collect();
-    let item: IShellItemImageFactory = SHCreateItemFromParsingName(PCWSTR(largo.as_ptr()), None).ok()?;
-    item.GetImage(SIZE { cx: lado, cy: lado }, SIIGBF_ICONONLY | SIIGBF_RESIZETOFIT).ok()
 }
 
 /// A ORDEM DOS FIXADOS é a da barra do Windows. Ela está no registro, num bloco de formato
@@ -460,6 +587,12 @@ fn aviso_de_shell() -> u32 {
     *M.get_or_init(|| unsafe { RegisterWindowMessageW(w!("SHELLHOOK")) })
 }
 
+/// O Explorer reiniciou e refez as barras dele.
+fn aviso_de_barra_nova() -> u32 {
+    static M: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *M.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) })
+}
+
 /// A faixa da barra: a que o Windows reserva para a dele, ou (sem barra do Windows ali, ou
 /// com ela em ocultar automaticamente) uma do mesmo tamanho no pé da tela. `nossa`: a que
 /// já reservamos, que não pode ser medida de novo como se fosse do Windows.
@@ -474,7 +607,7 @@ fn faixa(t: &crate::encaixe::Tela, nossa: Option<RECT>) -> RECT {
     RECT { left: m.left, top: m.bottom - altura, right: m.right, bottom: m.bottom }
 }
 
-unsafe fn criar_fonte(altura: i32, peso: i32) -> HFONT {
+pub unsafe fn criar_fonte(altura: i32, peso: i32) -> HFONT {
     crate::text::registrar_fontes();
     CreateFontW(-altura.max(8), 0, 0, 0, peso, 0, 0, 0, DEFAULT_CHARSET.0 as u32, OUT_DEFAULT_PRECIS.0 as u32, CLIP_DEFAULT_PRECIS.0 as u32, CLEARTYPE_QUALITY.0 as u32, 0, w!("Tungsten Sans Medium"))
 }
@@ -495,7 +628,9 @@ unsafe fn criar() -> Option<HWND> {
     let canto = DWMWCP_DONOTROUND;
     let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &canto as *const _ as *const _, std::mem::size_of_val(&canto) as u32);
     // A Tungsten roda como administrador: o aviso só passa com a licença explícita.
-    let _ = ChangeWindowMessageFilterEx(hwnd, aviso_de_shell(), MSGFLT_ALLOW, None);
+    for aviso in [aviso_de_shell(), aviso_de_barra_nova()] {
+        let _ = ChangeWindowMessageFilterEx(hwnd, aviso, MSGFLT_ALLOW, None);
+    }
     let _ = RegisterShellHookWindow(hwnd);
     Some(hwnd)
 }
@@ -517,7 +652,7 @@ pub fn atualizar(console: HMONITOR, passiva: bool, outras: bool) {
     unsafe {
         let frente = GetAncestor(GetForegroundWindow(), GA_ROOT);
         let telas = crate::encaixe::telas();
-        avisos(passiva || focada);
+        crate::janelas_vivas::ligar(crate::janelas_vivas::Dono::Barra, passiva || focada);
         if !passiva {
             CONHECIDAS.with(|c| *c.borrow_mut() = None);
         }
@@ -554,11 +689,11 @@ pub fn atualizar(console: HMONITOR, passiva: bool, outras: bool) {
             trocar_registro(0, hwnd.0 as usize);
             BARRAS.with(|b| b.borrow_mut().push(Barra::nova(hwnd, t.alca)));
         }
-        let mut janelas = crate::alternar::listar(HWND::default());
-        janelas.retain(|j| !crate::alternar::fora_da_barra(HWND(j.hwnd as *mut _)));
+        let retrato = crate::janelas_vivas::retrato();
+        let janelas = &retrato.janelas;
         if passiva {
             for h in novas(janelas.iter().map(|j| j.hwnd)) {
-                if crate::encaixe::AGRESSIVO.load(std::sync::atomic::Ordering::Relaxed) && crate::mouse_controle::controle_em_uso() && !crate::alternar::pedido_de_admin(HWND(h as *mut _)) {
+                if crate::encaixe::AGRESSIVO.load(std::sync::atomic::Ordering::Relaxed) && crate::mouse_controle::controle_em_uso() && !retrato.admin.contains(&h) {
                     crate::encaixe::assumir(h);
                 }
             }
@@ -567,17 +702,13 @@ pub fn atualizar(console: HMONITOR, passiva: bool, outras: bool) {
             let mut c = c.borrow_mut();
             c.retain(|h| *h != frente.0 as usize && IsWindow(HWND(*h as *mut _)).as_bool());
             let mut c = c.clone();
-            c.extend(janelas.iter().map(|j| j.hwnd).filter(|h| crate::alternar::pedido_de_admin(HWND(*h as *mut _))));
+            c.extend(&retrato.admin);
             c
         });
         let onde: HashMap<usize, u8> = janelas
             .iter()
-            .filter_map(|j| {
-                let m = crate::monitors::of_window(HWND(j.hwnd as *mut _)).0 as isize;
-                telas.iter().position(|t| t.alca == m).map(|i| (j.hwnd, i as u8 + 1))
-            })
+            .filter_map(|j| telas.iter().position(|t| t.alca == j.tela).map(|i| (j.hwnd, i as u8 + 1)))
             .collect();
-        let fixados = fixados();
         let minuto = agora_minuto();
         BARRAS.with(|todas| {
             let mut todas = todas.borrow_mut();
@@ -597,6 +728,7 @@ pub fn atualizar(console: HMONITOR, passiva: bool, outras: bool) {
                         marcar_foco(b, false);
                         b.arrumando = None;
                         b.pedido_em = None;
+                        crate::barra_previa::fechar();
                     }
                 }
                 // Um app de verdade em tela cheia (vídeo, apresentação) fica sem a barra por
@@ -612,25 +744,27 @@ pub fn atualizar(console: HMONITOR, passiva: bool, outras: bool) {
                 reservar(b, t, passiva);
                 if !(b.passiva || focada) {
                     if IsWindowVisible(b.hwnd).as_bool() {
-                        b.cursor.refazer(b.itens.len(), None);
-                        let _ = ShowWindow(b.hwnd, SW_HIDE);
+                        b.sumir();
                     }
                     continue;
                 }
-                if !focada && !e_barra(frente.0 as usize) {
+                let mut mudou = era_principal != b.principal || eram_varias != b.varias_telas;
+                if !focada && !e_barra(frente.0 as usize) && b.frente != frente.0 as usize {
                     b.frente = frente.0 as usize;
+                    mudou = true;
                 }
                 let mut itens = if b.principal {
-                    juntar(&fixados, &janelas)
+                    juntar(&retrato.fixados, janelas)
                 } else {
                     let dela: Vec<_> = janelas.iter().filter(|j| onde.get(&j.hwnd) == Some(&numero)).cloned().collect();
                     juntar(&[], &dela)
                 };
+                assentar(&mut itens, &b.itens);
                 marcar_telas(&mut itens, numero, &onde);
                 for i in &mut itens {
                     i.chama = i.janelas.iter().any(|(h, _)| chamando.contains(h));
                 }
-                let mut mudou = era_principal != b.principal || eram_varias != b.varias_telas;
+                let mut refez = false;
                 if itens != b.itens {
                     // O foco segue o programa, não a posição: uma janela que abre ou fecha no
                     // meio não pode trocar o alvo do próximo botão.
@@ -641,7 +775,7 @@ pub fn atualizar(console: HMONITOR, passiva: bool, outras: bool) {
                     b.itens = itens;
                     let sobre = b.cursor.sobre.and_then(|_| icone_no_cursor(b));
                     b.cursor.refazer(b.itens.len(), sobre);
-                    mudou = true;
+                    refez = true;
                 }
                 let r = faixa(t, b.reservada.map(|r| r.0));
                 if r != b.faixa || b.fonte.is_invalid() {
@@ -659,7 +793,14 @@ pub fn atualizar(console: HMONITOR, passiva: bool, outras: bool) {
                         b.altura_fonte = h;
                     }
                 }
-                let _ = SetWindowPos(b.hwnd, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                if !no_lugar(b.hwnd, r) {
+                    let _ = SetWindowPos(b.hwnd, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                }
+                if refez || mudou {
+                    b.pedir_icones();
+                    mudou = true;
+                }
+                b.acertar_previa();
                 if mudou || minuto != b.minuto {
                     b.minuto = minuto;
                     let _ = InvalidateRect(b.hwnd, None, false);
@@ -667,6 +808,26 @@ pub fn atualizar(console: HMONITOR, passiva: bool, outras: bool) {
             }
         });
     }
+}
+
+/// A barra já está à vista, neste retângulo e sem ninguém por cima? Então não há o que pedir.
+unsafe fn no_lugar(h: HWND, r: RECT) -> bool {
+    let mut atual = RECT::default();
+    if !IsWindowVisible(h).as_bool() || GetWindowRect(h, &mut atual).is_err() || atual != r || GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 == 0 {
+        return false;
+    }
+    let mut acima = h;
+    for _ in 0..256 {
+        acima = GetWindow(acima, GW_HWNDPREV).unwrap_or_default();
+        if acima.0.is_null() {
+            return true;
+        }
+        let mut a = RECT::default();
+        if IsWindowVisible(acima).as_bool() && !e_barra(acima.0 as usize) && GetWindowRect(acima, &mut a).is_ok() && a.left < r.right && a.right > r.left && a.top < r.bottom && a.bottom > r.top {
+            return false;
+        }
+    }
+    false
 }
 
 /// As janelas que nasceram desde a última volta. Na primeira, nenhuma: as que já estavam
@@ -712,8 +873,7 @@ unsafe fn esconder(b: &mut Barra) {
         crate::encaixe::devolver(b.hwnd);
     }
     if IsWindowVisible(b.hwnd).as_bool() {
-        b.cursor.refazer(b.itens.len(), None);
-        let _ = ShowWindow(b.hwnd, SW_HIDE);
+        b.sumir();
     }
 }
 
@@ -744,23 +904,17 @@ unsafe fn cobre_a_tela(janela: HWND, tela: RECT) -> bool {
     if janela.0.is_null() || crate::monitors::is_shell(janela) {
         return false;
     }
-    // Maximizada com barra de título não é tela cheia, mesmo numa tela sem faixa reservada.
-    if IsZoomed(janela).as_bool() && GetWindowLongW(janela, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0 {
+    // Um enfeite do tamanho da tela (o clique passa, ou nunca toma a frente) não é tela cheia.
+    if crate::alternar::atravessa(janela) || GetWindowLongW(janela, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0 != 0 {
         return false;
     }
+    // Maximizada não é tela cheia, mesmo numa tela sem faixa reservada; o vídeo em tela cheia de
+    // um navegador que estava maximizado é.
     let mut r = RECT::default();
-    GetWindowRect(janela, &mut r).is_ok() && crate::monitors::covers(r, None, tela)
-}
-
-/// Os fixados, relidos de vez em quando.
-fn fixados() -> Vec<(PathBuf, String, String)> {
-    FIXADOS.with(|f| {
-        let mut f = f.borrow_mut();
-        if f.0.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
-            *f = (Some(Instant::now()), ler_fixados());
-        }
-        f.1.clone()
-    })
+    let mut classe = [0u16; 128];
+    let n = GetClassNameW(janela, &mut classe).max(0) as usize;
+    let estilo = WINDOW_STYLE(GetWindowLongW(janela, GWL_STYLE) as u32);
+    GetWindowRect(janela, &mut r).is_ok() && crate::smooth::janelas::is_fullscreen_window(&String::from_utf16_lossy(&classe[..n]), estilo, IsZoomed(janela).as_bool(), r, tela)
 }
 
 /// A barra em foco, se há uma.
@@ -788,6 +942,7 @@ pub fn focar(console: HMONITOR, outras: bool) {
             if let Some(b) = todas.iter_mut().find(|b| b.tela == console.0 as isize) {
                 marcar_foco(b, true);
                 b.arrumando = None;
+                b.escolha = None;
                 b.pedido_em = Some(Instant::now());
             }
             for b in todas.iter_mut() {
@@ -802,6 +957,7 @@ pub fn focar(console: HMONITOR, outras: bool) {
             b.foco = b.itens.iter().position(|i| i.janelas.iter().any(|(h, _)| *h == b.frente)).unwrap_or(0);
             let _ = InvalidateRect(b.hwnd, None, false);
             tomar_frente(b.hwnd);
+            b.previa_do_foco();
         });
     }
 }
@@ -821,6 +977,7 @@ unsafe fn outra_barra(passo: i32) {
         let _ = InvalidateRect(todas[de].hwnd, None, false);
         let b = &mut todas[para];
         marcar_foco(b, true);
+        b.escolha = None;
         b.pedido_em = Some(Instant::now());
         b.anterior = anterior;
         b.frente = frente;
@@ -830,6 +987,7 @@ unsafe fn outra_barra(passo: i32) {
         if !SetForegroundWindow(b.hwnd).as_bool() {
             tomar_frente(b.hwnd);
         }
+        b.previa_do_foco();
     });
 }
 
@@ -865,6 +1023,7 @@ pub fn soltar(devolver: bool) {
             marcar_foco(b, false);
             b.arrumando = None;
             b.pedido_em = None;
+            crate::barra_previa::fechar();
             // Nunca para uma janela encoberta (a Pesquisa fechada): ela seguraria o foco invisível.
             if devolver && GetForegroundWindow() == b.hwnd {
                 if IsWindow(b.anterior).as_bool() && !crate::monitors::encoberta(b.anterior) {
@@ -880,8 +1039,7 @@ pub fn soltar(devolver: bool) {
             }
             for b in todas.iter_mut() {
                 if !b.passiva {
-                    b.cursor.refazer(b.itens.len(), None);
-                    let _ = ShowWindow(b.hwnd, SW_HIDE);
+                    b.sumir();
                 } else {
                     let _ = InvalidateRect(b.hwnd, None, false);
                 }
@@ -918,16 +1076,23 @@ pub fn entrada(kind: crate::input::Kind) -> Option<Acao> {
         let acao = match kind {
             Kind::Move(Direction::Left) if n > 0 => {
                 b.foco = (b.foco + n - 1) % n;
+                b.escolha = None;
                 None
             }
             Kind::Move(Direction::Right) if n > 0 => {
                 b.foco = (b.foco + 1) % n;
+                b.escolha = None;
                 None
             }
-            Kind::Accept => b.itens.get(b.foco).and_then(|i| acao_de(i, b.anterior.0 as usize, b.tela)),
-            Kind::Alternate => b.itens.get(b.foco).and_then(|i| i.janelas.first()).map(|(h, _)| fechar_ou_forcar(*h, Instant::now())),
+            Kind::Move(d @ (Direction::Up | Direction::Down)) => {
+                b.escolha = b.itens.get(b.foco).and_then(|i| vizinha_na_previa(i, b.alvo_do_foco(), d == Direction::Up));
+                None
+            }
+            Kind::Accept => b.alvo_do_foco().map(Acao::Trazer).or_else(|| b.itens.get(b.foco).and_then(|i| acao_de(i, b.anterior.0 as usize, b.tela))),
+            Kind::Alternate => b.alvo_do_foco().map(|h| fechar_ou_forcar(h, Instant::now())),
             Kind::Search => {
-                if let Some(h) = b.itens.get(b.foco).and_then(|i| janela_a_arrumar(i, b.anterior.0 as usize)) {
+                let escolhida = b.escolha.and(b.alvo_do_foco());
+                if let Some(h) = escolhida.or_else(|| b.itens.get(b.foco).and_then(|i| janela_a_arrumar(i, b.anterior.0 as usize))) {
                     b.arrumando = Some(h);
                     crate::encaixe::comecar(h);
                 }
@@ -944,14 +1109,22 @@ pub fn entrada(kind: crate::input::Kind) -> Option<Acao> {
         unsafe {
             let _ = InvalidateRect(b.hwnd, None, false);
         }
+        b.previa_do_foco();
         acao
     })
     .flatten()
 }
 
+/// A janela seguinte (ou a anterior) entre as do ícone, dando a volta.
+fn vizinha_na_previa(item: &Item, de: Option<usize>, seguinte: bool) -> Option<usize> {
+    let n = item.janelas.len();
+    let i = item.janelas.iter().position(|(h, _)| Some(*h) == de)?;
+    item.janelas.get((i + if seguinte { 1 } else { n - 1 }) % n).map(|(h, _)| *h)
+}
+
 /// A janela que o Y arruma: a do programa que estava na frente, ou a mais recente dele.
 fn janela_a_arrumar(item: &Item, frente: usize) -> Option<usize> {
-    item.janelas.iter().find(|(h, _)| *h == frente).or(item.janelas.first()).map(|(h, _)| *h)
+    item.janelas.iter().find(|(h, _)| *h == frente).or(item.mais_recente()).map(|(h, _)| *h)
 }
 
 /// Os botões enquanto uma janela é arrumada.
@@ -984,15 +1157,19 @@ fn arrumar(kind: crate::input::Kind) -> Option<Acao> {
     .flatten()
 }
 
-/// O clique (mouse ou cursor do controle) num ícone, desde a última volta.
-pub fn clique() -> Option<Acao> {
-    let (h, i, botao) = CLIQUE.take()?;
-    PELO_CONTROLE.set(false);
-    BARRAS.with(|b| {
-        let b = b.borrow();
-        let b = b.iter().find(|b| b.hwnd.0 as usize == h)?;
-        acao_do_mouse(b.itens.get(i)?, b.frente, b.tela, botao)
-    })
+/// O que o mouse (ou o cursor do controle) pediu desde a última volta, na ordem.
+pub fn cliques() -> Vec<Acao> {
+    let v = PEDIDAS.take();
+    if !v.is_empty() {
+        PELO_CONTROLE.set(false);
+    }
+    v
+}
+
+/// Põe um pedido na fila do laço e o acorda.
+pub fn pedir_acao(a: Acao) {
+    PEDIDAS.with(|p| p.borrow_mut().push(a));
+    crate::wake::notify();
 }
 
 /// O que cada botão do mouse faz num ícone. O direito age na hora e não devolve nada.
@@ -1019,7 +1196,8 @@ pub fn pelo_controle() -> bool {
 /// Fecha as barras (a Tungsten está saindo).
 pub fn destruir() {
     unsafe {
-        avisos(false);
+        crate::janelas_vivas::ligar(crate::janelas_vivas::Dono::Barra, false);
+        crate::barra_previa::destruir();
         for b in BARRAS.with(|b| std::mem::take(&mut *b.borrow_mut())) {
             b.desfazer();
         }
@@ -1063,6 +1241,23 @@ unsafe fn cursor(h: HWND, f: impl FnOnce(&Barra) -> (Option<usize>, bool)) {
             let mut aviso = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
             let _ = TrackMouseEvent(&mut aviso);
         }
+        // Com o controle na barra, a prévia é a do foco dele.
+        if b.cursor.sobre != sobre && !b.focada {
+            match sobre.and_then(|i| b.previa_de(i)) {
+                Some(p) if p.janelas.is_empty() => {
+                    let _ = KillTimer(h, RELOGIO_DA_PREVIA);
+                    crate::barra_previa::fechar();
+                }
+                Some(p) if crate::barra_previa::aberta() => crate::barra_previa::mostrar(p),
+                Some(_) => {
+                    SetTimer(h, RELOGIO_DA_PREVIA, crate::barra_previa::ABRIR.as_millis() as u32, None);
+                }
+                None => {
+                    let _ = KillTimer(h, RELOGIO_DA_PREVIA);
+                    crate::barra_previa::largar();
+                }
+            }
+        }
         (b.cursor.sobre, b.cursor.apertado) = (sobre, apertado);
         b.cursor.luz.resize(b.itens.len(), 0.);
         if crate::motion::system_prefers_reduced() || !IsWindowVisible(h).as_bool() {
@@ -1087,13 +1282,15 @@ unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
         WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
             let x = (lp.0 & 0xffff) as i16 as i32;
             cursor(h, |b| (icone_em(b, x), false));
-            let i = BARRAS.with(|b| {
+            let _ = KillTimer(h, RELOGIO_DA_PREVIA);
+            crate::barra_previa::fechar();
+            let acao = BARRAS.with(|b| {
                 let b = b.try_borrow().ok()?;
-                icone_em(b.iter().find(|b| b.hwnd == h)?, x)
+                let b = b.iter().find(|b| b.hwnd == h)?;
+                acao_do_mouse(b.itens.get(icone_em(b, x)?)?, b.frente, b.tela, m)
             });
-            if let Some(i) = i {
-                CLIQUE.set(Some((h.0 as usize, i, m)));
-                crate::wake::notify();
+            if let Some(a) = acao {
+                pedir_acao(a);
             }
             LRESULT(0)
         }
@@ -1124,15 +1321,48 @@ unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
             });
             LRESULT(0)
         }
+        WM_TIMER if wp.0 == RELOGIO_DA_PREVIA => {
+            let _ = KillTimer(h, RELOGIO_DA_PREVIA);
+            BARRAS.with(|b| {
+                let Ok(b) = b.try_borrow() else { return };
+                if let Some(p) = b.iter().find(|b| b.hwnd == h).and_then(|b| b.previa_de(b.cursor.sobre?)) {
+                    crate::barra_previa::mostrar(p);
+                }
+            });
+            LRESULT(0)
+        }
+        CHEGOU_ICONE => {
+            let _ = InvalidateRect(h, None, false);
+            crate::barra_previa::repintar();
+            LRESULT(0)
+        }
         _ if m == aviso_de_shell() => {
-            if wp.0 as u32 & 0xffff == HSHELL_REDRAW | HSHELL_HIGHBIT {
-                CHAMANDO.with(|c| {
-                    if let Ok(mut c) = c.try_borrow_mut() {
-                        c.insert(lp.0 as usize);
-                    }
-                });
-                MUDOU.set(true);
+            match wp.0 as u32 & 0xffff {
+                f if f == HSHELL_REDRAW | HSHELL_HIGHBIT => {
+                    CHAMANDO.with(|c| {
+                        if let Ok(mut c) = c.try_borrow_mut() {
+                            c.insert(lp.0 as usize);
+                        }
+                    });
+                    crate::janelas_vivas::avisar();
+                }
+                // Um título novo, ou uma janela que nasceu ou morreu.
+                HSHELL_REDRAW | HSHELL_WINDOWCREATED | HSHELL_WINDOWDESTROYED => crate::janelas_vivas::reler(),
+                _ => {}
             }
+            LRESULT(0)
+        }
+        _ if m == aviso_de_barra_nova() => {
+            // O Explorer novo não sabe das faixas reservadas: a próxima volta pede de novo, já.
+            BARRAS.with(|b| {
+                if let Ok(mut b) = b.try_borrow_mut() {
+                    for r in b.iter_mut().filter_map(|b| b.reservada.as_mut()) {
+                        r.1 = Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or(r.1);
+                    }
+                }
+            });
+            crate::janelas_vivas::avisar();
+            crate::janelas_vivas::reler();
             LRESULT(0)
         }
         WM_PAINT => {
@@ -1152,7 +1382,7 @@ unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
-fn cor(r: u8, g: u8, b: u8) -> COLORREF {
+pub fn cor(r: u8, g: u8, b: u8) -> COLORREF {
     let [r, g, b] = crate::matrix::da_janela([r, g, b]);
     COLORREF(r as u32 | (g as u32) << 8 | (b as u32) << 16)
 }
@@ -1171,7 +1401,7 @@ fn lado_com_luz(lado: i32, luz: f32) -> i32 {
     lado + (lado as f32 * 0.125 * luz * (2. - luz) / 2.).round() as i32 * 2
 }
 
-unsafe fn caixa(dc: HDC, r: RECT, raio: i32, c: COLORREF) {
+pub unsafe fn caixa(dc: HDC, r: RECT, raio: i32, c: COLORREF) {
     let pincel = CreateSolidBrush(c);
     let antes = SelectObject(dc, pincel);
     let _ = RoundRect(dc, r.left, r.top, r.right + 1, r.bottom + 1, raio, raio);
@@ -1179,7 +1409,7 @@ unsafe fn caixa(dc: HDC, r: RECT, raio: i32, c: COLORREF) {
     let _ = DeleteObject(pincel);
 }
 
-unsafe fn texto(dc: HDC, s: &str, mut r: RECT, c: COLORREF, formato: DRAW_TEXT_FORMAT) {
+pub unsafe fn texto(dc: HDC, s: &str, mut r: RECT, c: COLORREF, formato: DRAW_TEXT_FORMAT) {
     if s.is_empty() || r.right <= r.left {
         return;
     }
@@ -1196,6 +1426,20 @@ unsafe fn medir(dc: HDC, s: &str) -> i32 {
     let largo: Vec<u16> = s.encode_utf16().collect();
     let _ = GetTextExtentPoint32W(dc, &largo, &mut t);
     t.cx
+}
+
+/// O ícone neste lugar, do tamanho que houver. Diz se havia algum.
+pub unsafe fn desenhar_icone(dc: HDC, chave: &str, x: i32, y: i32, lado: i32) -> bool {
+    let Some(bitmap) = crate::barra_icones::pegar(chave, lado) else { return false };
+    let fonte = CreateCompatibleDC(dc);
+    let velho = SelectObject(fonte, bitmap);
+    let mut info = BITMAP::default();
+    GetObjectW(bitmap, std::mem::size_of::<BITMAP>() as i32, Some(&mut info as *mut _ as *mut _));
+    let mistura = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+    let _ = GdiAlphaBlend(dc, x, y, lado, lado, fonte, 0, 0, info.bmWidth, info.bmHeight.abs(), mistura);
+    SelectObject(fonte, velho);
+    let _ = DeleteDC(fonte);
+    true
 }
 
 unsafe fn pintar(dc: HDC, b: &mut Barra) {
@@ -1221,7 +1465,7 @@ unsafe fn pintar(dc: HDC, b: &mut Barra) {
     let claro = tom(cor(246, 243, 238), cor(255, 255, 255));
     let laranja = tom(cor(255, 160, 46), cor(90, 209, 104));
     let raio = |lado: i32| if xbox { lado / 14 } else { lado / 4 };
-    let lado_parado = ((h as f32) * 0.62) as i32;
+    let lado_parado = lado_parado(h);
 
     /* ---- os ícones ---- */
     let pos = posicoes(b.itens.len(), w, h);
@@ -1247,27 +1491,14 @@ unsafe fn pintar(dc: HDC, b: &mut Barra) {
             caixa(mem, quadro, raio(lado), aceso(cor_do_fundo));
         }
         let chave = item.chave_icone();
-        let ico = *b.icones.entry(format!("{chave}@{lado_icone}")).or_insert_with(|| icone(&chave, lado_icone));
         let (ix, iy) = (x + (lado - lado_icone) / 2, (h - lado_icone) / 2 - h / 20);
-        match ico {
-            Some(bitmap) => {
-                let fonte_dc = CreateCompatibleDC(mem);
-                let velho = SelectObject(fonte_dc, bitmap);
-                let mut info = BITMAP::default();
-                GetObjectW(bitmap, std::mem::size_of::<BITMAP>() as i32, Some(&mut info as *mut _ as *mut _));
-                let mistura = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
-                let _ = GdiAlphaBlend(mem, ix, iy, lado_icone, lado_icone, fonte_dc, 0, 0, info.bmWidth, info.bmHeight.abs(), mistura);
-                SelectObject(fonte_dc, velho);
-                let _ = DeleteDC(fonte_dc);
-            }
-            None => {
-                // Sem ícone: a inicial do nome num quadrado.
-                let r = RECT { left: ix, top: iy, right: ix + lado_icone, bottom: iy + lado_icone };
-                caixa(mem, r, raio(lado_icone), tom(cor(70, 66, 62), cor(76, 76, 76)));
-                SelectObject(mem, b.fonte);
-                let inicial: String = item.nome.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
-                texto(mem, &inicial, r, claro, DT_CENTER);
-            }
+        if !desenhar_icone(mem, &chave, ix, iy, lado_icone) {
+            // Sem ícone (ou antes de ele chegar): a inicial do nome num quadrado.
+            let r = RECT { left: ix, top: iy, right: ix + lado_icone, bottom: iy + lado_icone };
+            caixa(mem, r, raio(lado_icone), tom(cor(70, 66, 62), cor(76, 76, 76)));
+            SelectObject(mem, b.fonte);
+            let inicial: String = item.nome.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
+            texto(mem, &inicial, r, claro, DT_CENTER);
         }
         // O traço de aberto: laranja (ou escuro, no foco) para o da frente.
         if !item.janelas.is_empty() {
@@ -1295,7 +1526,8 @@ unsafe fn pintar(dc: HDC, b: &mut Barra) {
         let titulo = b.itens.iter().flat_map(|i| &i.janelas).find(|(j, _)| *j == a).map_or("", |(_, t)| t.as_str());
         format!("Arrumando: {titulo}")
     } else if let Some(i) = if b.focada { Some(b.foco) } else { b.cursor.sobre } {
-        b.itens.get(i).map(|i| i.janelas.first().map_or(i.nome.clone(), |(_, t)| t.clone())).unwrap_or_default()
+        let alvo = if b.focada { b.alvo_do_foco() } else { None };
+        b.itens.get(i).map(|i| i.janelas.iter().find(|(h, _)| Some(*h) == alvo).or(i.mais_recente()).map_or(i.nome.clone(), |(_, t)| t.clone())).unwrap_or_default()
     } else {
         b.itens.iter().find_map(|i| i.janelas.iter().find(|(j, _)| *j == b.frente).map(|(_, t)| t.clone())).unwrap_or_default()
     };
@@ -1314,12 +1546,15 @@ unsafe fn pintar(dc: HDC, b: &mut Barra) {
         let (vermelho, azul, verde, amarelo, cinza) = (tom(cor(210, 64, 64), cor(223, 122, 114)), tom(cor(44, 124, 222), cor(118, 169, 220)), tom(cor(60, 170, 60), cor(134, 192, 108)), tom(cor(206, 160, 30), cor(217, 183, 102)), tom(cor(96, 91, 86), cor(200, 200, 200)));
         // Da direita para a esquerda; numa tela estreita, as últimas não cabem e saem.
         let forcar = crate::encaixe::AGRESSIVO.load(std::sync::atomic::Ordering::Relaxed)
-            && b.itens.get(b.foco).and_then(|i| i.janelas.first()).is_some_and(|(h, _)| fechando(*h, Instant::now()).is_some());
+            && b.alvo_do_foco().is_some_and(|h| fechando(h, Instant::now()).is_some());
         let mut dicas: Vec<(&str, COLORREF, &str)> = if b.arrumando.is_some() {
             vec![("B", vermelho, "Desfazer"), ("A", verde, "Pronto"), ("X", azul, "Dividir"), ("+", cinza, "Encaixar")]
         } else {
             vec![("B", vermelho, "Voltar"), ("X", azul, if forcar { "Forçar" } else { "Fechar" }), ("A", verde, "Abrir"), ("Y", amarelo, "Arrumar")]
         };
+        if b.arrumando.is_none() && b.itens.get(b.foco).is_some_and(|i| i.janelas.len() > 1) {
+            dicas.push(("+", cinza, "Escolher"));
+        }
         if b.varias_telas {
             dicas.push(("LR", cinza, "Tela"));
             if b.arrumando.is_none() {
@@ -1364,12 +1599,15 @@ mod tests {
     use crate::alternar::Janela;
 
     fn janela(h: usize, exe: &str, titulo: &str) -> Janela {
-        Janela { hwnd: h, titulo: titulo.into(), icone: if exe.is_empty() { String::new() } else { format!("app-icone:{exe}") }, slot: -1 }
+        Janela { hwnd: h, titulo: titulo.into(), icone: if exe.is_empty() { String::new() } else { format!("app-icone:{exe}") }, slot: -1, ..Default::default() }
+    }
+    fn fixo(lnk: &str, exe: &str, nome: &str) -> Fixado {
+        Fixado { atalho: lnk.into(), exe: exe.into(), nome: nome.into(), aumid: String::new() }
     }
 
     #[test]
     fn janelas_vao_para_o_fixado_do_mesmo_programa() {
-        let fixados = vec![(PathBuf::from("firefox.lnk"), r"c:\ff\firefox.exe".to_string(), "Firefox".to_string()), (PathBuf::from("ex.lnk"), r"c:\windows\explorer.exe".to_string(), "Explorador".to_string())];
+        let fixados = vec![fixo("firefox.lnk", r"c:\ff\firefox.exe", "Firefox"), fixo("ex.lnk", r"c:\windows\explorer.exe", "Explorador")];
         let janelas = [janela(1, r"c:\ff\firefox.exe", "Gmail"), janela(2, r"c:\d\discord.exe", "Discord"), janela(3, r"c:\ff\firefox.exe", "YouTube"), janela(4, "", "Sem exe")];
         let itens = juntar(&fixados, &janelas);
         assert_eq!(itens.len(), 4);
@@ -1380,8 +1618,71 @@ mod tests {
     }
 
     #[test]
+    fn o_app_da_loja_se_junta_pelo_nome() {
+        let loja = |h: usize, exe: &str, aumid: &str| Janela { aumid: aumid.into(), ..janela(h, exe, "J") };
+        let fixados = [Fixado { aumid: "Fab.Calc_1!App".into(), ..fixo("calc.lnk", "", "Calculadora") }];
+        // O mesmo executável por baixo, dois apps.
+        let host = r"c:\windows\system32\wwahost.exe";
+        let itens = juntar(&fixados, &[loja(1, r"c:\program files\windowsapps\calc\calc.exe", "Fab.Calc_1!App"), loja(2, host, "Um_1!App"), loja(3, host, "Dois_1!App"), loja(4, host, "Um_1!App")]);
+        assert_eq!(itens.iter().map(|i| i.janelas.len()).collect::<Vec<_>>(), [1, 2, 1]);
+        assert_eq!(itens[0].chave_icone(), "calc.lnk");
+        assert_eq!(juntar(&[], &[loja(1, r"c:\program files\windowsapps\calc\calc.exe", "Fab.Calc_1!App")])[0].chave_icone(), r"shell:AppsFolder\Fab.Calc_1!App");
+        // O programa comum que diz um nome continua junto pelo executável.
+        let itens = juntar(&[fixo("ff.lnk", "ff.exe", "F")], &[loja(1, "ff.exe", "308046B0"), loja(2, "ff.exe", "")]);
+        assert_eq!((itens.len(), itens[0].janelas.len()), (1, 2));
+        assert_eq!(juntar(&[], &[janela(77, "", "Sem dono")])[0].chave_icone(), "janela:77");
+    }
+
+    #[test]
+    fn ninguem_troca_de_lugar_ao_ser_usado() {
+        let fixados = [fixo("f.lnk", "f.exe", "F")];
+        let refazer = |antes: &[Item], js: &[Janela]| { let mut v = juntar(&fixados, js); assentar(&mut v, antes); v };
+        let (a, a2, b, c) = (janela(1, "a.exe", "A"), janela(4, "a.exe", "A2"), janela(2, "b.exe", "B"), janela(3, "c.exe", "C"));
+        let nomes = |v: &[Item]| v.iter().map(|i| i.exe.clone()).collect::<Vec<_>>();
+        let um = refazer(&[], &[a.clone(), b.clone()]);
+        // O B foi usado, e o C nasceu na frente de todos.
+        let dois = refazer(&um, &[c.clone(), b.clone(), a.clone()]);
+        assert_eq!(nomes(&dois), ["f.exe", "a.exe", "b.exe", "c.exe"]);
+        // Outra janela do A, agora a mais recente: a ordem delas fica, e é ela que o clique traz.
+        let tres = refazer(&dois, &[a2.clone(), c.clone(), b.clone(), a.clone()]);
+        assert_eq!(nomes(&tres), nomes(&dois));
+        assert_eq!(tres[1].janelas.iter().map(|j| j.0).collect::<Vec<_>>(), [1, 4]);
+        assert_eq!(acao_de(&tres[1], 2, 7), Some(Acao::Trazer(4)));
+        // Três janelas: o clique passa por todas, e não só pelas duas últimas.
+        let a3 = janela(5, "a.exe", "A3");
+        let mut v = refazer(&tres, &[a3.clone(), a2.clone(), a.clone()]);
+        let mut vistas = vec![5];
+        for _ in 0..2 {
+            let Some(Acao::Trazer(h)) = acao_de(&v[1], *vistas.last().unwrap(), 7) else { panic!() };
+            vistas.push(h);
+            let mut js = vec![a.clone(), a2.clone(), a3.clone()];
+            js.sort_by_key(|j| j.hwnd != h);
+            v = refazer(&v, &js);
+        }
+        vistas.sort();
+        assert_eq!(vistas, [1, 4, 5]);
+        // O B fechou: os outros não se mexem.
+        assert_eq!(nomes(&refazer(&tres, &[c, a2, a])), ["f.exe", "a.exe", "c.exe"]);
+    }
+
+    #[test]
+    fn cima_e_baixo_escolhem_a_janela_que_o_a_traz() {
+        let i = Item { janelas: vec![(10, "a".into()), (11, "b".into()), (12, "c".into())], ..Item::default() };
+        assert_eq!(vizinha_na_previa(&i, Some(10), true), Some(11));
+        assert_eq!(vizinha_na_previa(&i, Some(10), false), Some(12));
+        assert_eq!(vizinha_na_previa(&i, Some(12), true), Some(10));
+        assert_eq!(vizinha_na_previa(&Item::default(), None, true), None);
+        let mut b = Barra { itens: vec![i], anterior: HWND(10 as *mut _), ..Barra::nova(HWND::default(), 0) };
+        assert_eq!(b.alvo_do_foco(), Some(11), "o da frente já está à vista: a próxima");
+        b.escolha = Some(12);
+        assert_eq!(b.alvo_do_foco(), Some(12));
+        b.escolha = Some(99);
+        assert_eq!(b.alvo_do_foco(), Some(11), "a escolhida fechou");
+    }
+
+    #[test]
     fn o_a_traz_abre_ou_passa_para_a_proxima_janela() {
-        let fechado = Item { nome: "Firefox".into(), exe: "ff.exe".into(), atalho: Some("ff.lnk".into()), janelas: vec![], tela: 0, chama: false };
+        let fechado = Item { nome: "Firefox".into(), exe: "ff.exe".into(), atalho: Some("ff.lnk".into()), janelas: vec![], ..Default::default() };
         assert_eq!(acao_de(&fechado, 0, 7), Some(Acao::Abrir { atalho: "ff.lnk".into(), exe: "ff.exe".into(), tela: 7 }));
         let duas = Item { janelas: vec![(10, "a".into()), (11, "b".into())], ..fechado.clone() };
         assert_eq!(acao_de(&duas, 99, 7), Some(Acao::Trazer(10)), "de fora, a mais recente");
@@ -1432,17 +1733,154 @@ mod tests {
         assert_eq!(v[3], PathBuf::from("Novo.lnk"), "sem o registro, a ordem fica");
     }
 
+    /// A barra de verdade com janelas de verdade de outros processos, numa área de trabalho
+    /// separada, que ninguém vê (`scripts/area-separada.py` a abre): do aviso do Windows à barra
+    /// refeita, e do clique ao pedido.
+    #[test]
+    #[ignore = "só na área de trabalho separada"]
+    fn a_barra_acompanha_as_janelas() {
+        use crate::teste_duas_telas::Filho;
+        assert!(std::env::var_os("MATRIX_AREA_SEPARADA").is_some(), "rode por scripts/area-separada.py");
+        fn resumo(nome: &str, mut t: Vec<f64>) {
+            t.sort_by(f64::total_cmp);
+            eprintln!("{nome:<44} mediana {:>8.3} ms | p99 {:>8.3} | pior {:>8.3}", t[t.len() / 2], t[t.len() * 99 / 100], t[t.len() - 1]);
+        }
+        let bombear = || unsafe {
+            let mut m = MSG::default();
+            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() { DispatchMessageW(&m); }
+        };
+        let itens = || BARRAS.with(|b| b.borrow()[0].itens.iter().map(|i| i.janelas.iter().map(|j| j.0).collect::<Vec<_>>()).filter(|v| !v.is_empty()).collect::<Vec<_>>());
+        unsafe {
+            let tela = MonitorFromWindow(GetDesktopWindow(), MONITOR_DEFAULTTOPRIMARY);
+            let filhos: Vec<Filho> = (0..3).map(|i| Filho::nascer(&format!("ajudante da barra {i}"))).collect();
+            let dela = |i: usize| filhos[i].1 .0 as usize;
+            let t = Instant::now();
+            atualizar(tela, true, false);
+            eprintln!("a barra nasce em {:.2} ms", t.elapsed().as_secs_f64() * 1e3);
+            // Os três são o mesmo programa: um ícone só.
+            assert_eq!(itens().iter().map(Vec::len).collect::<Vec<_>>(), [3]);
+
+            /* ---- do aviso à barra refeita ---- */
+            let mut avisos = Vec::new();
+            for vez in 0..200 {
+                let some = vez % 2 == 0;
+                let h = filhos[1].1;
+                let _ = ShowWindowAsync(h, if some { SW_HIDE } else { SW_SHOWNOACTIVATE });
+                while IsWindowVisible(h).as_bool() == some { std::hint::spin_loop(); }
+                let t = Instant::now();
+                loop {
+                    bombear();
+                    if mudou() { atualizar(tela, true, false); }
+                    if itens().iter().flatten().any(|j| *j == dela(1)) != some { break; }
+                    assert!(t.elapsed() < Duration::from_secs(3), "a barra não viu a janela");
+                    std::thread::yield_now();
+                }
+                avisos.push(t.elapsed().as_secs_f64() * 1e3);
+            }
+            resumo("a janela some ou aparece -> barra refeita", avisos);
+
+            /* ---- sem novidade ---- */
+            resumo("a volta da barra, sem novidade", (0..400).map(|_| { let t = Instant::now(); atualizar(tela, true, false); t.elapsed().as_secs_f64() * 1e3 }).collect());
+
+            /* ---- o clique ---- */
+            let (h, r, x) = BARRAS.with(|b| {
+                let b = b.borrow();
+                let b = &b[0];
+                let i = b.itens.iter().position(|i| !i.janelas.is_empty()).unwrap();
+                let (x, lado) = posicoes(b.itens.len(), b.faixa.right - b.faixa.left, b.faixa.bottom - b.faixa.top)[i];
+                (b.hwnd, b.faixa, x + lado / 2)
+            });
+            assert!(IsWindowVisible(h).as_bool() && r.right > r.left);
+            let ponto = LPARAM((x | (r.bottom - r.top) / 2 << 16) as isize);
+            let mut cliques_ms = Vec::new();
+            for _ in 0..200 {
+                let t = Instant::now();
+                let _ = PostMessageW(h, WM_LBUTTONUP, WPARAM(0), ponto);
+                bombear();
+                let v = cliques();
+                cliques_ms.push(t.elapsed().as_secs_f64() * 1e3);
+                assert!(matches!(v[..], [Acao::Trazer(_)]), "{v:?}");
+            }
+            resumo("o clique no ícone -> o pedido na mão do laço", cliques_ms);
+
+            /* ---- a prévia ---- */
+            let mut abrir = Vec::new();
+            for _ in 0..50 {
+                // Sem atender a fila no meio: o cursor de verdade não está ali, e o Windows avisa que saiu.
+                SendMessageW(h, WM_MOUSEMOVE, WPARAM(0), ponto);
+                let t = Instant::now();
+                SendMessageW(h, WM_TIMER, WPARAM(RELOGIO_DA_PREVIA), LPARAM(0));
+                abrir.push(t.elapsed().as_secs_f64() * 1e3);
+                assert!(crate::barra_previa::da_barra(h.0 as usize), "a prévia abre");
+                SendMessageW(h, SAIU_O_CURSOR, WPARAM(0), LPARAM(0));
+                crate::barra_previa::fechar();
+            }
+            resumo("abrir a prévia com três janelas", abrir);
+
+            /* ---- a que fecha sai da prévia aberta e da barra ---- */
+            SendMessageW(h, WM_MOUSEMOVE, WPARAM(0), ponto);
+            SendMessageW(h, WM_TIMER, WPARAM(RELOGIO_DA_PREVIA), LPARAM(0));
+            crate::alternar::fechar(dela(2));
+            let ate = Instant::now() + Duration::from_secs(3);
+            while itens().iter().flatten().any(|j| *j == dela(2)) && Instant::now() < ate { bombear(); SendMessageW(h, WM_MOUSEMOVE, WPARAM(0), ponto); if mudou() { atualizar(tela, true, false); } std::thread::sleep(Duration::from_millis(1)); }
+            assert_eq!(itens().iter().map(Vec::len).collect::<Vec<_>>(), [2]);
+            assert!(crate::barra_previa::da_barra(h.0 as usize));
+
+            // Sem a barra: nada fica ligado, e nada à vista.
+            atualizar(tela, false, false);
+            assert!(!IsWindowVisible(h).as_bool() && !crate::barra_previa::aberta());
+            destruir();
+        }
+    }
+
+    /// Quanto custa refazer a barra, com as janelas de verdade desta máquina. Só lê.
+    /// `-- --ignored custo_da_barra --nocapture`.
+    #[test]
+    #[ignore = "mede, não confere"]
+    fn custo_da_barra() {
+        fn medir(nome: &str, n: usize, mut f: impl FnMut()) {
+            let mut t: Vec<f64> = (0..n).map(|_| { let i = Instant::now(); f(); i.elapsed().as_secs_f64() * 1e6 }).collect();
+            let primeira = t[0];
+            t.sort_by(f64::total_cmp);
+            eprintln!("{nome:<34} primeira {primeira:>9.1} us | mediana {:>8.1} | p99 {:>8.1}", t[n / 2], t[(n * 99 / 100).min(n - 1)]);
+        }
+        unsafe {
+            eprintln!("janelas na lista: {}", crate::alternar::listar(HWND::default()).len());
+            medir("listar as janelas (troca)", 400, || { std::hint::black_box(crate::alternar::listar(HWND::default())); });
+            eprintln!("janelas na barra: {}", crate::alternar::listar_barra().len());
+            medir("listar as janelas (barra)", 400, || { std::hint::black_box(crate::alternar::listar_barra()); });
+            crate::janelas_vivas::ligar(crate::janelas_vivas::Dono::Barra, true);
+            medir("o retrato pronto", 400, || { std::hint::black_box(crate::janelas_vivas::retrato()); });
+            medir("a volta do laço, sem novidade", 400, || {
+                let (r, t) = (crate::janelas_vivas::retrato(), crate::encaixe::telas());
+                std::hint::black_box((juntar(&r.fixados, &r.janelas), crate::barra_tarefas::tem_barra(t[0].monitor()), crate::barra_tarefas::barras()));
+            });
+            crate::janelas_vivas::ligar(crate::janelas_vivas::Dono::Barra, false);
+            medir("telas", 400, || { std::hint::black_box(crate::encaixe::telas()); });
+            medir("barras do Windows", 400, || { std::hint::black_box(crate::barra_tarefas::barras()); });
+            medir("reler os fixados", 20, || { std::hint::black_box(ler_fixados()); });
+            let itens = juntar(&ler_fixados(), &crate::alternar::listar(HWND::default()));
+            let mut custo: Vec<f64> = Vec::new();
+            for i in &itens {
+                let t = Instant::now();
+                if let Some(b) = crate::barra_icones::do_shell(&i.chave_icone(), 30) { let _ = DeleteObject(b); }
+                custo.push(t.elapsed().as_secs_f64() * 1e3);
+            }
+            eprintln!("icones ({}): soma {:.1} ms, o pior {:.1} ms", itens.len(), custo.iter().sum::<f64>(), custo.iter().cloned().fold(0., f64::max));
+        }
+    }
+
     /// A ordem desta máquina. `-- --ignored fixados_daqui --nocapture`.
     #[test]
     #[ignore]
     fn fixados_daqui() {
-        eprintln!("{:?}", ler_fixados().iter().map(|f| f.2.clone()).collect::<Vec<_>>());
+        eprintln!("{:?}", ler_fixados().into_iter().map(|f| (f.nome, f.exe, f.aumid)).collect::<Vec<_>>());
     }
 
     #[test]
     fn o_numero_da_tela_so_em_quem_esta_toda_em_outra() {
         let janelas = [janela(1, "a.exe", "A"), janela(2, "a.exe", "A2"), janela(3, "b.exe", "B")];
-        let mut itens = juntar(&[(PathBuf::from("c.lnk"), "c.exe".into(), "C".into())], &janelas);
+        let mut itens = juntar(&[fixo("c.lnk", "c.exe", "C")], &janelas);
         marcar_telas(&mut itens, 1, &HashMap::from([(1, 2), (2, 1), (3, 2)]));
         assert_eq!(itens.iter().map(|i| i.tela).collect::<Vec<_>>(), [0, 0, 2], "fixado fechado, uma aqui e outra lá, só lá");
     }
@@ -1508,7 +1946,8 @@ mod tests {
             assert_eq!(luz(), [0., 0.4]);
             mandar(WM_LBUTTONUP, 0, 210);
             assert_eq!(luz(), [0., 1.]);
-            assert_eq!(CLIQUE.take(), Some((h.0 as usize, 1, WM_LBUTTONUP)), "o clique continua valendo");
+            assert_eq!(cliques(), [Acao::Trazer(2)], "o clique continua valendo");
+            assert!(cliques().is_empty(), "uma vez só");
             mandar(WM_MOUSEMOVE, 0, 20);
             assert_eq!(luz(), [0., 0.], "fora dos ícones");
             mandar(WM_MOUSEMOVE, 0, 170);
@@ -1564,7 +2003,7 @@ mod tests {
         unsafe {
             let (w, h) = if std::env::var_os("VITRINE_FOTO_CURSOR").is_some() { (2400, 96) } else { (1600, 48) };
             let fixados = ler_fixados();
-            let janelas = crate::alternar::listar(HWND::default());
+            let janelas = crate::alternar::listar_barra();
             let itens = juntar(&fixados, &janelas);
             let frente = itens.iter().find_map(|i| i.janelas.first()).map_or(0, |j| j.0);
             let sobre = std::env::var("VITRINE_FOTO_CURSOR").ok().and_then(|v| v.parse().ok());
@@ -1580,6 +2019,9 @@ mod tests {
             let mem = CreateCompatibleDC(tela);
             let bmp = CreateCompatibleBitmap(tela, w, h);
             let velho = SelectObject(mem, bmp);
+            b.pedir_icones();
+            let ate = Instant::now() + Duration::from_secs(10);
+            while crate::barra_icones::faltam() > 0 && Instant::now() < ate { std::thread::sleep(Duration::from_millis(20)); }
             pintar(mem, &mut b);
             let mut info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() }, ..Default::default() };
             let mut px = vec![0u8; (w * h * 4) as usize];

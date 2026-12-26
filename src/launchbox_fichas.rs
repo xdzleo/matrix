@@ -297,7 +297,167 @@ pub fn gravar(destino: &Path, indice: &[(String, String, u32)], fichas: &HashMap
         zip.write_all(&serde_json::to_vec(f).ok()?).ok()?;
     }
     zip.finish().ok()?;
-    std::fs::rename(&temp, destino).ok()
+    std::fs::rename(&temp, destino).ok()?;
+    let _ = Lugares::abrir(destino);
+    Some(())
+}
+
+/* ---------------------- onde cada ficha está ---------------------- */
+
+/// ONDE CADA FICHA ESTÁ DENTRO DO ZIP, num arquivo ao lado (`launchbox-fichas.pos`), em ordem de
+/// número. O zip só tem a lista dele no fim, e abrir uma ficha lia e montava a lista inteira: com
+/// 189 mil fichas, medido, 0,9 s por ficha. Aqui são umas vinte leituras de 20 bytes, e nada fica
+/// na memória. O arquivo é refeito quando o zip muda, e a ficha é conferida pelo nome ao ler.
+struct Lugares {
+    zip: std::fs::File,
+    onde: Tabela,
+    quantas: usize,
+}
+enum Tabela {
+    Disco(std::fs::File),
+    /// O arquivo não pôde ser gravado: vale só desta vez.
+    Memoria(Vec<u8>),
+}
+
+const MARCA_POS: &[u8; 8] = b"MxFicha1";
+/// Marca, tamanho e data do zip, e quantas.
+const CABECA_POS: usize = 32;
+/// Número, começo no zip e tamanhos (comprimida e aberta); o tipo de compressão vai junto do começo.
+const ITEM_POS: usize = 20;
+/// O número da lista de nomes (`indice.tsv`), que não é ficha.
+const DO_INDICE: u32 = u32::MAX;
+
+fn u16_em(b: &[u8], i: usize) -> Option<usize> { Some(u16::from_le_bytes(b.get(i..i + 2)?.try_into().ok()?) as usize) }
+fn u32_em(b: &[u8], i: usize) -> Option<u32> { Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?)) }
+fn u64_em(b: &[u8], i: usize) -> Option<u64> { Some(u64::from_le_bytes(b.get(i..i + 8)?.try_into().ok()?)) }
+
+fn ler_em(f: &std::fs::File, onde: u64, quanto: usize) -> Option<Vec<u8>> {
+    use std::os::windows::fs::FileExt;
+    let mut b = vec![0u8; quanto];
+    let mut lido = 0;
+    while lido < quanto {
+        match f.seek_read(&mut b[lido..], onde + lido as u64).ok()? { 0 => return None, n => lido += n }
+    }
+    Some(b)
+}
+
+impl Lugares {
+    fn abrir(zip: &Path) -> Option<Self> {
+        let arquivo = std::fs::File::open(zip).ok()?;
+        let dados = arquivo.metadata().ok()?;
+        let quando = dados.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos() as u64;
+        let pos = zip.with_extension("pos");
+        if let Ok(f) = std::fs::File::open(&pos) {
+            let tamanho = f.metadata().map_or(0, |m| m.len());
+            if let Some(c) = ler_em(&f, 0, CABECA_POS) {
+                let quantas = u64_em(&c, 24)? as usize;
+                let inteiro = tamanho == (CABECA_POS as u64).saturating_add((quantas as u64).saturating_mul(ITEM_POS as u64));
+                if c[..8] == *MARCA_POS && u64_em(&c, 8) == Some(dados.len()) && u64_em(&c, 16) == Some(quando) && inteiro {
+                    return Some(Self { zip: arquivo, onde: Tabela::Disco(f), quantas });
+                }
+            }
+        }
+        let itens = Self::da_lista_do_zip(&arquivo, dados.len())?;
+        let mut tudo = Vec::with_capacity(CABECA_POS + itens.len() * ITEM_POS);
+        tudo.extend(MARCA_POS);
+        for v in [dados.len(), quando, itens.len() as u64] { tudo.extend(v.to_le_bytes()); }
+        for i in &itens { tudo.extend(i); }
+        // Um nome por processo e por vez: duas fichas pedidas juntas não escrevem no mesmo rascunho.
+        static VEZ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let temp = zip.with_extension(format!("pos-{}-{}", std::process::id(), VEZ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        if std::fs::write(&temp, &tudo).and_then(|_| std::fs::rename(&temp, &pos)).is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
+        Some(Self { zip: arquivo, quantas: itens.len(), onde: Tabela::Memoria(tudo) })
+    }
+
+    /// Lê a lista do fim do zip (a parte central do formato, com a extensão de 64 bits que passa
+    /// de 65 mil arquivos). `None` quando ela não é a que `gravar` escreve.
+    fn da_lista_do_zip(f: &std::fs::File, tamanho: u64) -> Option<Vec<[u8; ITEM_POS]>> {
+        let fim = ler_em(f, tamanho.checked_sub(22)?, 22)?;
+        if u32_em(&fim, 0)? != 0x0605_4b50 { return None; }
+        let (mut quantas, mut bytes, mut onde) = (u16_em(&fim, 10)? as u64, u64::from(u32_em(&fim, 12)?), u64::from(u32_em(&fim, 16)?));
+        if quantas == 0xffff || bytes == u64::from(u32::MAX) || onde == u64::from(u32::MAX) {
+            let l = ler_em(f, tamanho.checked_sub(42)?, 20)?;
+            if u32_em(&l, 0)? != 0x0706_4b50 { return None; }
+            let g = ler_em(f, u64_em(&l, 8)?, 56)?;
+            if u32_em(&g, 0)? != 0x0606_4b50 { return None; }
+            (quantas, bytes, onde) = (u64_em(&g, 32)?, u64_em(&g, 40)?, u64_em(&g, 48)?);
+        }
+        if onde.checked_add(bytes)? > tamanho { return None; }
+        let lista = ler_em(f, onde, bytes as usize)?;
+        let mut itens: Vec<(u32, [u8; ITEM_POS])> = Vec::with_capacity(quantas.min(1 << 20) as usize);
+        let mut i = 0;
+        for _ in 0..quantas {
+            if u32_em(&lista, i)? != 0x0201_4b50 { return None; }
+            let (tipo, comprimida, aberta) = (u16_em(&lista, i + 10)?, u32_em(&lista, i + 20)?, u32_em(&lista, i + 24)?);
+            let (nome, extra, nota) = (u16_em(&lista, i + 28)?, u16_em(&lista, i + 30)?, u16_em(&lista, i + 32)?);
+            let comeco = u32_em(&lista, i + 42)?;
+            let qual = std::str::from_utf8(lista.get(i + 46..i + 46 + nome)?).ok()?;
+            let id = if qual == "indice.tsv" { Some(DO_INDICE) } else { qual.strip_suffix(".json").and_then(|n| n.parse().ok()) };
+            if comeco == u32::MAX || comprimida == u32::MAX || aberta == u32::MAX { return None; }
+            if let Some(id) = id {
+                let mut b = [0u8; ITEM_POS];
+                b[..4].copy_from_slice(&id.to_le_bytes());
+                b[4..8].copy_from_slice(&comeco.to_le_bytes());
+                b[8..12].copy_from_slice(&comprimida.to_le_bytes());
+                b[12..16].copy_from_slice(&aberta.to_le_bytes());
+                b[16..20].copy_from_slice(&(tipo as u32).to_le_bytes());
+                itens.push((id, b));
+            }
+            i += 46 + nome + extra + nota;
+        }
+        itens.sort_unstable_by_key(|i| i.0);
+        Some(itens.into_iter().map(|i| i.1).collect())
+    }
+
+    fn item(&self, n: usize) -> Option<Vec<u8>> {
+        let onde = CABECA_POS + n * ITEM_POS;
+        match &self.onde { Tabela::Disco(f) => ler_em(f, onde as u64, ITEM_POS), Tabela::Memoria(m) => m.get(onde..onde + ITEM_POS).map(<[u8]>::to_vec) }
+    }
+
+    fn ler(&self, id: u32) -> Option<Vec<u8>> {
+        let (mut a, mut b) = (0, self.quantas);
+        while a < b {
+            let meio = (a + b) / 2;
+            let item = self.item(meio)?;
+            match u32_em(&item, 0)?.cmp(&id) {
+                std::cmp::Ordering::Less => a = meio + 1,
+                std::cmp::Ordering::Greater => b = meio,
+                std::cmp::Ordering::Equal => return self.abrir_item(&item, id),
+            }
+        }
+        None
+    }
+
+    fn abrir_item(&self, item: &[u8], id: u32) -> Option<Vec<u8>> {
+        let (comeco, comprimida, aberta, tipo) = (u64::from(u32_em(item, 4)?), u32_em(item, 8)? as usize, u32_em(item, 12)? as usize, u32_em(item, 16)?);
+        let nome = if id == DO_INDICE { "indice.tsv".to_string() } else { format!("{id}.json") };
+        let c = ler_em(&self.zip, comeco, 30 + nome.len())?;
+        // O arquivo mudou por baixo, ou o lugar não é o dela: não vale.
+        if u32_em(&c, 0)? != 0x0403_4b50 || u16_em(&c, 26)? != nome.len() || c[30..] != *nome.as_bytes() { return None; }
+        let dados = ler_em(&self.zip, comeco + 30 + nome.len() as u64 + u16_em(&c, 28)? as u64, comprimida)?;
+        let abertos = match tipo {
+            0 => dados,
+            8 => {
+                let mut v = Vec::with_capacity(aberta);
+                flate2::read::DeflateDecoder::new(&dados[..]).take(aberta as u64 + 1).read_to_end(&mut v).ok()?;
+                v
+            }
+            _ => return None,
+        };
+        (abertos.len() == aberta).then_some(abertos)
+    }
+}
+
+/// Um arquivo do zip das fichas; pelo caminho comprido só se o curto não servir.
+fn do_zip(root: &Path, id: u32) -> Option<Vec<u8>> {
+    if let Some(l) = Lugares::abrir(&path(root)) { return l.ler(id); }
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(path(root)).ok()?).ok()?;
+    let mut bytes = Vec::new();
+    let nome = if id == DO_INDICE { "indice.tsv".to_string() } else { format!("{id}.json") };
+    zip.by_name(&nome).ok()?.read_to_end(&mut bytes).ok()?;
+    Some(bytes)
 }
 
 /* ------------------------------ ler ------------------------------ */
@@ -307,9 +467,7 @@ pub struct Indice(HashMap<String, Vec<(String, u32)>>);
 
 impl Indice {
     pub fn load(root: &Path) -> Option<Self> {
-        let mut zip = zip::ZipArchive::new(std::fs::File::open(path(root)).ok()?).ok()?;
-        let mut texto = String::new();
-        zip.by_name("indice.tsv").ok()?.read_to_string(&mut texto).ok()?;
+        let texto = String::from_utf8(do_zip(root, DO_INDICE)?).ok()?;
         let mut mapa: HashMap<String, Vec<(String, u32)>> = HashMap::new();
         for linha in texto.lines() {
             let mut p = linha.split('\t');
@@ -372,10 +530,7 @@ impl Indice {
 
 /// A ficha de um jogo pelo número do LaunchBox.
 pub fn ficha(root: &Path, id: u32) -> Option<FichaLb> {
-    let mut zip = zip::ZipArchive::new(std::fs::File::open(path(root)).ok()?).ok()?;
-    let mut bytes = Vec::new();
-    zip.by_name(&format!("{id}.json")).ok()?.read_to_end(&mut bytes).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    serde_json::from_slice(&do_zip(root, id)?).ok()
 }
 
 /// "2007-03-13" → "13/mar./2007", como a loja da Steam escreve em português.
@@ -461,6 +616,67 @@ He wants revenge &amp; more.</Overview>
         assert_eq!(i.achar("Kratos Returns", None), Some(10), "pelo nome alternativo");
         assert_eq!(ficha(&dir, 10).as_ref(), Some(f));
         assert!(i.achar("Jogo Que Não Existe", None).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Com mais de 65 mil fichas (o zip troca de formato), todas saem certas; o arquivo dos lugares
+    /// velho, cortado ou de outro zip não vale, e é refeito.
+    #[test]
+    fn cada_ficha_sai_do_lugar_dela() {
+        let dir = std::env::temp_dir().join(format!("matrix-fichas-pos-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let nova = |n: u32, volta: u32| FichaLb { nome: format!("Jogo {n}"), resumo: format!("volta {volta} ").repeat((n % 7) as usize), ..Default::default() };
+        let fichas: HashMap<u32, FichaLb> = (1..=66_000).map(|n| (n * 3, nova(n * 3, 1))).collect();
+        gravar(&path(&dir), &[(crate::steam::chave("Jogo 3"), "Windows".into(), 3)], &fichas).unwrap();
+        let pos = path(&dir).with_extension("pos");
+        assert!(pos.is_file(), "fica pronto junto com o zip");
+        for n in [3, 6, 999, 100_002, 198_000] { assert_eq!(ficha(&dir, n).as_ref(), fichas.get(&n), "{n}"); }
+        for n in [0, 1, 4, 198_001, u32::MAX - 1] { assert!(ficha(&dir, n).is_none(), "{n}"); }
+        assert_eq!(Indice::load(&dir).unwrap().achar("Jogo 3", None), Some(3));
+        for estraga in [&b"lixo"[..], &std::fs::read(&pos).unwrap()[..5000]] {
+            std::fs::write(&pos, estraga).unwrap();
+            assert_eq!(ficha(&dir, 999).as_ref(), fichas.get(&999));
+            assert!(std::fs::metadata(&pos).unwrap().len() > 1_000_000, "foi refeito");
+        }
+        let outras: HashMap<u32, FichaLb> = (1..=50).map(|n| (n, nova(n, 2))).collect();
+        gravar(&path(&dir), &[], &outras).unwrap();
+        assert_eq!(ficha(&dir, 5).as_ref(), outras.get(&5));
+        assert!(ficha(&dir, 999).is_none());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "sobrou rascunho");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// As fichas de verdade desta máquina, pelos dois caminhos, e quanto cada um custa. Grava só o
+    /// arquivo dos lugares, numa pasta de teste.
+    #[test]
+    #[ignore = "lê as fichas desta máquina"]
+    fn custo_da_ficha() {
+        let raiz = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("Vitrine");
+        let dir = std::env::temp_dir().join(format!("matrix-fichas-custo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(path(&raiz), path(&dir)).unwrap();
+        let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
+        let t = std::time::Instant::now();
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(path(&dir)).unwrap()).unwrap();
+        eprintln!("antes, por ficha: {:.1} ms ({} arquivos no zip)", ms(t), zip.len());
+        let t = std::time::Instant::now();
+        drop(Lugares::abrir(&path(&dir)).unwrap());
+        eprintln!("montar os lugares, uma vez só: {:.1} ms", ms(t));
+        let nomes: Vec<u32> = zip.file_names().filter_map(|n| n.strip_suffix(".json")?.parse().ok()).collect();
+        let mut tempos = Vec::new();
+        for id in nomes.iter().step_by(nomes.len() / 3000) {
+            let t = std::time::Instant::now();
+            let nova = do_zip(&dir, *id).unwrap();
+            tempos.push(ms(t));
+            let mut velha = Vec::new();
+            zip.by_name(&format!("{id}.json")).unwrap().read_to_end(&mut velha).unwrap();
+            assert_eq!(nova, velha, "{id}");
+        }
+        tempos.sort_by(f64::total_cmp);
+        eprintln!("agora, por ficha: mediana {:.3} ms, p99 {:.3} ({} conferidas)", tempos[tempos.len() / 2], tempos[tempos.len() * 99 / 100], tempos.len());
+        let t = std::time::Instant::now();
+        let i = Indice::load(&dir).unwrap();
+        eprintln!("a lista de nomes: {:.1} ms, {} nomes", ms(t), i.0.len());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

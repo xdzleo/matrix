@@ -235,7 +235,7 @@ pub fn cartoes(w: f32, h: f32, n: usize, pos: f32) -> Vec<Cartao> {
 }
 
 /// Onde cada janela da troca de aplicativo aparece ao vivo, e com que opacidade:
-/// (janela, retângulo, opacidade), para `alternar::Miniaturas::mostrar`.
+/// (janela, retângulo, opacidade).
 pub fn previas(ui: &UiState, w: f32, h: f32) -> Vec<(usize, [f32; 4], f32)> {
     if ui.tema == crate::temas::Tema::Xbox { return crate::xboxish::previas(ui, w, h); }
     let scale = (w / 1920.).min(h / 1080.);
@@ -250,6 +250,18 @@ pub fn previas(ui: &UiState, w: f32, h: f32) -> Vec<(usize, [f32; 4], f32)> {
         })
         .collect()
 }
+
+/// As mesmas, como o compositor as quer. Os temas de canto reto ficam com o canto reto.
+pub fn imagens(ui: &UiState, w: f32, h: f32) -> Vec<crate::smooth::miniaturas::Place> {
+    let reto = matches!(ui.tema, crate::temas::Tema::Xbox | crate::temas::Tema::Xbox360);
+    let radius = if reto { 0. } else { CANTO_DA_IMAGEM * (w / 1920.).min(h / 1080.) };
+    previas(ui, w, h)
+        .into_iter()
+        .filter(|(h, r, _)| *h != 0 && r[2] >= 1. && r[3] >= 1.)
+        .map(|(hwnd, [x, y, w, h], opacity)| crate::smooth::miniaturas::Place { source: hwnd as isize, at: crate::smooth::rect(x, y, w, h), opacity, radius })
+        .collect()
+}
+const CANTO_DA_IMAGEM: f32 = 10.;
 
 /// Onde o carrossel está (animado): o cartão em foco, ou, na barra de baixo, o cartão
 /// de onde a pessoa desceu. O desenho e as imagens ao vivo usam a mesma conta.
@@ -301,17 +313,19 @@ fn alternar(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, ui: &U
 
     /* ---- o alto: os ícones de todos, entre o LB e o RB, e o relógio ---- */
     let at = list.mark();
-    let (d, pitch) = (s(50.), s(70.));
+    // Com muitas janelas, a fileira aperta em vez de sair da tela.
+    let pitch = s(70.).min(s(1180.) / n as f32);
+    let d = pitch * (5. / 7.);
     let largura = pitch * n as f32 - (pitch - d);
     let mut ix = (w - largura) * 0.5;
-    let iy = s(34.);
+    let iy = s(34.) + (s(50.) - d) * 0.5;
     // O filamento anda por baixo do ícone do cartão do meio.
-    list.rect(ix + pos * pitch, iy + d + s(10.), d, s(4.), if barra { glass::FAINT } else { glass::BRASA }, s(2.));
+    list.rect(ix + pos * pitch, s(94.), d, s(4.), if barra { glass::FAINT } else { glass::BRASA }, s(2.));
     // A largura do glifo do LB (o do RB é igual): a legenda fica colada nos ícones.
     let lb = small.line_height * 1.6;
     list.prompt(small, ui, ix - s(26.) - lb, iy + (d - small.line_height) * 0.5, "[LB]", glass::SOFT);
     for i in 0..n {
-        let fundo = s(10.);
+        let fundo = (pitch - d) * 0.5;
         list.alvo_foco(ix - fundo, iy - fundo, d + fundo * 2., d + fundo * 2., !barra && ui.console.selected == i, |ui, i| { ui.console.row = 0; ui.console.selected = i; }, i);
         icone_do(list, ui, body, i, ix, iy, d);
         ix += pitch;
@@ -348,7 +362,7 @@ fn alternar(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, ui: &U
         text(list, fonte, c.x + s(18.) * c.k + id + s(14.) * c.k, c.y + (c.topo - fonte.line_height) * 0.5 + s(3.) * c.k, nome, c.w - id - s(60.) * c.k, glass::TEXT);
         // Por baixo da imagem ao vivo: o ícone grande, que aparece se o Windows não der imagem.
         let [px, py, pw, ph] = c.previa(scale);
-        list.rect(px, py, pw, ph, glass::INK, r * 0.6);
+        list.rect(px, py, pw, ph, glass::INK, s(CANTO_DA_IMAGEM));
         if c.i == 0 {
             let big = s(150.) * c.k;
             logo(list, ui, px + (pw - big) * 0.5, py + ph * 0.42 - big * 0.5, big);

@@ -1048,7 +1048,8 @@ impl Service {
                                 worker.publish(move |s| s.nomes_lb.extend(achados));
                             }
                             Command::Details(appid) | Command::Prefetch(appid) => {
-                                let info = game_info(&catalogue, appid).await;
+                                let cedo = |i: GameInfo| worker.publish(move |s| s.details = Some(i));
+                                let info = game_info(&catalogue, appid, &cedo).await;
                                 worker.publish(move |s| s.details = info);
                             }
                             Command::Refresh(url) => {
@@ -1158,8 +1159,9 @@ impl Service {
                     let tarefa = tokio::spawn(async move {
                     // Primeiro o texto (rápido), depois os ícones, por último
                     // a arte (mais pesada).
+                    let cedo = |i: GameInfo| worker.publish(move |s| s.details = Some(i));
                     let info = match appid {
-                        Some(id) => game_info(&catalogue, id).await,
+                        Some(id) => game_info(&catalogue, id, &cedo).await,
                         None => None,
                     };
                     if appid.is_some() {
@@ -3413,7 +3415,9 @@ fn aquecer(
     });
 }
 
-async fn game_info(catalogue: &Catalogue, appid: u32) -> Option<GameInfo> {
+/// `mostrar` recebe a ficha que já dá para ler, quando o jogo ainda não tem nenhuma guardada: as
+/// notas, o tempo para zerar e as conquistas vêm de outros sites, e ela não espera por eles.
+async fn game_info(catalogue: &Catalogue, appid: u32, mostrar: &(dyn Fn(GameInfo) + Sync)) -> Option<GameInfo> {
     if appid == 0 {
         return None;
     }
@@ -3458,6 +3462,7 @@ async fn game_info(catalogue: &Catalogue, appid: u32) -> Option<GameInfo> {
         }
         let f = tokio::task::spawn_blocking(move || crate::launchbox_fichas::ficha(&raiz, id)).await.ok().flatten()?;
         let mut info = ficha_do_launchbox(appid, f);
+        if idade == u64::MAX { mostrar(info.clone()); }
         if let Ok(client) = reqwest::Client::builder().timeout(std::time::Duration::from_secs(12)).user_agent(concat!("Vitrine/", env!("CARGO_PKG_VERSION"))).build() {
             extras_de_console(&client, &mut info).await;
         }
@@ -3496,6 +3501,7 @@ async fn game_info(catalogue: &Catalogue, appid: u32) -> Option<GameInfo> {
     }
     match baixar_ficha(&client, appid).await {
         Baixada::Ficha(mut info) => {
+            if cached.is_none() { mostrar(info.clone()); }
             buscar_extras(&client, &mut info).await;
             let _ = std::fs::write(&path, serde_json::to_vec(&info).unwrap_or_default());
             Some(info)

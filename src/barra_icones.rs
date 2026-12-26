@@ -1,0 +1,164 @@
+//! OS ÍCONES DA BARRA, LIDOS FORA DO DESENHO.
+//!
+//! O Shell leva de 1 a 90 ms por ícone, e a barra pedia cada um no meio do desenho, e de novo
+//! em cada tamanho por que ele passa ao acender com o cursor. Aqui uma thread os lê, todos os
+//! tamanhos de uma vez, e avisa a barra. Enquanto um não chega, serve o de outro tamanho; sem
+//! nenhum, a inicial do nome.
+use std::collections::{HashMap, HashSet};
+use std::sync::{mpsc, Mutex, OnceLock};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+/// O começo da chave de um ícone que é o da própria janela.
+const DA_JANELA: &str = "janela:";
+
+#[derive(Default)]
+struct Guardados {
+    /// Por ícone, cada tamanho já lido (nenhum: não há ícone).
+    prontos: HashMap<String, Vec<(i32, Option<isize>)>>,
+    pedidos: HashSet<(String, i32)>,
+}
+static GUARDADOS: Mutex<Option<Guardados>> = Mutex::new(None);
+static FILA: OnceLock<Mutex<mpsc::Sender<(String, i32)>>> = OnceLock::new();
+
+fn com<T>(f: impl FnOnce(&mut Guardados) -> T) -> T {
+    f(GUARDADOS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default))
+}
+
+pub fn da_janela(h: usize) -> String {
+    format!("{DA_JANELA}{h}")
+}
+
+/// Pede o ícone nestes tamanhos. O que já foi pedido não entra de novo.
+pub fn pedir(chave: &str, lados: &[i32]) {
+    if chave.is_empty() {
+        return;
+    }
+    let novos: Vec<i32> = com(|g| lados.iter().copied().filter(|l| g.pedidos.insert((chave.to_string(), *l))).collect());
+    if novos.is_empty() {
+        return;
+    }
+    let fila = FILA.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<(String, i32)>();
+        let _ = std::thread::Builder::new().name("matrix-icones-barra".into()).spawn(move || {
+            crate::covers::init_com();
+            while let Ok((chave, lado)) = rx.recv() {
+                let b = unsafe { ler(&chave, lado) }.map(|b| b.0 as isize);
+                com(|g| g.prontos.entry(chave).or_default().push((lado, b)));
+                crate::barra_console::chegou_icone();
+            }
+        });
+        Mutex::new(tx)
+    });
+    let fila = fila.lock().unwrap_or_else(|e| e.into_inner());
+    for l in novos {
+        let _ = fila.send((chave.to_string(), l));
+    }
+}
+
+/// O ícone neste tamanho ou, enquanto ele não chega, o do tamanho mais perto.
+pub fn pegar(chave: &str, lado: i32) -> Option<HBITMAP> {
+    com(|g| mais_perto(g.prontos.get(chave)?, lado)).map(|b| HBITMAP(b as *mut _))
+}
+
+fn mais_perto(prontos: &[(i32, Option<isize>)], lado: i32) -> Option<isize> {
+    prontos.iter().filter(|p| p.1.is_some()).min_by_key(|p| (p.0 - lado).abs()).and_then(|p| p.1)
+}
+
+/// Falta algum dos pedidos?
+#[cfg(test)]
+pub fn faltam() -> usize {
+    com(|g| g.pedidos.len() - g.prontos.values().map(Vec::len).sum::<usize>())
+}
+
+unsafe fn ler(chave: &str, lado: i32) -> Option<HBITMAP> {
+    match chave.strip_prefix(DA_JANELA) {
+        Some(h) => icone_da_janela(HWND(h.parse::<usize>().ok()? as *mut _), lado),
+        None => do_shell(chave, lado),
+    }
+}
+
+/// O ícone do arquivo (atalho ou executável) ou do app, já com o alfa multiplicado, como o Shell dá.
+pub unsafe fn do_shell(caminho: &str, lado: i32) -> Option<HBITMAP> {
+    use windows::Win32::UI::Shell::{IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT};
+    let largo: Vec<u16> = caminho.encode_utf16().chain(Some(0)).collect();
+    let item: IShellItemImageFactory = SHCreateItemFromParsingName(PCWSTR(largo.as_ptr()), None).ok()?;
+    item.GetImage(SIZE { cx: lado, cy: lado }, SIIGBF_ICONONLY | SIIGBF_RESIZETOFIT).ok()
+}
+
+/// O ícone que a janela diz ter. Quem responde é o programa, e com prazo: um travado não
+/// segura os ícones dos outros.
+unsafe fn icone_da_janela(h: HWND, lado: i32) -> Option<HBITMAP> {
+    let pergunta = |tipo: u32| {
+        let mut r = 0usize;
+        SendMessageTimeoutW(h, WM_GETICON, WPARAM(tipo as usize), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, 200, Some(&mut r));
+        r
+    };
+    let mut icone = pergunta(ICON_BIG);
+    if icone == 0 {
+        icone = GetClassLongPtrW(h, GCLP_HICON);
+    }
+    if icone == 0 {
+        icone = pergunta(ICON_SMALL2);
+    }
+    if icone == 0 {
+        return None;
+    }
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: lado, biHeight: -lado, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() },
+        ..Default::default()
+    };
+    let mut bits = std::ptr::null_mut();
+    let bmp = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+    let dc = CreateCompatibleDC(None);
+    let antes = SelectObject(dc, bmp);
+    let feito = DrawIconEx(dc, 0, 0, HICON(icone as *mut _), lado, lado, 0, None, DI_NORMAL).is_ok();
+    let _ = GdiFlush();
+    SelectObject(dc, antes);
+    let _ = DeleteDC(dc);
+    if !feito || bits.is_null() {
+        let _ = DeleteObject(bmp);
+        return None;
+    }
+    // Ícone antigo, sem alfa: tudo o que foi pintado vale por inteiro.
+    let px = std::slice::from_raw_parts_mut(bits as *mut u32, (lado * lado) as usize);
+    if px.iter().all(|p| p >> 24 == 0) {
+        for p in px.iter_mut().filter(|p| **p != 0) {
+            *p |= 0xff00_0000;
+        }
+    }
+    Some(bmp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serve_o_tamanho_certo_ou_o_mais_perto() {
+        let p = [(30, Some(1)), (34, Some(3)), (32, None)];
+        assert_eq!(mais_perto(&p, 34), Some(3));
+        assert_eq!(mais_perto(&p, 32).is_some(), true, "o que falhou não apaga o ícone");
+        assert_eq!(mais_perto(&p, 24), Some(1));
+        assert_eq!(mais_perto(&[(30, None)], 30), None);
+    }
+
+    #[test]
+    fn a_janela_sem_programa_mostra_o_icone_dela() {
+        unsafe {
+            let h = CreateWindowExW(WINDOW_EX_STYLE(0), windows::core::w!("STATIC"), windows::core::w!("icone"), WS_POPUP, 0, 0, 10, 10, None, None, None, None).unwrap();
+            assert!(icone_da_janela(h, 32).is_none());
+            let i = LoadIconW(None, IDI_WARNING).unwrap();
+            SendMessageW(h, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(i.0 as isize));
+            let b = icone_da_janela(h, 32).expect("o ícone da janela");
+            let mut info = BITMAP::default();
+            GetObjectW(b, std::mem::size_of::<BITMAP>() as i32, Some(&mut info as *mut _ as *mut _));
+            assert_eq!((info.bmWidth, info.bmHeight), (32, 32));
+            let _ = DeleteObject(b);
+            DestroyWindow(h).unwrap();
+            assert!(icone_da_janela(h, 32).is_none(), "a janela foi embora");
+        }
+    }
+}

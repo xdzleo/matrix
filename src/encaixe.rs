@@ -247,6 +247,10 @@ pub fn dividir() {
 pub fn adiante(janela: usize) {
     pedir(Pedido::Adiante(janela as isize));
 }
+/// A janela para esta tela, no mesmo lugar que ocupa na dela (o cartão arrastado da prévia).
+pub fn levar_para(janela: usize, tela: isize) {
+    pedir(Pedido::Levar { janela: janela as isize, tela, cursor: false });
+}
 pub fn juntar(tela: isize) {
     pedir(Pedido::Juntar(tela));
 }

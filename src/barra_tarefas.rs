@@ -36,7 +36,7 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
 use windows::core::{s, w, PCWSTR};
-use windows::Win32::Foundation::{BOOL, HMODULE, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -186,19 +186,19 @@ fn tela_da_barra(r: RECT, telas: &[RECT]) -> Option<usize> {
 /// As barras de tarefas que existem agora numa tela de verdade, à vista ou não, com a tela
 /// de cada uma.
 pub fn barras() -> Vec<(HWND, windows::Win32::Graphics::Gdi::HMONITOR)> {
-    unsafe extern "system" fn visita(hwnd: HWND, data: LPARAM) -> BOOL {
-        let lista = &mut *(data.0 as *mut Vec<HWND>);
-        let mut classe = [0u16; 32];
-        let n = GetClassNameW(hwnd, &mut classe).max(0) as usize;
-        let c = String::from_utf16_lossy(&classe[..n]);
-        if c == "Shell_TrayWnd" || c == "Shell_SecondaryTrayWnd" {
-            lista.push(hwnd);
-        }
-        BOOL(1)
-    }
     let mut lista: Vec<HWND> = Vec::new();
     unsafe {
-        let _ = EnumWindows(Some(visita), LPARAM(&mut lista as *mut _ as isize));
+        // Pela classe: o Windows acha direto, sem passar por todas as janelas abertas.
+        for classe in [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")] {
+            let mut antes = HWND::default();
+            while let Ok(h) = FindWindowExW(None, antes, classe, None) {
+                if h.0.is_null() || lista.contains(&h) {
+                    break;
+                }
+                lista.push(h);
+                antes = h;
+            }
+        }
         let telas = crate::encaixe::telas();
         let retangulos: Vec<RECT> = telas.iter().map(|t| t.tudo).collect();
         lista

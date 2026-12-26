@@ -267,6 +267,10 @@ pub unsafe fn of_window(hwnd: HWND) -> HMONITOR {
     MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
 }
 
+pub fn rect_of_id(monitor: isize) -> Option<RECT> {
+    unsafe { rect_of(HMONITOR(monitor as *mut _)) }
+}
+
 pub unsafe fn rect_of(monitor: HMONITOR) -> Option<RECT> {
     let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
     GetMonitorInfoW(monitor, &mut info).as_bool().then_some(info.rcMonitor)

@@ -43,6 +43,11 @@ impl Drop for Arranjo {
 fn ajudante() {
     let Ok(nome) = std::env::var("TUNGSTEN_AJUDANTE") else { return };
     unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        // O que pergunta se salva antes de fechar.
+        if m == WM_CLOSE && std::env::var("TUNGSTEN_AJUDANTE").is_ok_and(|n| n.starts_with("pergunta")) {
+            MessageBoxW(h, w!("Salvar?"), w!("ajudante"), MB_YESNOCANCEL);
+            return LRESULT(0);
+        }
         DefWindowProcW(h, m, w, l)
     }
     unsafe {
@@ -63,9 +68,9 @@ fn ajudante() {
     }
 }
 
-struct Filho(std::process::Child, HWND);
+pub(crate) struct Filho(std::process::Child, pub(crate) HWND);
 impl Filho {
-    fn nascer(nome: &str) -> Self {
+    pub(crate) fn nascer(nome: &str) -> Self {
         let c = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--ignored", "--exact", "teste_duas_telas::ajudante"])
             .env("TUNGSTEN_AJUDANTE", nome)

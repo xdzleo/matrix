@@ -173,6 +173,30 @@ pub fn no_controle(ui: &UiState) -> bool {
 /// O Seletor está aberto: a lista de janelas que chegar é dele.
 pub fn no_seletor(ui: &UiState) -> bool { no_controle(ui) && ui.ps5.controle.painel == Some(Botao::Seletor) }
 
+/// A lista de janelas mudou com o Seletor aberto (`antes`: a de até agora): o foco e o menu ao lado
+/// continuam na mesma janela. Devolve se ela sumiu.
+pub(crate) fn janelas_mudaram(ui: &mut UiState, antes: &[crate::alternar::Janela]) -> bool {
+    if !no_seletor(ui) {
+        return false;
+    }
+    let jogo = jogando(ui) as usize;
+    // A janela do jogo não tem linha própria (ver `itens`).
+    let linhas = |v: &[crate::alternar::Janela]| v.iter().map(|j| j.hwnd).filter(|h| jogo == 0 || *h != ui.ps5.janela_do_jogo).collect::<Vec<_>>();
+    let (velhas, novas) = (linhas(antes), linhas(&ui.janelas));
+    let c = &mut ui.ps5.controle;
+    let Some(i) = c.sel.checked_sub(jogo) else { return false };
+    match velhas.get(i).map(|h| novas.iter().position(|n| n == h)) {
+        Some(Some(n)) => c.sel = jogo + n,
+        Some(None) => {
+            (c.lateral, c.sel) = (None, jogo + i.min(novas.len().saturating_sub(1)));
+            return true;
+        }
+        // Os jogos recentes vêm depois delas.
+        None => c.sel = c.sel - velhas.len() + novas.len(),
+    }
+    false
+}
+
 /// A cada quadro: abrindo agora, o foco vai para o primeiro cartão. A página da energia (o
 /// menu da foto a abre, e o "não" das confirmações volta a ela) é o painel Energia.
 pub(crate) fn chegar(ui: &mut UiState) {
@@ -1350,7 +1374,7 @@ mod tests {
 
     #[test]
     fn o_seletor_troca_fecha_e_nao_repete_a_janela_do_jogo() {
-        let janela = |hwnd, titulo: &str| crate::alternar::Janela { hwnd, titulo: titulo.into(), icone: String::new(), slot: -1 };
+        let janela = |hwnd, titulo: &str| crate::alternar::Janela { hwnd, titulo: titulo.into(), icone: String::new(), slot: -1, ..Default::default() };
         let mut ui = guia(true);
         ui.janelas = vec![janela(7, "Hades"), janela(8, "Spotify")];
         ui.ps5.janela_do_jogo = 7;
@@ -1377,6 +1401,15 @@ mod tests {
         start(&mut ui);
         p(&mut ui, baixo(1));
         assert_eq!(p(&mut ui, a()), Action::CloseWindow(2));
+        // Uma janela que abre ou fecha não tira o foco da outra, nem o menu ao lado dela.
+        start(&mut ui);
+        let antes = std::mem::replace(&mut ui.janelas, vec![janela(9, "Novo"), janela(7, "Hades"), janela(8, "Spotify")]);
+        assert!(!janelas_mudaram(&mut ui, &antes));
+        assert_eq!((ui.ps5.controle.sel, ui.ps5.controle.lateral), (2, Some(0)));
+        let antes = std::mem::replace(&mut ui.janelas, vec![janela(9, "Novo"), janela(7, "Hades")]);
+        assert!(janelas_mudaram(&mut ui, &antes));
+        assert_eq!((ui.ps5.controle.sel, ui.ps5.controle.lateral), (1, None));
+        ui.janelas = vec![janela(7, "Hades"), janela(8, "Spotify")];
         // O jogo recente abre; o B no menu só o fecha.
         p(&mut ui, baixo(1));
         assert_eq!(p(&mut ui, a()), Action::Abrir { jogo: 5, jogar: true });
