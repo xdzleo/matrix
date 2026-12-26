@@ -58,6 +58,34 @@ pub struct Jogo {
     pub arte: String,
 }
 
+/// De quem as chaves pedidas foram feitas: enquanto forem os mesmos, elas não mudam.
+#[derive(Default)]
+pub struct Vistos {
+    no_360: bool,
+    jogos: Vec<(u32, u32, String)>,
+    enderecos: Vec<String>,
+    foto: Option<String>,
+}
+
+impl Vistos {
+    /// `jogos`: a posição na biblioteca, o número da Steam e o nome.
+    pub fn novo<'a>(no_360: bool, jogos: impl Iterator<Item = (u32, u32, &'a str)>, enderecos: &[String], foto: Option<&str>) -> Self {
+        Self { no_360, jogos: jogos.map(|(g, a, n)| (g, a, n.to_string())).collect(), enderecos: enderecos.to_vec(), foto: foto.map(str::to_string) }
+    }
+    pub fn sao<'a>(&self, no_360: bool, jogos: impl Iterator<Item = (u32, u32, &'a str)>, enderecos: &[String], foto: Option<&str>) -> bool {
+        if self.no_360 != no_360 || self.foto.as_deref() != foto || self.enderecos != enderecos {
+            return false;
+        }
+        let mut meus = self.jogos.iter();
+        for (g, a, nome) in jogos {
+            if !meus.next().is_some_and(|m| m.0 == g && m.1 == a && m.2 == nome) {
+                return false;
+            }
+        }
+        meus.next().is_none()
+    }
+}
+
 pub struct Servico {
     tx: mpsc::Sender<Vec<Jogo>>,
     rx: mpsc::Receiver<()>,
@@ -351,6 +379,26 @@ fn assentar_logo(out: &mut [u8], logo: &[u8]) -> Option<()> {
 #[cfg(test)]
 mod testes {
     use super::*;
+
+    /// Qualquer diferença refaz as chaves: outro jogo, outra ordem, o mesmo lugar com outro nome
+    /// (a biblioteca foi relida), outro número, outro tema, outra arte do perfil ou outra foto.
+    #[test]
+    fn as_chaves_so_valem_para_os_mesmos_jogos() {
+        let jogos = [(3u32, 10u32, "Hades"), (7, 0, "Balatro")];
+        let urls = ["https://x/a.png".to_string()];
+        let v = Vistos::novo(false, jogos.iter().copied(), &urls, Some("foto-1"));
+        let sao = |no_360, j: &[(u32, u32, &'static str)], u: &[String], f: Option<&str>| v.sao(no_360, j.iter().copied(), u, f);
+        assert!(sao(false, &jogos, &urls, Some("foto-1")));
+        assert!(!sao(true, &jogos, &urls, Some("foto-1")));
+        assert!(!sao(false, &[jogos[1], jogos[0]], &urls, Some("foto-1")));
+        assert!(!sao(false, &jogos[..1], &urls, Some("foto-1")));
+        assert!(!sao(false, &[jogos[0], jogos[1], (8, 0, "Celeste")], &urls, Some("foto-1")));
+        assert!(!sao(false, &[(3, 10, "Hades II"), jogos[1]], &urls, Some("foto-1")));
+        assert!(!sao(false, &[(3, 11, "Hades"), jogos[1]], &urls, Some("foto-1")));
+        assert!(!sao(false, &jogos, &[], Some("foto-1")));
+        assert!(!sao(false, &jogos, &urls, Some("foto-2")) && !sao(false, &jogos, &urls, None));
+        assert!(Vistos::default().sao(false, [].into_iter(), &[], None));
+    }
 
     /// Um PNG RGBA sem compressão (blocos "stored" do deflate), só para o teste.
     fn png(w: u32, h: u32, cor: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> {
