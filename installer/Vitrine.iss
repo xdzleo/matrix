@@ -117,6 +117,9 @@ Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""T
 ; A Vitrine sempre como administrador, sem aviso: o instalador (já elevado)
 ; registra a tarefa "Vitrine\Abrir". Ver src/elevacao.rs.
 Filename: "{app}\vitrine_shell.exe"; Parameters: "--registrar-elevacao"; Flags: runhidden waituntilterminated; StatusMsg: "Preparando o Matrix para abrir como administrador..."
+; As letras de cada tela, os shaders e o pipeline ficam prontos agora: sem isto, a primeira
+; abertura espera por eles. Como quem instalou, porque os arquivos são da conta da pessoa.
+Filename: "{app}\vitrine.exe"; Parameters: "--preparar"; Flags: runhidden waituntilterminated runasoriginaluser; StatusMsg: "Deixando a primeira abertura instantânea..."
 Filename: "{app}\vitrine_shell.exe"; Description: "Abrir o Matrix"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [Code]

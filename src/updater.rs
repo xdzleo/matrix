@@ -380,6 +380,14 @@ impl Client {
                 }
             }
         }
+        // As letras, os shaders e o pipeline da versão nova, prontos antes de ela abrir.
+        progress("Deixando a primeira abertura instantânea…".into());
+        {
+            use std::os::windows::process::CommandExt;
+            const SEM_JANELA_E_SEM_PRESSA: u32 = 0x0800_0000 | 0x0000_4000;
+            let _ = std::process::Command::new(root.join("versions").join(&slot).join("vitrine.exe")).arg("--preparar").creation_flags(SEM_JANELA_E_SEM_PRESSA)
+                .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+        }
         let m = store::manifest(&root, &slot)?;
         if release.tag_name != format!("v{}", m.version) {
             return Err("A versão do pacote difere da versão publicada".into());

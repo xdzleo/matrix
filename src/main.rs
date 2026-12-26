@@ -162,6 +162,7 @@ mod mods_screen;
 mod toast_consoles;
 mod toast_estilos;
 mod abertura;
+mod preparo;
 mod discord;
 mod discord_voz;
 mod discord_video;
@@ -2338,6 +2339,7 @@ fn main() -> windows::core::Result<()> {
         nexus::recolher_link(&link);
         return Ok(());
     }
+    if std::env::args().nth(1).as_deref() == Some("--preparar") { return unsafe { preparo::preparar() }; }
     // A janela do login de PC Windows é um processo à parte: ver login_janela.rs.
     if std::env::args().any(|a| a == "--login-xbox") {
         login_janela::run();
@@ -2922,9 +2924,7 @@ unsafe fn run() -> windows::core::Result<()> {
      * de thread: o dispositivo e a fila criados lá servem igual aqui. */
     // O som da abertura (alguns milissegundos de síntese) fica pronto em paralelo.
     let mut abertura_som = std::thread::Builder::new().name("vitrine-abertura-som".into()).spawn(|| [matrix_som::intro(), sound::render_abertura_xbox()]).ok();
-    // Os shaders também não precisam da placa. Guardados, são uma leitura; na primeira abertura
-    // de uma versão que mexeu neles, a compilação leva mais de um segundo.
-    let shaders = [("vs", "vs_5_1"), ("ps", "ps_5_1")].map(|(entrada, alvo)| std::thread::spawn(move || compile(entrada, alvo)));
+    let shaders = preparo::shaders();
     // A memória dos quadros: em páginas grandes o Windows leva uns 10 ms para achá-las.
     struct ArenaDeOutraThread(arena::Arena);
     // Quem a criou não guarda nada dela: daqui em diante é só da thread da tela.
@@ -2932,21 +2932,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let arena_thread = std::thread::Builder::new().name("matrix-arena".into()).spawn(|| ArenaDeOutraThread(arena::Arena::with_capacity(ARENA_BYTES))).ok();
     let device_thread = std::thread::Builder::new()
         .name("vitrine-d3d".into())
-        .spawn(move || -> windows::core::Result<(IDXGIFactory6, ID3D12Device)> {
-            let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
-            boot_mark("[d3d] fabrica dxgi");
-            let adapter: IDXGIAdapter1 =
-                // `VITRINE_WARP`: a captura de tela desenhada pelo processador, sem tocar na placa.
-                if safe_graphics || std::env::var_os("VITRINE_WARP").is_some() { factory.EnumWarpAdapter()? } else {
-                    // `VITRINE_GPU=menor`: o vídeo integrado, para testar com a placa ocupada.
-                    let qual = if std::env::var_os("VITRINE_GPU").is_some_and(|v| v == "menor") { DXGI_GPU_PREFERENCE_MINIMUM_POWER } else { DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE };
-                    factory.EnumAdapterByGpuPreference(0, qual)?
-                };
-            let mut device: Option<ID3D12Device> = None;
-            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
-            boot_mark("[d3d] D3D12CreateDevice");
-            Ok((factory, device.unwrap()))
-        })
+        .spawn(move || preparo::dispositivo(safe_graphics))
         .expect("não consegui criar a thread do dispositivo");
 
     /* O SOM, também desde o início: abrir o XAudio2 e a saída de áudio custa
@@ -3058,6 +3044,13 @@ unsafe fn run() -> windows::core::Result<()> {
     mem_mark("antes do dispositivo");
     let (factory, device) = device_thread.join().expect("a thread do dispositivo caiu")?;
     mem_mark("dispositivo D3D12");
+
+    /* O PIPELINE, AO LADO: só precisa do dispositivo e dos shaders, e o primeiro que precisa dele é
+     * o laço. Ficava atrás das letras e segurava a cadeia, as capas e a arte. */
+    let pipeline_thread = {
+        let device = device.clone();
+        std::thread::Builder::new().name("matrix-pipeline".into()).spawn(move || preparo::pipeline(&device, shaders)).expect("não consegui criar a thread do pipeline")
+    };
 
     /* A FILA E O DIRECTSTORAGE, AO LADO. Criar a fila de comandos custa ~23 ms
      * (o driver sobe as threads dele; a prioridade não muda nada, medido) e o
@@ -3260,145 +3253,7 @@ unsafe fn run() -> windows::core::Result<()> {
     atlas_upload.Unmap(0, None);
     boot_mark("atlas copiado");
 
-    /* ---------------- raiz e pipeline ---------------- */
-    let srv_range = D3D12_DESCRIPTOR_RANGE {
-        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-        NumDescriptors: 17,
-        BaseShaderRegister: 0,
-        RegisterSpace: 0,
-        OffsetInDescriptorsFromTableStart: 0,
-    };
-
-    let root_params = [
-        D3D12_ROOT_PARAMETER {
-            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-            Anonymous: D3D12_ROOT_PARAMETER_0 {
-                Constants: D3D12_ROOT_CONSTANTS {
-                    ShaderRegister: 0,
-                    RegisterSpace: 0,
-                    Num32BitValues: 12, // O cbuffer conta em blocos de 16 bytes.
-                },
-            },
-            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-        },
-        D3D12_ROOT_PARAMETER {
-            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
-            Anonymous: D3D12_ROOT_PARAMETER_0 {
-                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
-                    NumDescriptorRanges: 1,
-                    pDescriptorRanges: &srv_range,
-                },
-            },
-            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
-        },
-    ];
-
-    let sampler = D3D12_STATIC_SAMPLER_DESC {
-        Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
-        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-        MaxLOD: f32::MAX,
-        ShaderRegister: 0,
-        RegisterSpace: 0,
-        ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
-        ..Default::default()
-    };
-
-    let root_desc = D3D12_ROOT_SIGNATURE_DESC {
-        NumParameters: root_params.len() as u32,
-        pParameters: root_params.as_ptr(),
-        NumStaticSamplers: 1,
-        pStaticSamplers: &sampler,
-        Flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
-    };
-
-    let mut root_blob = None;
-    D3D12SerializeRootSignature(
-        &root_desc,
-        D3D_ROOT_SIGNATURE_VERSION_1,
-        &mut root_blob,
-        None,
-    )?;
-    let root_blob = root_blob.unwrap();
-    let root_signature: ID3D12RootSignature = device.CreateRootSignature(
-        0,
-        std::slice::from_raw_parts(
-            root_blob.GetBufferPointer() as *const u8,
-            root_blob.GetBufferSize(),
-        ),
-    )?;
-
     let boot_swapchain = since_process_start_ms();
-
-    let [vs, ps] = shaders.map(|t| t.join().expect("a compilação do shader caiu"));
-    boot_mark("shaders");
-
-    let names: [&[u8]; 5] = [b"RECT\0", b"FILL\0", b"BORDER\0", b"PARAMS\0", b"UV\0"];
-    let input_layout: Vec<D3D12_INPUT_ELEMENT_DESC> = names
-        .iter()
-        .enumerate()
-        .map(|(i, name)| D3D12_INPUT_ELEMENT_DESC {
-            SemanticName: PCSTR(name.as_ptr()),
-            SemanticIndex: 0,
-            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
-            InputSlot: 0,
-            AlignedByteOffset: (i * 16) as u32,
-            InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA,
-            InstanceDataStepRate: 1,
-        })
-        .collect();
-
-    let mut blend = D3D12_BLEND_DESC::default();
-    // Mistura pré-multiplicada: o shader já devolve a cor multiplicada pelo
-    // alfa, então a origem entra com peso um. É o que faz o degradê e o texto
-    // sobre a capa não ganharem franja escura na borda.
-    blend.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
-        BlendEnable: true.into(),
-        SrcBlend: D3D12_BLEND_ONE,
-        DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
-        BlendOp: D3D12_BLEND_OP_ADD,
-        SrcBlendAlpha: D3D12_BLEND_ONE,
-        DestBlendAlpha: D3D12_BLEND_INV_SRC_ALPHA,
-        BlendOpAlpha: D3D12_BLEND_OP_ADD,
-        RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
-        ..Default::default()
-    };
-
-    let mut pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
-        pRootSignature: borrow_root(&root_signature),
-        VS: D3D12_SHADER_BYTECODE {
-            pShaderBytecode: vs.as_ptr() as *const _,
-            BytecodeLength: vs.len(),
-        },
-        PS: D3D12_SHADER_BYTECODE {
-            pShaderBytecode: ps.as_ptr() as *const _,
-            BytecodeLength: ps.len(),
-        },
-        BlendState: blend,
-        SampleMask: u32::MAX,
-        RasterizerState: D3D12_RASTERIZER_DESC {
-            FillMode: D3D12_FILL_MODE_SOLID,
-            CullMode: D3D12_CULL_MODE_NONE,
-            ..Default::default()
-        },
-        InputLayout: D3D12_INPUT_LAYOUT_DESC {
-            pInputElementDescs: input_layout.as_ptr(),
-            NumElements: input_layout.len() as u32,
-        },
-        PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-        NumRenderTargets: 1,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        ..Default::default()
-    };
-    pso_desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
-    let boot_shaders = since_process_start_ms();
-
-    let pipeline: ID3D12PipelineState = device.CreateGraphicsPipelineState(&pso_desc)?;
-    boot_mark("PSO");
 
     /* ---------------- buffers de instância ---------------- */
     let quad_bytes = size_of::<Quad>();
@@ -5315,6 +5170,10 @@ unsafe fn run() -> windows::core::Result<()> {
             dirty=true;
         }};
     }
+    let antes_do_pipeline = Instant::now();
+    let (root_signature, pipeline) = pipeline_thread.join().expect("a thread do pipeline caiu")?;
+    let pipeline_ms = antes_do_pipeline.elapsed().as_secs_f64() * 1000.0;
+    boot_mark("pipeline recebido");
     while running {
         if medir_ajustes.as_mut().is_some_and(medida_ajustes::Medida::comeca) { break; }
         if BENCH_FIM.load(std::sync::atomic::Ordering::Acquire) { break; }
@@ -12808,8 +12667,8 @@ unsafe fn run() -> windows::core::Result<()> {
                 let _ = writeln!(abertura, "  adaptador e dispositivo   {:.1} ms", boot_d3d_device - boot_entry);
                 let _ = writeln!(abertura, "  esperar o atlas           {:.1} ms  (levou {atlas_ms:.1} ms, em paralelo)", boot_atlas - boot_d3d_device);
                 let _ = writeln!(abertura, "  cadeia, alvos e capas     {:.1} ms", boot_swapchain - boot_d3d_device);
-                let _ = writeln!(abertura, "  compilar os shaders       {:.1} ms", boot_shaders - boot_swapchain);
-                let _ = writeln!(abertura, "  pipeline e comandos       {:.1} ms", boot_device - boot_shaders);
+                let _ = writeln!(abertura, "  comandos e arte           {:.1} ms", boot_device - boot_swapchain);
+                let _ = writeln!(abertura, "  esperar o pipeline        {pipeline_ms:.1} ms");
                 let _ = writeln!(abertura, "primeiro quadro             {:.1} ms", first_frame - boot_device);
                 if background_test { let _ = writeln!(abertura, "primeiro quadro fora da tela {first_frame:.1} ms"); }
                 else { let _ = writeln!(abertura, "TOTAL ate o primeiro pixel  {first_frame:.1} ms"); }
@@ -13099,7 +12958,8 @@ fn build_atlas_tela(width: f32, height: f32) -> windows::core::Result<(text::Atl
 
     // Sans-serif nativa, rasterizada uma vez por tamanho: sem fonte remota
     // ou rasterização adicional no caminho de navegação.
-    let cache = std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("Vitrine").join("atlas.bin"));
+    // Os testes têm a pasta deles: gravando na de verdade, a próxima abertura desenhava tudo de novo.
+    let cache = std::env::var_os("LOCALAPPDATA").map(|d| if cfg!(test) { std::env::temp_dir().join("matrix-testes-letras") } else { std::path::PathBuf::from(d).join("Vitrine") });
     let atlas = text::load_or_build(&[text::FAMILIA, "Segoe UI", "Arial"], &keys, cache.as_deref())?;
     Ok((atlas, fonts))
 }

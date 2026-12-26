@@ -302,15 +302,19 @@ struct Letra { ch: char, meia: bool, passo: f32, tinta: Tinta }
 /// o vazio em volta: a textura de 4K tinha 134 MB, relidos e copiados para a placa em toda
 /// abertura. Agora entra só a tinta (`Tinta`), e as letras vão por altura, sem prateleira vazia.
 pub fn build(families: &[&str], keys: &[FontKey]) -> windows::core::Result<Atlas> {
-    let pedidos = unsafe { pedidos(families, keys) };
+    build_dos(keys, unsafe { pedidos(families, keys, |_, _| ()) })
+}
+
+fn build_dos(keys: &[FontKey], pedidos: Vec<Pedido>) -> windows::core::Result<Atlas> {
     let desenhadas = unsafe { desenhar(&pedidos) }?;
     crate::boot_mark("[atlas] letras desenhadas");
     arrumar(keys, &pedidos, &desenhadas)
         .ok_or_else(|| windows::core::Error::new(windows::Win32::Foundation::E_OUTOFMEMORY, "o atlas de letras não coube na maior textura"))
 }
 
-/// O que desenhar para cada variante, uma vez cada (temas diferentes pedem a mesma).
-unsafe fn pedidos(families: &[&str], keys: &[FontKey]) -> Vec<Pedido> {
+/// O que desenhar para cada variante, uma vez cada (temas diferentes pedem a mesma). `ver`: cada
+/// uma, com a fonte dela escolhida no `HDC`.
+unsafe fn pedidos(families: &[&str], keys: &[FontKey], mut ver: impl FnMut(HDC, &Pedido)) -> Vec<Pedido> {
     let screen = GetDC(None);
     let dc = HDC(CreateCompatibleDC(screen).0);
     ReleaseDC(None, screen);
@@ -373,9 +377,11 @@ unsafe fn pedidos(families: &[&str], keys: &[FontKey]) -> Vec<Pedido> {
         let antes = SelectObject(dc, HGDIOBJ(font.0));
         let mut metrics = TEXTMETRICW::default();
         let _ = GetTextMetricsW(dc, &mut metrics);
+        let pedido = Pedido { key: *key, letras: chars.to_vec(), logfont, linha: metrics.tmHeight as f32, ascent: metrics.tmAscent as f32 };
+        ver(dc, &pedido);
         SelectObject(dc, antes);
         let _ = DeleteObject(HGDIOBJ(font.0));
-        out.push(Pedido { key: *key, letras: chars.to_vec(), logfont, linha: metrics.tmHeight as f32, ascent: metrics.tmAscent as f32 });
+        out.push(pedido);
     }
     let _ = DeleteDC(dc);
     out
@@ -774,68 +780,114 @@ unsafe fn pick_family(dc: HDC, families: &[&str]) -> Vec<u16> {
  * SEM TROCA DE QUALIDADE: o atlas lido é idêntico byte a byte ao rasterizado
  * (há teste para isso). A cópia só vale se a IMPRESSÃO DIGITAL bater, e ela
  * cobre tudo o que pode mudar um pixel ou uma medida: as variantes pedidas, o
- * conjunto de caracteres, o executável (o código que rasteriza), a tabela
+ * conjunto de caracteres, este arquivo (o código que rasteriza), a tabela
  * `head` de cada fonte que o GDI de fato escolheu (versão e checksum do
  * arquivo), as pastas de fontes do sistema e do usuário (instalar ou remover
  * uma fonte muda a substituição) e a suavização do sistema. Qualquer diferença
  * e o atlas é rasterizado de novo e regravado. */
 
-const CACHE_MAGIC: &[u8; 8] = b"VTATLAS5";
+const CACHE_MAGIC: &[u8; 8] = b"VTATLAS6";
 
-/// O atlas do cache se a impressão digital bater; senão rasteriza e grava.
-pub fn load_or_build(families: &[&str], keys: &[FontKey], path: Option<&std::path::Path>) -> windows::core::Result<Atlas> {
-    let Some(path) = path else { return build(families, keys) };
-    let print = unsafe { fingerprint(families, keys) };
+/* UM ARQUIVO POR TELA, com a impressão digital no nome. Era um só: abrir em 4K e depois numa tela
+ * de 1080p jogava fora as letras da outra, e cada troca as desenhava de novo. */
+const GUARDADOS: usize = 4;
+/// As gravações em andamento (ver `esperar_gravacao`).
+static GRAVANDO: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(Vec::new());
+
+/// Espera as letras novas chegarem ao disco: só quem vai sair em seguida precisa.
+pub fn esperar_gravacao() {
+    let maos = GRAVANDO.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
+    for mao in maos { let _ = mao.join(); }
+}
+
+/// Grava ao lado, sem segurar a abertura, e tira os que passam da conta.
+fn guardar(arquivo: std::path::PathBuf, bytes: Vec<u8>) {
+    let mao = std::thread::Builder::new().name("matrix-letras".into()).spawn(move || {
+        let Some(pasta) = arquivo.parent() else { return };
+        let _ = std::fs::create_dir_all(pasta);
+        // Renomear é atômico, escrever não: um arquivo pela metade nunca é lido.
+        static VEZ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let vez = VEZ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temporario = arquivo.with_extension(format!("{}-{vez}.parcial", std::process::id()));
+        if std::fs::write(&temporario, bytes).is_err() || std::fs::rename(&temporario, &arquivo).is_err() { let _ = std::fs::remove_file(&temporario); }
+        podar(pasta);
+    });
+    if let (Ok(mao), Ok(mut v)) = (mao, GRAVANDO.lock()) { v.push(mao); }
+}
+
+/// Ficam os `GUARDADOS` usados por último. O `atlas.bin` das versões antigas sai quando nenhuma o
+/// regrava há um mês.
+fn podar(pasta: &std::path::Path) {
+    let velho = |t: std::time::SystemTime, dias: u64| t.elapsed().is_ok_and(|d| d.as_secs() > dias * 86_400);
+    let mut letras = Vec::new();
+    for e in std::fs::read_dir(pasta).into_iter().flatten().flatten() {
+        let nome = e.file_name().to_string_lossy().into_owned();
+        let Ok(quando) = e.metadata().and_then(|m| m.modified()) else { continue };
+        if nome.starts_with("letras-") && nome.ends_with(".bin") { letras.push((quando, e.path())); }
+        else if nome.starts_with("letras-") && nome.ends_with(".parcial") && velho(quando, 1) || nome == "atlas.bin" && velho(quando, 30) { let _ = std::fs::remove_file(e.path()); }
+    }
+    letras.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, sobra) in letras.into_iter().skip(GUARDADOS) { let _ = std::fs::remove_file(sobra); }
+}
+
+/// O atlas guardado em `pasta` se a impressão digital bater; senão rasteriza e grava.
+pub fn load_or_build(families: &[&str], keys: &[FontKey], pasta: Option<&std::path::Path>) -> windows::core::Result<Atlas> {
+    let Some(pasta) = pasta else { return build(families, keys) };
+    let (print, pedidos) = unsafe { fingerprint(families, keys) };
     crate::boot_mark("[atlas] impressao digital");
-    let bytes = std::fs::read(path).ok();
+    let arquivo = pasta.join(format!("letras-{:016x}.bin", u64::from_be_bytes(std::array::from_fn(|i| print[i]))));
+    let bytes = std::fs::read(&arquivo).ok();
     crate::boot_mark("[atlas] arquivo lido");
     if let Some(atlas) = bytes.and_then(|bytes| decode(&bytes, &print)) {
         crate::boot_mark("[atlas] decodificado");
+        // A data é a do último uso: é por ela que `podar` escolhe.
+        if let Ok(f) = std::fs::File::options().append(true).open(&arquivo) { let _ = f.set_modified(std::time::SystemTime::now()); }
         return Ok(atlas);
     }
-    let atlas = build(families, keys)?;
-    if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
-    // Renomear é atômico, escrever não: um arquivo pela metade nunca é lido.
-    let temporary = path.with_extension("parcial");
-    if std::fs::write(&temporary, encode(&atlas, &print)).is_ok() {
-        let _ = std::fs::rename(&temporary, path);
-    }
+    let atlas = build_dos(keys, pedidos)?;
+    crate::boot_mark("[atlas] letras arrumadas");
+    guardar(arquivo, encode(&atlas, &print));
     Ok(atlas)
 }
 
 /// Os ícones de traço fino do Windows, na ordem de preferência.
 const FINOS: &[&str] = &[crate::system_icons::RESERVA, "Segoe MDL2 Assets", crate::system_icons::FONT];
 
-unsafe fn fingerprint(families: &[&str], keys: &[FontKey]) -> [u8; 32] {
+/* O QUE DESENHA AS LETRAS É ESTE ARQUIVO, E NÃO O EXECUTÁVEL INTEIRO. A impressão levava o tamanho
+ * e a data do executável: toda versão nova redesenhava as mesmas letras na primeira abertura, mais
+ * de um segundo, para gravar o mesmo arquivo. Agora leva a soma deste fonte, feita ao compilar, e
+ * tudo que ele lê de fora: as letras de cada variante e a fonte que o GDI escolheu para ela. */
+const DESENHISTA: u64 = soma(include_bytes!("text.rs"));
+
+const fn soma(bytes: &[u8]) -> u64 {
+    let (mut h, mut i) = (0xcbf2_9ce4_8422_2325u64, 0);
+    while i < bytes.len() {
+        h = (h ^ bytes[i] as u64).wrapping_mul(0x100_0000_01b3);
+        i += 1;
+    }
+    h
+}
+
+/// A impressão digital do atlas, e os pedidos que ela leu (prontos para desenhar, se não bater).
+unsafe fn fingerprint(families: &[&str], keys: &[FontKey]) -> ([u8; 32], Vec<Pedido>) {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     h.update(CACHE_MAGIC);
-    h.update(PAD.to_le_bytes());
-    for family in families { h.update(family.as_bytes()); h.update([0]); }
-    for ch in charset() { h.update((ch as u32).to_le_bytes()); }
-    h.update([0xff]);
-    for ch in crate::system_icons::GLYPHS { h.update((*ch as u32).to_le_bytes()); }
-    h.update([0xfe]);
-    for ch in crate::pano360::ICONES.iter().chain(crate::pano360::DO_GUIA) { h.update((*ch as u32).to_le_bytes()); }
-    for ch in crate::xboxish::DO_WINDOWS.iter().chain(&crate::xboxish::DO_TECLADO).chain(crate::xboxish::DA_CASA).chain(crate::xboxish::DA_HORA) { h.update((*ch as u32).to_le_bytes()); }
-    h.update(crate::xboxish::DO_TITULO.as_bytes());
-    h.update(crate::xboxish::DA_LOJA.as_bytes());
-    h.update([0xfd]);
-    for ch in crate::ps5_icones::GLYPHS { h.update((*ch as u32).to_le_bytes()); }
-    // O executável é o código que rasteriza: outra compilação, outro atlas.
-    if let Ok(meta) = std::env::current_exe().and_then(std::fs::metadata) {
-        h.update(meta.len().to_le_bytes());
-        if let Ok(t) = meta.modified() {
-            h.update(t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos().to_le_bytes());
-        }
+    h.update(DESENHISTA.to_le_bytes());
+    // A ordem das variantes na tela: é por ela que o arquivo é lido.
+    for key in keys {
+        h.update(key.px.to_le_bytes());
+        h.update(key.weight.gdi().to_le_bytes());
+        h.update(key.family.unwrap_or("").as_bytes());
+        h.update([0]);
     }
-    // Instalar ou remover fonte muda a data da pasta, e com ela a substituição.
-    let dirs = [
-        std::env::var_os("WINDIR").map(|d| std::path::PathBuf::from(d).join("Fonts")),
-        std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("Microsoft").join("Windows").join("Fonts")),
-    ];
-    for dir in dirs.into_iter().flatten() {
-        let t = std::fs::metadata(&dir).and_then(|m| m.modified()).ok()
+    // Instalar ou remover fonte muda a data da pasta, e com ela a substituição. A versão do Windows
+    // não entra: as letras guardadas continuam as mesmas de ontem, e a atualização de todo mês
+    // faria a abertura seguinte esperar por elas.
+    let windows = std::env::var_os("WINDIR").map(std::path::PathBuf::from).unwrap_or_default();
+    for caminho in [windows.join("Fonts"),
+        std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_default().join("Microsoft").join("Windows").join("Fonts")] {
+        let t = std::fs::metadata(&caminho).and_then(|m| m.modified()).ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
         h.update(t.to_le_bytes());
     }
@@ -847,30 +899,16 @@ unsafe fn fingerprint(families: &[&str], keys: &[FontKey]) -> [u8; 32] {
             h.update(value.to_le_bytes());
         }
     }
-    // A fonte que o GDI escolhe para cada variante, pelo nome e pelo arquivo.
-    let screen = GetDC(None);
-    let dc = CreateCompatibleDC(screen);
-    ReleaseDC(None, screen);
-    registrar_fontes();
-    let family = pick_family(dc, families);
-    let symbols = { pick_family(dc, &[crate::system_icons::FONT, crate::system_icons::RESERVA, "Segoe MDL2 Assets"]) };
-    let finos = { pick_family(dc, FINOS) };
-    h.update(units_bytes(&family));
-    h.update(units_bytes(&symbols));
-    for key in keys {
-        h.update(key.px.to_le_bytes());
-        h.update(key.weight.gdi().to_le_bytes());
-        h.update(key.family.unwrap_or("").as_bytes());
-        h.update([0]);
-        let override_family = key.family.map(|name| name.encode_utf16().collect::<Vec<_>>());
-        let is_symbol = key.family == Some(crate::system_icons::FONT);
-        let face = if is_symbol { &symbols } else if key.family == Some(crate::system_icons::RESERVA) { &finos } else { override_family.as_ref().unwrap_or(&family) };
-        let mut logfont = LOGFONTW { lfHeight: -(key.px as i32), lfWeight: key.weight.gdi(), lfQuality: ANTIALIASED_QUALITY, ..Default::default() };
-        let peso = if is_symbol || override_family.is_some() { face.clone() } else { face_do_peso(face, key.weight) };
-        if peso != *face { logfont.lfWeight = 400; }
-        for (i, unit) in peso.iter().enumerate().take(31) { logfont.lfFaceName[i] = *unit; }
-        let font = CreateFontIndirectW(&logfont);
-        let previous = SelectObject(dc, HGDIOBJ(font.0));
+    // Cada variante: as letras, o que se pede ao GDI e a fonte que ele escolhe, pelo nome e pelo
+    // arquivo (o `head` tem a soma da fonte inteira).
+    let pedidos = pedidos(families, keys, |dc, p| {
+        h.update((p.letras.len() as u32).to_le_bytes());
+        for ch in &p.letras { h.update((*ch as u32).to_le_bytes()); }
+        h.update(p.key.px.to_le_bytes());
+        h.update([com_fracao(p.key.family) as u8]);
+        h.update(p.logfont.lfHeight.to_le_bytes());
+        h.update(p.logfont.lfWeight.to_le_bytes());
+        h.update(units_bytes(&p.logfont.lfFaceName));
         let mut name = [0u16; 64];
         let length = GetTextFaceW(dc, Some(&mut name)) as usize;
         h.update(units_bytes(&name[..length.min(64)]));
@@ -878,15 +916,10 @@ unsafe fn fingerprint(families: &[&str], keys: &[FontKey]) -> [u8; 32] {
         let got = GetFontData(dc, u32::from_le_bytes(*b"head"), 0, Some(head.as_mut_ptr().cast()), head.len() as u32);
         h.update(got.to_le_bytes());
         h.update(head);
-        let mut metrics = TEXTMETRICW::default();
-        let _ = GetTextMetricsW(dc, &mut metrics);
-        h.update(metrics.tmHeight.to_le_bytes());
-        h.update(metrics.tmAscent.to_le_bytes());
-        SelectObject(dc, previous);
-        let _ = DeleteObject(HGDIOBJ(font.0));
-    }
-    let _ = DeleteDC(dc);
-    h.finalize().into()
+        h.update(p.linha.to_bits().to_le_bytes());
+        h.update(p.ascent.to_bits().to_le_bytes());
+    });
+    (h.finalize().into(), pedidos)
 }
 
 fn units_bytes(units: &[u16]) -> Vec<u8> { units.iter().flat_map(|u| u.to_le_bytes()).collect() }
@@ -1164,7 +1197,7 @@ mod cache_tests {
             FontKey { px: 32, weight: Weight::Normal, family: Some(crate::system_icons::FONT) },
         ];
         let built = build(&families, &keys).unwrap();
-        let print = unsafe { fingerprint(&families, &keys) };
+        let print = unsafe { fingerprint(&families, &keys) }.0;
         let bytes = encode(&built, &print);
         let back = decode(&bytes, &print).expect("cache válido não leu");
         assert!(back.coverage == built.coverage, "cobertura diferente");
@@ -1184,7 +1217,40 @@ mod cache_tests {
         // A rasterização é determinística, que é o que torna o cache válido.
         let again = build(&families, &keys).unwrap();
         assert!(again.coverage == built.coverage, "rasterização não determinística");
-        assert_eq!(unsafe { fingerprint(&families, &keys) }, print);
+        assert_eq!(unsafe { fingerprint(&families, &keys) }.0, print);
+        // Outra letra, outra ordem ou outro tamanho: outra impressão.
+        for outras in [[keys[1], keys[0], keys[2]], [FontKey::new(21, Weight::Normal), keys[1], keys[2]], [FontKey::new(20, Weight::Bold), keys[1], keys[2]]] {
+            assert_ne!(unsafe { fingerprint(&families, &outras) }.0, print);
+        }
+        assert_ne!(unsafe { fingerprint(&["Arial"], &keys) }.0, print);
+    }
+
+    /// Cada tela tem o arquivo dela, a releitura é igual ao desenho, e só os últimos usados ficam.
+    #[test]
+    fn as_letras_de_cada_tela_ficam_guardadas() {
+        let pasta = std::env::temp_dir().join(format!("matrix-letras-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&pasta);
+        let familias = [FAMILIA, "Segoe UI", "Arial"];
+        let guardadas = || std::fs::read_dir(&pasta).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect::<Vec<_>>();
+        let tela = |px: u32| {
+            let atlas = load_or_build(&familias, &[FontKey::new(px, Weight::Normal)], Some(&pasta)).unwrap();
+            esperar_gravacao();
+            atlas
+        };
+        let (a, b) = (tela(16), tela(17));
+        assert_eq!(guardadas().len(), 2);
+        let (a2, b2) = (tela(16), tela(17));
+        assert!(a.coverage == a2.coverage && b.coverage == b2.coverage && a.coverage != b.coverage);
+        assert_eq!(guardadas().len(), 2, "a segunda vez só lê");
+        for px in 18..18 + GUARDADOS as u32 { tela(px); }
+        let ficou = guardadas();
+        assert_eq!(ficou.len(), GUARDADOS, "{ficou:?}");
+        assert!(ficou.iter().all(|n| n.ends_with(".bin")));
+        // Um arquivo estragado não vale: desenha de novo e conserta.
+        for n in &ficou { std::fs::write(pasta.join(n), b"lixo").unwrap(); }
+        assert!(tela(18).coverage == build(&familias, &[FontKey::new(18, Weight::Normal)]).unwrap().coverage);
+        assert!(std::fs::metadata(pasta.join(&ficou[0])).is_ok());
+        let _ = std::fs::remove_dir_all(&pasta);
     }
 
     /// O título que não cabe nas linhas termina em reticências; o que cabe fica inteiro.
