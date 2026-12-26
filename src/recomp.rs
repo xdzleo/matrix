@@ -440,20 +440,48 @@ pub enum Comando {
 /// Os títulos das fontes do Catálogo, prontos para procurar a cópia de um port: o nome
 /// em minúsculas de cada opção e onde ela está em `catalogo` (jogo, opção). Montado uma
 /// vez por catálogo, porque são dezenas de milhares de títulos e o foco muda a cada linha.
+///
+/// UM TEXTO SÓ, e não um por opção: são mais de meio milhão, e procurar num bloco corrido também
+/// é mais rápido do que saltar de um nome para o outro.
 #[derive(Default)]
 pub struct Fontes {
-    nomes: Vec<(String, u32, u32)>,
+    texto: String,
+    /// Onde acaba o nome de cada opção.
+    fins: Vec<u32>,
+    /// A primeira opção de cada jogo do catálogo.
+    jogos: Vec<u32>,
 }
 
 impl Fontes {
     pub fn novo(catalogo: &[crate::sources::Entry]) -> Self {
-        let mut nomes = Vec::new();
-        for (j, e) in catalogo.iter().enumerate() {
-            for (o, op) in e.options.iter().enumerate() {
-                nomes.push((sem_apostrofo(&op.title).to_lowercase(), j as u32, o as u32));
+        let mut f = Fontes::default();
+        for e in catalogo {
+            f.jogos.push(f.fins.len() as u32);
+            for op in e.options.iter() {
+                f.texto.push_str(&sem_apostrofo(op.title).to_lowercase());
+                f.fins.push(f.texto.len() as u32);
             }
         }
-        Fontes { nomes }
+        f.texto.shrink_to_fit();
+        f.fins.shrink_to_fit();
+        f
+    }
+
+    /// Cada opção com `trecho` no nome, uma vez: (nome, jogo, opção).
+    fn com<'a>(&'a self, trecho: &'a str) -> impl Iterator<Item = (&'a str, usize, usize)> + 'a {
+        let busca = memchr::memmem::Finder::new(trecho.as_bytes());
+        let mut em = 0;
+        std::iter::from_fn(move || loop {
+            let achado = em + busca.find(self.texto.as_bytes().get(em..)?)?;
+            let k = self.fins.partition_point(|&f| f as usize <= achado);
+            let fim = *self.fins.get(k)? as usize;
+            // O fim de um nome com o começo do seguinte não é um nome.
+            if achado + trecho.len() > fim { em = achado + 1; continue; }
+            em = fim;
+            let inicio = k.checked_sub(1).map_or(0, |a| self.fins[a] as usize);
+            let j = self.jogos.partition_point(|&p| p as usize <= k) - 1;
+            return Some((&self.texto[inicio..fim], j, k - self.jogos[j] as usize));
+        })
     }
 
     /// As opções de download que parecem ser a cópia deste jogo, as da plataforma dele
@@ -464,13 +492,13 @@ impl Fontes {
         let Some(ancora) = quer.iter().max_by_key(|q| q.len()) else { return Vec::new() };
         let marcas = marcas_da_plataforma(plataforma);
         let console = !marcas.is_empty();
-        let mut achadas: Vec<(i32, &crate::sources::DownloadOption)> = Vec::new();
-        for (nome, j, o) in self.nomes.iter().filter(|(n, _, _)| n.contains(ancora.as_str())) {
+        let mut achadas: Vec<(i32, crate::opcoes::Opcao)> = Vec::new();
+        for (nome, j, o) in self.com(ancora) {
             let fichas = fichas_do_nome(nome);
             if !quer.iter().all(|q| fichas.contains(q)) {
                 continue;
             }
-            let Some(op) = catalogo.get(*j as usize).and_then(|e| e.options.get(*o as usize)) else { continue };
+            let Some(op) = catalogo.get(j).and_then(|e| e.options.get(o)) else { continue };
             // Duas palavras da plataforma ("xbox 360") valem só juntas.
             let da_plataforma = marcas.iter().any(|m| m.split(' ').all(|p| fichas.contains(p)));
             let de_pc = ["fitgirl", "dodi", "repack", "gog", "elamigos", "steamrip", "portable"].iter().any(|m| fichas.contains(*m));
@@ -481,11 +509,11 @@ impl Fontes {
         }
         achadas.sort_by(|a, b| b.0.cmp(&a.0));
         achadas.into_iter().take(24).map(|(_, o)| crate::layout::CatalogueOption {
-            source: o.source_name.clone(),
-            title: o.title.clone(),
-            size: o.file_size.clone(),
-            date: o.upload_date.chars().take(10).collect(),
-            uri: o.uri.clone(),
+            source: o.source_name.to_string(),
+            title: o.title.to_string(),
+            size: o.file_size.to_string(),
+            date: o.upload_date().chars().take(10).collect(),
+            uri: o.uri(),
         }).collect()
     }
 }
@@ -2359,11 +2387,11 @@ mod tests {
 
     #[test]
     fn as_fontes_oferecem_a_copia_da_plataforma_primeiro() {
-        let op = |t: &str| crate::sources::DownloadOption { title: t.into(), uri: format!("magnet:?xt={t}"), source_name: "F".into(), ..Default::default() };
+        let ops = |t: &[&str]| crate::opcoes::de_teste(&t.iter().map(|t| ("F", *t, "magnet:?xt=x")).collect::<Vec<_>>());
         let catalogo = vec![
-            crate::sources::Entry { title: "Sonic Unleashed".into(), options: vec![op("Sonic Unleashed [FitGirl Repack]"), op("Sonic Unleashed (Xbox 360) [ISO]")], ..Default::default() },
-            crate::sources::Entry { title: "Sonic Generations".into(), options: vec![op("Sonic Generations v1.0")], ..Default::default() },
-            crate::sources::Entry { title: "Zelda".into(), options: vec![op("The Legend of Zelda: Ocarina of Time (2026) [NUP]"), op("The Legend of Zelda Majoras Mask")], ..Default::default() },
+            crate::sources::Entry { title: "Sonic Unleashed".into(), options: ops(&["Sonic Unleashed [FitGirl Repack]", "Sonic Unleashed (Xbox 360) [ISO]"]), ..Default::default() },
+            crate::sources::Entry { title: "Sonic Generations".into(), options: ops(&["Sonic Generations v1.0"]), ..Default::default() },
+            crate::sources::Entry { title: "Zelda".into(), options: ops(&["The Legend of Zelda: Ocarina of Time (2026) [NUP]", "The Legend of Zelda Majoras Mask"]), ..Default::default() },
         ];
         let f = Fontes::novo(&catalogo);
         let o = f.ofertas("Sonic Unleashed", "Xbox 360", &catalogo);
@@ -2374,6 +2402,19 @@ mod tests {
         assert!(f.ofertas("Banjo-Kazooie", "Nintendo 64", &catalogo).is_empty());
     }
 
+    /// A busca no texto corrido acha o mesmo que olhar nome por nome: um só por nome, e nunca a
+    /// emenda de um com o outro.
+    #[test]
+    fn a_busca_no_texto_corrido_e_a_de_nome_em_nome() {
+        let nomes: [&[&str]; 5] = [&["Sonic", "Ação sonic SONIC"], &[], &["'", "so", "nic"], &["ção"], &["Jogo do Sonic's"]];
+        let catalogo: Vec<_> = nomes.iter().map(|n| crate::sources::Entry { options: crate::opcoes::de_teste(&n.iter().map(|t| ("F", *t, "u")).collect::<Vec<_>>()), ..Default::default() }).collect();
+        let f = Fontes::novo(&catalogo);
+        for trecho in ["sonic", "nic", "son", "o", "ção", "jogo", "nada", "cs"] {
+            let certas: Vec<_> = nomes.iter().enumerate().flat_map(|(j, n)| n.iter().enumerate().map(move |(o, t)| (sem_apostrofo(t).to_lowercase(), j, o))).filter(|(n, _, _)| n.contains(trecho)).collect();
+            assert_eq!(f.com(trecho).map(|(n, j, o)| (n.to_string(), j, o)).collect::<Vec<_>>(), certas, "{trecho}");
+        }
+    }
+
     /// As fontes cadastradas neste PC, de verdade: `VITRINE_JOGOS="Jogo|Plataforma;..."`.
     #[test]
     #[ignore]
@@ -2381,7 +2422,7 @@ mod tests {
         let fontes = crate::sources::Catalogue::open().all_cached();
         let catalogo = crate::sources::group_by_game(&fontes, None);
         let f = Fontes::novo(&catalogo);
-        println!("{} fontes · {} jogos · {} opções", fontes.len(), catalogo.len(), f.nomes.len());
+        println!("{} fontes · {} jogos · {} opções", fontes.len(), catalogo.len(), f.fins.len());
         for s in &fontes { println!("  fonte {} · {} títulos", s.name, s.downloads.len()) }
         let pedidos = std::env::var("VITRINE_JOGOS").unwrap_or_else(|_| "Sonic Unleashed|Xbox 360;Skate 3|Xbox 360;The Legend of Zelda: Ocarina of Time|Nintendo Switch 2".into());
         for pedido in pedidos.split(';') {

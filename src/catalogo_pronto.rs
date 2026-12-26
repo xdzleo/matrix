@@ -2,8 +2,8 @@
 //! desenho por 584 ms (medido): 398 passando o nome de cada download para minúsculas, 147
 //! copiando cada título e procurando a capa dele, 24 pondo tudo em ordem. Quem publica o
 //! catálogo é uma linha ao fundo; ela entrega isto pronto, e a tela só emenda.
+use crate::opcoes::PorEndereco;
 use crate::{library, recomp, sources};
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 /// Do ajudante para a tela, uma vez: quem recebe fica com ele, e nada sobra em dobro na memória.
@@ -31,8 +31,7 @@ pub struct Pronto {
     pub titulos: Arc<Vec<sources::Entry>>,
     /// Os nomes das opções, para a aba Recomp achar a cópia de um port.
     pub nomes: recomp::Fontes,
-    /// O endereço da primeira opção de cada jogo → a posição dele no catálogo.
-    pub por_uri: HashMap<String, u32>,
+    por_uri: PorEndereco,
     /// Vai embora depois de emendada: a tela tem a dela.
     pub peca: Option<Peca>,
 }
@@ -50,11 +49,14 @@ impl Pronto {
     pub fn novo(titulos: Arc<Vec<sources::Entry>>) -> Self {
         Self {
             nomes: recomp::Fontes::novo(&titulos),
-            por_uri: titulos.iter().enumerate().map(|(n, e)| (e.uri.clone(), n as u32)).collect(),
+            por_uri: PorEndereco::novo(titulos.iter().map(|e| &e.options)),
             peca: Some(Peca::nova(&titulos)),
             titulos,
         }
     }
+
+    /// O jogo do catálogo cuja primeira opção é este endereço. Repetido, vale o último.
+    pub fn posicao(&self, uri: &str) -> Option<u32> { self.por_uri.get(uri) }
 }
 
 impl Peca {
@@ -66,7 +68,7 @@ impl Peca {
             // Só o de PC: é por este número que vêm o preço da Steam e as listas do Catálogo.
             if e.de_pc() { lib.appid[i] = e.appid; }
             lib.set_cover_key(i, &e.cover_url);
-            lib.set_target(i, &e.uri);
+            lib.set_target(i, &e.uri());
         }
         let capas = titulos.iter().map(|e| if e.cover_url.is_empty() { String::new() } else { crate::covers::Cache::file_name(&e.cover_url) }).collect();
         Self { ordem: lib.sorted_by_title(), lib, capas }
@@ -77,14 +79,16 @@ impl Peca {
 mod tests {
     use super::*;
 
-    fn jogo(title: &str, uri: &str, platform: &str) -> sources::Entry {
-        sources::Entry { title: title.into(), uri: uri.into(), platform: platform.into(), cover_url: format!("https://x/{title}"), appid: 7, ..Default::default() }
+    fn jogo((title, uri, platform): (&str, &str, &str), options: crate::opcoes::Opcoes) -> sources::Entry {
+        sources::Entry { title: title.into(), options, platform: platform.into(), cover_url: format!("https://x/{title}"), appid: 7, ..Default::default() }
     }
 
     /// A biblioteca emendada é a mesma que a tela montava título por título, na mesma ordem.
     #[test]
     fn a_biblioteca_emendada_e_a_de_antes() {
-        let titulos = [jogo("zelda", "u1", "ns"), jogo("Árvore", "u2", ""), jogo("Doom", "u3", ""), jogo("doom", "u4", "ps2"), jogo("ABZÛ", "u3", "")];
+        let jogos = [("zelda", "u1", "ns"), ("Árvore", "u2", ""), ("Doom", "u3", ""), ("doom", "u4", "ps2"), ("ABZÛ", "u3", "")];
+        let opcoes = crate::opcoes::varios_de_teste(&jogos.each_ref().map(|j| [("F", j.0, j.1)]).each_ref().map(|o| &o[..]));
+        let titulos: Vec<_> = jogos.into_iter().zip(opcoes).map(|(j, o)| jogo(j, o)).collect();
         let mut antes = library::Library::default();
         for (t, m) in [("Doom", 5), ("abzÛ", 9), ("Zelda", 1)] {
             let i = antes.push(t, library::Source::Steam, m, m as u64);
@@ -99,7 +103,7 @@ mod tests {
             antes.plataforma[i] = library::console_do_codigo(&e.platform);
             if e.de_pc() { antes.appid[i] = e.appid; }
             antes.set_cover_key(i, &e.cover_url);
-            antes.set_target(i, &e.uri);
+            antes.set_target(i, &e.uri());
         }
         let entrega = Entrega::com(Pronto::novo(Arc::new(titulos.to_vec())));
         let mut pronto = entrega.tirar().unwrap();
@@ -114,6 +118,6 @@ mod tests {
         }
         assert_eq!(agora.ordem_emendada(base, &peca.ordem), antes.sorted_by_title());
         // O endereço repetido vale para o último, como antes.
-        assert_eq!(pronto.por_uri["u3"], 4);
+        assert_eq!((pronto.posicao("u3"), pronto.posicao("u1"), pronto.posicao("u9")), (Some(4), Some(0), None));
     }
 }
