@@ -139,8 +139,19 @@ impl Palco {
     }
 }
 
+/* O QUADRO DO VÍDEO VOLTA. Cada quadro pedia 3,7 MB novos ao Windows e os devolvia em seguida:
+ * o Windows zera e mapeia as 900 páginas a cada vez, 60 vezes por segundo. Agora o que a tela já
+ * mandou à placa volta para a thread do vídeo. Um só, e só enquanto o vídeo dele toca. */
+#[derive(Default)]
+struct Reuso {
+    /// O pedido que está tocando (0: nenhum, e nada fica guardado).
+    dono: u64,
+    livre: Option<Vec<u8>>,
+}
+
 struct Shared {
     frame: Mutex<Option<Frame>>,
+    reuso: Mutex<Reuso>,
     status: AtomicU8,
     generation: AtomicU64,
     /// O vídeo do WhatsApp parado pela pessoa.
@@ -164,11 +175,46 @@ impl Shared {
         if !self.current(generation) {
             return;
         }
-        if let Ok(mut slot) = self.frame.lock() {
-            *slot = Some(Frame { generation, quadro });
+        let nao_lido = self.frame.lock().ok().and_then(|mut slot| slot.replace(Frame { generation, quadro }));
+        if let Some(antes) = nao_lido {
+            self.devolver(antes.generation, antes.quadro);
         }
         self.status.store(Status::Showing as u8, Ordering::Release);
         crate::wake::notify();
+    }
+    /// O quadro já foi usado. Só volta para o vídeo de onde veio: as barras pretas dele são as
+    /// mesmas, e a cópia escreve por cima do resto.
+    fn devolver(&self, generation: u64, quadro: Quadro) {
+        let bgra = quadro.bgra;
+        if let Ok(mut r) = self.reuso.lock() {
+            if r.dono == generation && r.livre.is_none() && bgra.len() == PITCH * H as usize {
+                r.livre = Some(bgra);
+            }
+        }
+    }
+    /// O buffer do próximo quadro: o devolvido, ou um novo, todo preto.
+    fn folha(&self) -> Vec<u8> {
+        self.reuso.lock().ok().and_then(|mut r| r.livre.take()).unwrap_or_else(|| vec![0u8; PITCH * H as usize])
+    }
+}
+
+/// Enquanto vive, os quadros deste vídeo voltam; ao sair, o guardado é solto.
+struct Tocando<'a>(&'a Shared);
+
+impl<'a> Tocando<'a> {
+    fn novo(shared: &'a Shared, generation: u64) -> Self {
+        if let Ok(mut r) = shared.reuso.lock() {
+            *r = Reuso { dono: generation, livre: None };
+        }
+        Self(shared)
+    }
+}
+
+impl Drop for Tocando<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut r) = self.0.reuso.lock() {
+            *r = Reuso::default();
+        }
     }
 }
 
@@ -190,7 +236,7 @@ pub struct Player {
 impl Player {
     pub fn start() -> Self {
         let (tx, rx) = mpsc::channel();
-        let shared = Arc::new(Shared { frame: Mutex::new(None), status: AtomicU8::new(0), generation: AtomicU64::new(0), paused: Default::default(), volume: Arc::new(AtomicU32::new(1.0f32.to_bits())) });
+        let shared = Arc::new(Shared { frame: Mutex::new(None), reuso: Default::default(), status: AtomicU8::new(0), generation: AtomicU64::new(0), paused: Default::default(), volume: Arc::new(AtomicU32::new(1.0f32.to_bits())) });
         let worker = shared.clone();
         let _ = std::thread::Builder::new().name("midia".into()).spawn(move || run(rx, worker));
         Self { tx, shared, current: None, vizinhas: Vec::new(), adianta: None }
@@ -247,6 +293,11 @@ impl Player {
     pub fn take(&self) -> Option<Quadro> {
         let frame = self.shared.frame.lock().ok()?.take()?;
         self.shared.current(frame.generation).then_some(frame.quadro)
+    }
+
+    /// O quadro de `take` já foi copiado para a placa: a memória dele serve ao próximo.
+    pub fn devolver(&self, quadro: Quadro) {
+        self.shared.devolver(self.shared.generation.load(Ordering::Acquire), quadro);
     }
 
     pub fn status(&self) -> Status {
@@ -749,18 +800,26 @@ fn decode_once(path: &Path, generation: u64, shared: &Shared, rx: &mpsc::Receive
         let ask = if turn == 0 { (rect.2, rect.3) } else { (nw, nh) };
         wanted.SetUINT64(&MF_MT_FRAME_SIZE, ((ask.0 as u64) << 32) | ask.1 as u64).map_err(mf)?;
         reader.SetCurrentMediaType(first_video, None, &wanted).map_err(mf)?;
+        let menor = poucas_threads(&reader, first_video, nw, nh);
         let actual = reader.GetCurrentMediaType(first_video).map_err(mf)?;
         let size = actual.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(((ask.0 as u64) << 32) | ask.1 as u64);
         let (fw, fh) = ((size >> 32) as usize, (size & 0xffff_ffff) as usize);
         let default_stride = actual.GetUINT32(&MF_MT_DEFAULT_STRIDE).map(|v| v as i32).unwrap_or(fw as i32 * 4);
         let place = Place { x0: rect.0, y0: rect.1, w: rect.2, h: rect.3, turn };
         let _audio = sound.map(|som| crate::midia_som::Som::abrir(som, shared.paused.clone(), shared.volume.clone()));
+        // A folha guardada são 3,7 MB a mais entre um quadro e outro: só onde as threads a menos
+        // já devolveram muito mais que isso.
+        let _tocando = menor.then(|| Tocando::novo(shared, generation));
         let mut started = Instant::now();
         let mut first_ts: Option<i64> = None;
         loop {
             // Parado: o relógio do vídeo para junto (o som para sozinho).
             if shared.paused.load(Ordering::Acquire) {
                 let parou = Instant::now();
+                // Parado pode ficar por horas: a folha guardada não espera com ele.
+                if let Ok(mut r) = shared.reuso.lock() {
+                    r.livre = None;
+                }
                 while shared.paused.load(Ordering::Acquire) {
                     match rx.recv_timeout(Duration::from_millis(40)) {
                         Ok(cmd) => {
@@ -806,7 +865,7 @@ fn decode_once(path: &Path, generation: u64, shared: &Shared, rx: &mpsc::Receive
                 return Ok(true);
             }
             let buffer = sample.ConvertToContiguousBuffer().map_err(mf)?;
-            let mut out = vec![0u8; PITCH * H as usize];
+            let mut out = shared.folha();
             if let Ok(two_d) = buffer.cast::<IMF2DBuffer>() {
                 let mut scan0 = std::ptr::null_mut();
                 let mut pitch = 0i32;
@@ -821,11 +880,53 @@ fn decode_once(path: &Path, generation: u64, shared: &Shared, rx: &mpsc::Receive
                 let start = if stride < 0 { ptr.offset((-stride) * (fh as isize - 1)) } else { ptr };
                 if len as usize >= fw * fh * 4 {
                     copy_frame(start, stride, fw, fh, &mut out, place);
+                } else {
+                    out.fill(0);
                 }
                 let _ = buffer.Unlock();
             }
             shared.publish(generation, Quadro::de_video(out));
         }
+    }
+}
+
+/* O DECODIFICADOR ABRE UMA THREAD POR NÚCLEO. Num processador de 16 são 16 threads e 50 MB para
+ * um trailer de 720p, que gasta poucos milissegundos por quadro: a maior parte do trabalho era
+ * uma acordar a outra. Com 4 sai o MESMO quadro, com menos processador. Vídeo maior que 720p (o
+ * do WhatsApp pode ser qualquer um) fica como o Windows quiser: ali elas são precisas. */
+const THREADS_DO_VIDEO: i32 = 4;
+
+fn threads_do_video(w: usize, h: usize, nucleos: usize) -> Option<i32> {
+    (w * h <= W as usize * H as usize && nucleos > THREADS_DO_VIDEO as usize).then_some(THREADS_DO_VIDEO)
+}
+
+/// Antes do primeiro quadro: depois dele o decodificador já abriu as threads. Sem suporte, fica
+/// como estava. Devolve se o decodificador aceitou.
+unsafe fn poucas_threads(reader: &IMFSourceReader, video: u32, w: usize, h: usize) -> bool {
+    let nucleos = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let Some(threads) = threads_do_video(w, h, nucleos) else { return false };
+    let Ok(ex) = reader.cast::<IMFSourceReaderEx>() else { return false };
+    let mut aceitou = false;
+    for i in 0..8 {
+        let mut transform = None;
+        if ex.GetTransformForStream(video, i, None, &mut transform).is_err() {
+            break;
+        }
+        // Só o decodificador responde a isto; o conversor de cor passa direto.
+        if let Some(api) = transform.and_then(|t| t.cast::<ICodecAPI>().ok()) {
+            // Tem de ser o inteiro com sinal: com o sem sinal ele recusa.
+            aceitou |= api.SetValue(&CODECAPI_AVDecNumWorkerThreads, &windows::core::VARIANT::from(threads)).is_ok();
+        }
+    }
+    aceitou
+}
+
+/// Uma linha BGRX vira BGRA opaca numa passada só (copiar e depois acertar o alfa, byte a byte,
+/// custava 0,8 ms por quadro).
+unsafe fn copia_opaca(src: *const u8, row: &mut [u8]) {
+    let src = std::slice::from_raw_parts(src, row.len());
+    for (d, s) in row.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+        d.copy_from_slice(&(u32::from_le_bytes([s[0], s[1], s[2], s[3]]) | 0xff00_0000).to_le_bytes());
     }
 }
 
@@ -845,7 +946,6 @@ unsafe fn copy_frame(scan0: *const u8, pitch: isize, fw: usize, fh: usize, out: 
     if scan0.is_null() || fw == 0 || fh == 0 || at.w == 0 || at.h == 0 {
         return;
     }
-    let opaque = |px: &mut [u8]| px[3] = 255;
     // Maior que a textura (`cobre`): só o meio dele entra.
     if at.turn == 0 && (at.w > W as usize || at.h > H as usize) {
         let (cx, cy) = ((at.w - W as usize) / 2, (at.h - H as usize) / 2);
@@ -854,14 +954,14 @@ unsafe fn copy_frame(scan0: *const u8, pitch: isize, fw: usize, fh: usize, out: 
             let src = scan0.offset(pitch * sy as isize);
             let row = &mut out[y * PITCH..y * PITCH + W as usize * 4];
             if fw == at.w {
-                std::ptr::copy_nonoverlapping(src.add(cx * 4), row.as_mut_ptr(), W as usize * 4);
+                copia_opaca(src.add(cx * 4), row);
             } else {
                 for (x, px) in row.chunks_exact_mut(4).enumerate() {
                     let sx = ((x + cx) * fw / at.w).min(fw - 1);
                     std::ptr::copy_nonoverlapping(src.add(sx * 4), px.as_mut_ptr(), 4);
+                    px[3] = 255;
                 }
             }
-            row.chunks_exact_mut(4).for_each(opaque);
         }
         return;
     }
@@ -869,8 +969,7 @@ unsafe fn copy_frame(scan0: *const u8, pitch: isize, fw: usize, fh: usize, out: 
         for y in 0..fh {
             let src = scan0.offset(pitch * y as isize);
             let row = &mut out[(at.y0 + y) * PITCH + at.x0 * 4..(at.y0 + y) * PITCH + (at.x0 + fw) * 4];
-            std::ptr::copy_nonoverlapping(src, row.as_mut_ptr(), fw * 4);
-            row.chunks_exact_mut(4).for_each(opaque);
+            copia_opaca(src, row);
         }
         return;
     }
@@ -1065,6 +1164,117 @@ mod tests {
         let em = |x: usize, y: usize| out[y * PITCH + x * 4];
         assert!(em(0, 0) > 10 && em(W as usize - 1, H as usize - 1) > em(0, 0));
         assert!((em(W as usize / 2, 300) as i32 - 110).abs() <= 1);
+    }
+
+    /// A cópia numa passada é a mesma de antes (copiar a linha e acertar o alfa de cada ponto),
+    /// em qualquer largura, e não toca fora do retângulo.
+    #[test]
+    fn a_copia_opaca_e_a_mesma_de_antes() {
+        for (w, h) in [(854usize, 480usize), (1280, 720), (434, 244), (2, 2), (1280, 536)] {
+            let quadro: Vec<u8> = (0..w * h * 4).map(|i| (i as u32).wrapping_mul(2654435761).to_le_bytes()[3]).collect();
+            let r = Place { x0: (W as usize - w) / 2, y0: (H as usize - h) / 2, w, h, turn: 0 };
+            let mut antes = vec![7u8; PITCH * H as usize];
+            for y in 0..h {
+                let de = (r.y0 + y) * PITCH + r.x0 * 4;
+                antes[de..de + w * 4].copy_from_slice(&quadro[y * w * 4..(y + 1) * w * 4]);
+                antes[de..de + w * 4].chunks_exact_mut(4).for_each(|p| p[3] = 255);
+            }
+            let mut agora = vec![7u8; PITCH * H as usize];
+            unsafe { copy_frame(quadro.as_ptr(), w as isize * 4, w, h, &mut agora, r) };
+            assert!(antes == agora, "{w}x{h}");
+        }
+    }
+
+    /// O quadro usado volta só para o vídeo de onde veio, um por vez, e nada fica guardado
+    /// depois que o vídeo sai.
+    #[test]
+    fn a_folha_do_video_volta_so_para_ele() {
+        let p = Player { tx: mpsc::channel().0, shared: Arc::new(Shared { frame: Mutex::new(None), reuso: Default::default(), status: AtomicU8::new(0), generation: AtomicU64::new(3), paused: Default::default(), volume: Arc::new(AtomicU32::new(0)) }), current: None, vizinhas: Vec::new(), adianta: None };
+        let s = &p.shared;
+        let livre = || s.reuso.lock().unwrap().livre.as_ref().map(|b| b.as_ptr() as usize);
+        // Uma foto, sem vídeo tocando: a memória dela é solta.
+        p.devolver(Quadro::de_video(vec![1; PITCH * H as usize]));
+        assert!(livre().is_none());
+        {
+            let _t = Tocando::novo(s, 3);
+            let a = s.folha();
+            assert!(a.len() == PITCH * H as usize && a.iter().all(|v| *v == 0), "a primeira é toda preta");
+            let onde = a.as_ptr() as usize;
+            s.publish(3, Quadro::de_video(a));
+            p.devolver(p.take().unwrap());
+            assert_eq!(livre(), Some(onde));
+            // Um só fica: o segundo devolvido é solto.
+            p.devolver(Quadro::de_video(vec![2; PITCH * H as usize]));
+            assert_eq!(livre(), Some(onde));
+            let b = s.folha();
+            assert_eq!(b.as_ptr() as usize, onde);
+            // Publicado por cima de um que a tela não leu: o não lido volta sem passar por ela.
+            s.publish(3, Quadro::de_video(b));
+            s.publish(3, Quadro::de_video(vec![0; PITCH * H as usize]));
+            assert_eq!(livre(), Some(onde));
+            // De outro vídeo, ou de outro tamanho (uma captura): não serve.
+            s.folha();
+            s.devolver(2, Quadro::de_video(vec![0; PITCH * H as usize]));
+            p.devolver(Quadro { bgra: vec![0; 64], w: 4, h: 4 });
+            assert!(livre().is_none());
+            p.devolver(p.take().unwrap());
+            assert!(livre().is_some());
+        }
+        assert!(livre().is_none(), "acabou o vídeo, acabou a folha");
+    }
+
+    /// Com poucas threads saem os mesmos quadros, byte a byte, no mesmo tempo do vídeo.
+    #[test]
+    fn as_poucas_threads_nao_mudam_nenhum_quadro() {
+        let video = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/notifications/galeria-rune.mp4");
+        let quadros = |poucas: bool| unsafe {
+            let mut attrs: Option<IMFAttributes> = None;
+            MFCreateAttributes(&mut attrs, 1).unwrap();
+            let attrs = attrs.unwrap();
+            attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1).unwrap();
+            let reader = MFCreateSourceReaderFromURL(&HSTRING::from(video.as_os_str()), &attrs).unwrap();
+            let v = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+            reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false).unwrap();
+            reader.SetStreamSelection(v, true).unwrap();
+            let tipo = MFCreateMediaType().unwrap();
+            tipo.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).unwrap();
+            tipo.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32).unwrap();
+            reader.SetCurrentMediaType(v, None, &tipo).unwrap();
+            if poucas && std::thread::available_parallelism().is_ok_and(|n| n.get() > THREADS_DO_VIDEO as usize) {
+                assert!(poucas_threads(&reader, v, W as usize, H as usize), "o decodificador recusou");
+            }
+            let mut saida = Vec::new();
+            loop {
+                let (mut flags, mut ts, mut sample) = (0u32, 0i64, None);
+                reader.ReadSample(v, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample)).unwrap();
+                if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                    return saida;
+                }
+                let Some(sample) = sample else { continue };
+                let buffer = sample.ConvertToContiguousBuffer().unwrap();
+                let (mut p, mut n) = (std::ptr::null_mut(), 0u32);
+                buffer.Lock(&mut p, None, Some(&mut n)).unwrap();
+                let soma = std::slice::from_raw_parts(p, n as usize).chunks_exact(8).fold(0u64, |h, b| (h ^ u64::from_le_bytes(b.try_into().unwrap())).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(23));
+                let _ = buffer.Unlock();
+                saida.push((ts, soma));
+            }
+        };
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+            MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
+        }
+        let (antes, agora) = (quadros(false), quadros(true));
+        assert!(antes.len() > 100 && antes == agora, "{} e {} quadros", antes.len(), agora.len());
+        unsafe { let _ = MFShutdown(); }
+    }
+
+    #[test]
+    fn so_o_video_pequeno_tem_poucas_threads() {
+        assert_eq!(threads_do_video(1280, 720, 16), Some(THREADS_DO_VIDEO));
+        assert_eq!(threads_do_video(854, 480, 6), Some(THREADS_DO_VIDEO));
+        // Maior que 720p, ou processador que já abriria poucas: como o Windows quiser.
+        assert_eq!(threads_do_video(1920, 1080, 16), None);
+        assert_eq!(threads_do_video(1280, 720, 4), None);
     }
 
     #[test]

@@ -12143,6 +12143,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 if troca && !ui.motion.reduced { ui.motion.midia_troca.restart(); }
                 ui.media_ready = true;
             }
+            media_player.devolver(q);
             ui.media_demora = false;
             dirty = true;
         }
