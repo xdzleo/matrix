@@ -1700,6 +1700,27 @@ mod tests {
         InputEvent::new(kind, 0)
     }
 
+    /// Quanto a vigia gasta por segundo; sem controle no XInput é uma conferida só.
+    #[test]
+    #[ignore = "medição"]
+    fn medida_da_vigia_do_guia() {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn QueryProcessCycleTime(processo: isize, ciclos: *mut u64) -> i32;
+        }
+        let ciclos = || unsafe { let mut c = 0u64; QueryProcessCycleTime(-1, &mut c); c };
+        let stop = Arc::new(AtomicBool::new(false));
+        let vigia = stop.clone();
+        std::thread::Builder::new().name("vitrine-guia".into()).spawn(move || unsafe { vigiar_guia(&EventQueue::new(), &vigia) }).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        for _ in 0..5 {
+            let antes = ciclos();
+            std::thread::sleep(std::time::Duration::from_secs(4));
+            println!("{:.3} milhões de ciclos por segundo", (ciclos() - antes) as f64 / 4e6);
+        }
+        stop.store(true, Ordering::Release);
+    }
+
     #[test]
     fn a_vigia_do_guia_so_corre_com_controle() {
         assert_eq!(espera_do_guia(&[false; 4]), GUIA_PROCURA);

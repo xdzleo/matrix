@@ -534,7 +534,8 @@ unsafe fn laco() {
     // Os testes não mexem no cursor de quem está no PC.
     e.ponteiro = if cfg!(test) { None } else { ponteiro::iniciar() };
     let mut quando = Instant::now();
-    let evento = CreateEventW(None, false, false, None).ok();
+    // A medição compara com as voltas de antes, que são as de quem não conseguiu o evento.
+    let evento = if cfg!(test) && std::env::var_os("MATRIX_MOUSE_ANTES").is_some() { None } else { CreateEventW(None, false, false, None).ok() };
     ACORDA.store(evento.map_or(0, |e| e.0 as usize), Ordering::Release);
     loop {
         /* FORA DE USO, QUASE PARADO. As 250 voltas por segundo são do cursor; com o jogo ou a
@@ -1449,6 +1450,25 @@ mod tests {
         assert!(!RODANDO.load(Ordering::Acquire));
         LIVRE.store(false, Ordering::Release);
         *GRAVANDO.lock().unwrap() = None;
+    }
+    /// A thread parada, com o jogo ou a Tungsten na frente: `MATRIX_MOUSE_ANTES=1` para a de antes.
+    #[test]
+    #[ignore = "medição"]
+    fn medida_da_thread_parada() {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn QueryProcessCycleTime(processo: HANDLE, ciclos: *mut u64) -> i32;
+        }
+        iniciar(HWND::default());
+        std::thread::sleep(Duration::from_millis(500));
+        let ciclos = || unsafe { let mut c = 0u64; let _ = QueryProcessCycleTime(windows::Win32::System::Threading::GetCurrentProcess(), &mut c); c };
+        for _ in 0..5 {
+            let antes = ciclos();
+            std::thread::sleep(Duration::from_secs(4));
+            println!("{:.3} milhões de ciclos por segundo", (ciclos() - antes) as f64 / 4e6);
+        }
+        encerrar();
+        assert!(!RODANDO.load(Ordering::Acquire));
     }
     /// Dorme só quando nada pode mudar sem aviso, e cada coisa que muda avisa.
     #[test]
