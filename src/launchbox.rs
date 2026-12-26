@@ -12,6 +12,7 @@
 //!
 //! O ÍNDICE NÃO FICA NA MEMÓRIA: é lido quando o catálogo é montado e solto em
 //! seguida. São centenas de milhares de nomes para usar algumas centenas.
+use crate::mapa_junto::MapaJunto;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -41,13 +42,50 @@ pub fn stale(root: &Path) -> bool {
             .and_then(|t| t.elapsed().ok()).is_none_or(|age| age > VALIDADE)
 }
 
-fn ler_tsv(path: &Path) -> HashMap<String, String> {
-    std::fs::read_to_string(path).unwrap_or_default().lines().filter_map(|l| l.split_once('\t'))
-        .filter(|(_, f)| arquivo_valido(f)).map(|(k, f)| (k.to_owned(), f.to_owned())).collect()
+/// Um índice do disco como ele está no arquivo, com cada chave apontando para a linha dela. São
+/// mais de cem mil linhas, lidas a cada catálogo montado: um texto por chave e um por valor
+/// enchiam o heap de buracos.
+struct Tabela {
+    texto: String,
+    /// Chave → onde começa o valor.
+    onde: MapaJunto,
+}
+
+impl Tabela {
+    /// `chave` diz onde a chave acaba (o tab), e `serve` se a linha vale. A repetida, a última.
+    fn ler(path: &Path, chave: impl Fn(&str) -> Option<usize>, serve: impl Fn(&str) -> bool) -> Self {
+        let texto = std::fs::read_to_string(path).unwrap_or_default();
+        let mut onde = MapaJunto::para(texto.len() / 64);
+        for linha in texto.lines() {
+            let Some(fim) = chave(linha) else { continue };
+            let valor = &linha[fim + 1..];
+            if !serve(valor) { continue; }
+            let Ok(em) = u32::try_from(valor.as_ptr() as usize - texto.as_ptr() as usize) else { break };
+            onde.por(&linha[..fim], em, |_, novo| novo);
+        }
+        Self { texto, onde }
+    }
+    fn get(&self, chave: &str) -> Option<&str> {
+        let em = self.onde.get(chave)? as usize;
+        Some(self.texto.get(em..)?.lines().next().unwrap_or_default())
+    }
+}
+
+#[cfg(test)]
+impl From<HashMap<String, String>> for Tabela {
+    fn from(m: HashMap<String, String>) -> Self {
+        let (mut texto, mut onde) = (String::new(), MapaJunto::default());
+        for (k, v) in m { onde.por(&k, texto.len() as u32, |_, novo| novo); texto += &v; texto.push('\n'); }
+        Self { texto, onde }
+    }
+}
+
+fn ler_tsv(path: &Path) -> Tabela {
+    Tabela::ler(path, |l| l.find('\t'), arquivo_valido)
 }
 
 /// As caixas de Switch 2 do LaunchBox, pelo nome.
-pub struct Switch2(HashMap<String, String>);
+pub struct Switch2(Tabela);
 impl Switch2 {
     pub fn load(root: &Path) -> Self { Self(ler_tsv(&switch2_path(root))) }
     pub fn cover(&self, titulo: &str) -> Option<String> {
@@ -60,19 +98,20 @@ impl Switch2 {
 ///
 /// O ÍNDICE GERAL NÃO SERVE PARA ELES: prefere a caixa de PC e a de console atual, e o
 /// "Sonic the Hedgehog" do Mega Drive vinha com a capa do de Xbox 360.
-pub struct Consoles(HashMap<String, HashMap<String, String>>);
+pub struct Consoles {
+    /// Pela plataforma e o nome, como no arquivo ("Nintendo 64\tzelda").
+    caixas: Tabela,
+    plataformas: Vec<String>,
+}
 impl Consoles {
     pub fn load(root: &Path) -> Option<Self> {
-        let texto = std::fs::read_to_string(consoles_path(root)).ok()?;
-        let mut mapa: HashMap<String, HashMap<String, String>> = HashMap::new();
-        for linha in texto.lines() {
-            let mut p = linha.split('\t');
-            let (Some(plataforma), Some(nome), Some(arquivo)) = (p.next(), p.next(), p.next()) else { continue };
-            if !arquivo_valido(arquivo) { continue; }
-            if !mapa.contains_key(plataforma) { mapa.insert(plataforma.to_owned(), HashMap::new()); }
-            if let Some(m) = mapa.get_mut(plataforma) { m.insert(nome.to_owned(), arquivo.to_owned()); }
+        let caixas = Tabela::ler(&consoles_path(root), |l| { let a = l.find('\t')?; l[a + 1..].find('\t').map(|b| a + 1 + b) },
+            |valor| arquivo_valido(valor.split('\t').next().unwrap_or_default()));
+        let mut plataformas: Vec<String> = Vec::new();
+        for p in caixas.onde.iter().filter_map(|(k, _)| Some(k.split_once('\t')?.0)) {
+            if !plataformas.iter().rev().any(|x| x == p) { plataformas.push(p.to_owned()); }
         }
-        (!mapa.is_empty()).then_some(Self(mapa))
+        (!plataformas.is_empty()).then_some(Self { caixas, plataformas })
     }
     /// A caixa do jogo no console (código da fonte ou nome da Biblioteca). O console que
     /// roda o jogo do outro vale como segunda opção: o de Game Boy Color na caixa do Game
@@ -93,21 +132,21 @@ impl Consoles {
             _ => "",
         };
         let ordem = if console.trim().eq_ignore_ascii_case("psx_psp") { ["Sony Playstation", plataforma] } else { [plataforma, parente] };
-        let mapas: Vec<_> = ordem.iter().filter_map(|p| self.0.get(*p)).collect();
-        if mapas.is_empty() { return None; }
+        // O console sem caixa nenhuma sai antes de o nome ser limpo, que é o que custa.
+        let ordem: Vec<&str> = ordem.into_iter().filter(|p| self.plataformas.iter().any(|x| x == p)).collect();
+        if ordem.is_empty() { return None; }
         let chaves: Vec<String> = crate::steam::candidatos_de_console(titulo).iter().map(|c| crate::steam::chave(c)).filter(|c| !c.is_empty()).collect();
-        mapas.iter().find_map(|m| chaves.iter().find_map(|k| m.get(k))).map(|f| format!("{IMAGES}{f}"))
+        ordem.iter().find_map(|p| chaves.iter().find_map(|k| self.caixas.get(&format!("{p}\t{k}"))))
+            .map(|f| format!("{IMAGES}{}", f.split('\t').next().unwrap_or_default()))
     }
 }
 
 /// O endereço da caixa de um título que a Steam não casou.
-pub struct Index(HashMap<String, String>);
+pub struct Index(Tabela);
 impl Index {
     pub fn load(root: &Path) -> Option<Self> {
-        let text = std::fs::read_to_string(index_path(root)).ok()?;
-        let map: HashMap<String, String> = text.lines().filter_map(|l| l.split_once('\t'))
-            .filter(|(_, f)| arquivo_valido(f)).map(|(k, f)| (k.to_owned(), f.to_owned())).collect();
-        (!map.is_empty()).then_some(Self(map))
+        let tabela = ler_tsv(&index_path(root));
+        (!tabela.onde.is_empty()).then_some(Self(tabela))
     }
     /// Um jogo de console que não tem caixa no console dele: a do mesmo nome noutro, sem
     /// cortar o subtítulo.
@@ -126,12 +165,11 @@ impl Index {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ArtesDoJogo { pub fundo: Option<String>, pub logo: Option<String>, pub banner: Option<String> }
 
-pub struct Artes(HashMap<String, String>);
+pub struct Artes(Tabela);
 impl Artes {
     pub fn load(root: &Path) -> Option<Self> {
-        let text = std::fs::read_to_string(artes_path(root)).ok()?;
-        let map: HashMap<String, String> = text.lines().filter_map(|l| l.split_once('\t')).map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
-        (!map.is_empty()).then_some(Self(map))
+        let tabela = Tabela::ler(&artes_path(root), |l| l.find('\t'), |_| true);
+        (!tabela.onde.is_empty()).then_some(Self(tabela))
     }
     pub fn de(&self, titulo: &str) -> Option<ArtesDoJogo> {
         let v = crate::steam::candidatos(titulo).iter().map(|c| crate::steam::chave(c)).find_map(|k| self.0.get(&k))?;
@@ -524,7 +562,7 @@ and a second line</Overview>
         // Só tinha caixa com nome perigoso: fica sem capa, não com um endereço torto.
         assert!(!mapa.contains_key(&crate::steam::chave("Yoshi's Crafted World")));
         assert!(!mapa.values().any(|f| f.contains("..") || f.contains("shot")));
-        let index = Index(mapa);
+        let index = Index(mapa.into());
         assert_eq!(index.cover("Metal Gear - [DODI Repack]").as_deref(), Some("https://images.launchbox-app.com/pc-us.png"));
     }
     #[test]
@@ -532,7 +570,7 @@ and a second line</Overview>
         let (_, ns2) = construir(XML.as_bytes());
         assert_eq!(ns2.get(&crate::steam::chave("Star Fox")).map(String::as_str), Some("ns2.jpg"));
         assert_eq!(ns2.len(), 1, "só o que é de Switch 2");
-        let s = Switch2(ns2);
+        let s = Switch2(ns2.into());
         assert_eq!(s.cover("Star Fox [NUP][ENG]").as_deref(), Some("https://images.launchbox-app.com/ns2.jpg"));
         assert_eq!(s.cover("Metal Gear"), None);
     }
@@ -604,7 +642,7 @@ fn auditoria_launchbox() {
     let mapa = build_from_xml(BufReader::with_capacity(1 << 20, z.by_name("Metadata.xml").unwrap()));
     let bytes: usize = mapa.iter().map(|(k, f)| k.len() + f.len() + 2).sum();
     println!("indice: {} nomes, {:.1} MB, {:.1}s", mapa.len(), bytes as f64 / 1e6, inicio.elapsed().as_secs_f64());
-    let index = Index(mapa);
+    let index = Index(mapa.into());
     let titles = crate::sources::auditoria_titulos(&perfil);
     let mut saida = std::fs::File::create(std::env::var_os("VITRINE_AUDITORIA").unwrap()).unwrap();
     let (mut sem, mut achou) = (0, 0);

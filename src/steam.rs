@@ -36,25 +36,29 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 
+use crate::mapa_junto::{por_texto, tirar_texto, Blocos, Fio, MapaJunto};
+
 /// A lista de aplicativos da Steam. Dois formatos: o da API antiga
 /// (`{"applist":{"apps":[...]}}`) e o do espelho comunitário, uma lista simples
 /// (`[{"appid":..,"name":..}]`).
 #[derive(Deserialize)]
-#[serde(untagged)]
-enum AppList {
-    Wrapped { applist: Apps },
-    Plain(Vec<App>),
+struct AppList<'a> {
+    #[serde(borrow)]
+    applist: Apps<'a>,
 }
 
 #[derive(Deserialize)]
-struct Apps {
-    apps: Vec<App>,
+struct Apps<'a> {
+    #[serde(borrow)]
+    apps: Vec<App<'a>>,
 }
 
+/// O nome ainda aponta para o arquivo: a lista tem mais de duzentos mil.
 #[derive(Deserialize)]
-struct App {
+struct App<'a> {
     appid: u32,
-    name: String,
+    #[serde(borrow)]
+    name: Fio<'a>,
 }
 
 /// De onde vem a lista inteira, na ordem em que se tenta.
@@ -684,46 +688,56 @@ pub fn com_apelido_na_busca(resposta: &[u8], titulo: &str) -> Vec<(u32, String, 
 
 /// O índice de nome normalizado para identificador da Steam.
 pub struct Index {
-    by_name: HashMap<String, u32>,
+    by_name: MapaJunto,
     /// Só os nomes cuja `chave` empata com a de outro jogo ("Storyteller" e "Story
     /// Teller"): quem escreve igual ganha. Poucos nomes, então pouca memória.
-    exatos: HashMap<String, u32>,
+    exatos: MapaJunto,
     /// O nome oficial de cada identificador escolhido, para o cartão do
     /// catálogo dizer "Hollow Knight" e não o nome cru do repack.
-    names: HashMap<u32, String>,
+    names: HashMap<u32, u32>,
+    /// Onde os nomes oficiais estão guardados.
+    textos: Blocos,
 }
 
 impl Index {
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
-        let list: AppList =
-            serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
-        let apps = match list {
-            AppList::Wrapped { applist } => applist.apps,
-            AppList::Plain(apps) => apps,
-        };
+        let mut apps = if bytes.trim_ascii_start().starts_with(b"[") {
+            serde_json::from_slice::<Vec<App>>(bytes)
+        } else {
+            serde_json::from_slice::<AppList>(bytes).map(|lista| lista.applist.apps)
+        }
+        .map_err(|error| error.to_string())?;
 
-        let mut by_name = HashMap::with_capacity(apps.len());
-        let mut names = HashMap::new();
-        let mut primeiro: HashMap<String, (String, u32)> = HashMap::with_capacity(apps.len());
-        let mut exatos: HashMap<String, u32> = HashMap::new();
-        for app in apps {
+        let mut by_name = MapaJunto::para(apps.len());
+        // O primeiro de cada chave: como o nome dele é escrito e o número. Na ordem de `primeiro`.
+        let mut vistos: Vec<(u32, u32)> = Vec::with_capacity(apps.len());
+        let mut primeiro = MapaJunto::para(apps.len());
+        let mut escritos = Blocos::default();
+        let mut exatos = MapaJunto::default();
+        let mut trecho = Vec::new();
+        for app in &mut apps {
             let key = chave(&app.name);
             if key.is_empty() {
+                // Não disputa nem o nome oficial do número dele.
+                app.name = Fio::default();
                 continue;
             }
             let escrito = normalize(&app.name);
-            match primeiro.get(&key) {
-                Some((outro, id)) if *outro != escrito => {
-                    exatos.entry(outro.clone()).and_modify(|e| *e = (*e).min(*id)).or_insert(*id);
-                    exatos.entry(escrito).and_modify(|e| *e = (*e).min(app.appid)).or_insert(app.appid);
-                }
-                Some(_) => {
-                    if let Some(e) = exatos.get_mut(&escrito) {
-                        *e = (*e).min(app.appid);
+            match primeiro.get(&key).map(|n| vistos[n as usize]) {
+                Some((onde, id)) => {
+                    let outro = tirar_texto(escritos.de(onde), &mut 0);
+                    if outro != escrito {
+                        exatos.por(outro, id, u32::min);
+                        exatos.por(&escrito, app.appid, u32::min);
+                    } else if exatos.get(&escrito).is_some() {
+                        exatos.por(&escrito, app.appid, u32::min);
                     }
                 }
                 None => {
-                    primeiro.insert(key.clone(), (escrito, app.appid));
+                    primeiro.por(&key, vistos.len() as u32, |antes, _| antes);
+                    trecho.clear();
+                    por_texto(&mut trecho, &escrito);
+                    vistos.push((escritos.guardar(&trecho), app.appid));
                 }
             }
             /* O MENOR identificador vence em caso de empate. A Steam publica o
@@ -731,22 +745,31 @@ impl Index {
              * das ferramentas, que compartilham o nome e recebem números
              * maiores. Sem esta regra, "Half-Life" poderia casar com o editor
              * de mapas dele. */
-            by_name
-                .entry(key)
-                .and_modify(|existing: &mut u32| *existing = (*existing).min(app.appid))
-                .or_insert(app.appid);
-            names.entry(app.appid).or_insert(app.name);
+            by_name.por(&key, app.appid, u32::min);
         }
         // Só os nomes dos identificadores que venceram ficam: o resto é memória à toa.
-        let winners: std::collections::HashSet<u32> = by_name.values().chain(exatos.values()).copied().collect();
-        names.retain(|id, _| winners.contains(id));
+        let winners: std::collections::HashSet<u32> = by_name.iter().chain(exatos.iter()).map(|(_, id)| id).collect();
+        by_name.enxugar();
+        exatos.enxugar();
+        let mut index = Self { by_name, exatos, names: HashMap::with_capacity(winners.len()), textos: Blocos::default() };
+        for app in apps.iter().filter(|a| !a.name.is_empty() && winners.contains(&a.appid)) {
+            index.por_nome(app.appid, &app.name);
+        }
+        Ok(index)
+    }
 
-        Ok(Self { by_name, exatos, names })
+    /// O nome oficial deste identificador, se ele ainda não tem um.
+    fn por_nome(&mut self, appid: u32, nome: &str) {
+        if let std::collections::hash_map::Entry::Vacant(vaga) = self.names.entry(appid) {
+            let mut trecho = Vec::with_capacity(nome.len() + 2);
+            por_texto(&mut trecho, nome);
+            vaga.insert(self.textos.guardar(&trecho));
+        }
     }
 
     /// O nome oficial na Steam de um identificador casado.
     pub fn name(&self, appid: u32) -> Option<&str> {
-        self.names.get(&appid).map(String::as_str)
+        self.names.get(&appid).map(|&onde| tirar_texto(self.textos.de(onde), &mut 0))
     }
 
     pub fn len(&self) -> usize {
@@ -760,7 +783,7 @@ impl Index {
     /// O identificador de um título de fonte, se houver um que case.
     pub fn find(&self, title: &str) -> Option<u32> {
         candidatos(title).iter().find_map(|nome| {
-            self.exatos.get(&normalize(nome)).or_else(|| self.by_name.get(&chave(nome))).copied()
+            self.exatos.get(&normalize(nome)).or_else(|| self.by_name.get(&chave(nome)))
         })
     }
 
@@ -770,10 +793,10 @@ impl Index {
         for forma in candidatos(titulo).iter().take(1).cloned().chain(formas_na_loja(nome)) {
             let key = chave(&forma);
             if !key.is_empty() {
-                self.by_name.entry(key).or_insert(appid);
+                self.by_name.por(&key, appid, |antes, _| antes);
             }
         }
-        self.names.entry(appid).or_insert_with(|| nome.to_string());
+        self.por_nome(appid, nome);
     }
 
     /// Onde a cópia local da lista fica.

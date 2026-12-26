@@ -13,6 +13,7 @@
 //! O NÚMERO NA FICHA: `PRIMEIRO_NUMERO + número do LaunchBox`, para não bater com nenhum da
 //! Steam (que estão bem abaixo). Quem vê um número desses sabe que a ficha é daqui.
 
+use crate::mapa_junto::MapaJunto;
 use std::collections::HashMap;
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
@@ -463,18 +464,43 @@ fn do_zip(root: &Path, id: u32) -> Option<Vec<u8>> {
 /* ------------------------------ ler ------------------------------ */
 
 /// O índice das fichas: nome → (plataforma, número).
-pub struct Indice(HashMap<String, Vec<(String, u32)>>);
+pub struct Indice {
+    /// Nome → o último jogo dele em `jogos`.
+    nomes: MapaJunto,
+    jogos: Vec<JogoDoNome>,
+    plataformas: Vec<String>,
+}
+
+/// Um jogo com aquele nome, e o anterior com o mesmo nome (mais um; zero é o fim).
+struct JogoDoNome { id: u32, antes: u32, plataforma: u16 }
 
 impl Indice {
     pub fn load(root: &Path) -> Option<Self> {
         let texto = String::from_utf8(do_zip(root, DO_INDICE)?).ok()?;
-        let mut mapa: HashMap<String, Vec<(String, u32)>> = HashMap::new();
+        let mut i = Self { nomes: MapaJunto::default(), jogos: Vec::new(), plataformas: Vec::new() };
         for linha in texto.lines() {
             let mut p = linha.split('\t');
             let (Some(k), Some(plat), Some(id)) = (p.next(), p.next(), p.next().and_then(|i| i.parse().ok())) else { continue };
-            mapa.entry(k.to_string()).or_default().push((plat.to_string(), id));
+            // São umas duzentas, e a de uma linha costuma ser a da anterior.
+            let plataforma = i.plataformas.iter().rposition(|x| x == plat).unwrap_or_else(|| { i.plataformas.push(plat.to_string()); i.plataformas.len() - 1 });
+            let Ok(plataforma) = u16::try_from(plataforma) else { continue };
+            let mut antes = 0;
+            i.nomes.por(k, i.jogos.len() as u32 + 1, |velho, novo| { antes = velho; novo });
+            i.jogos.push(JogoDoNome { id, antes, plataforma });
         }
-        (!mapa.is_empty()).then_some(Self(mapa))
+        i.nomes.enxugar();
+        i.jogos.shrink_to_fit();
+        (!i.nomes.is_empty()).then_some(i)
+    }
+
+    /// Os jogos com esta chave: (plataforma, número).
+    fn da_chave(&self, chave: &str) -> impl Iterator<Item = (&str, u32)> {
+        let mut em = self.nomes.get(chave).unwrap_or(0);
+        std::iter::from_fn(move || {
+            let j = self.jogos.get(em.checked_sub(1)? as usize)?;
+            em = j.antes;
+            Some((self.plataformas[j.plataforma as usize].as_str(), j.id))
+        })
     }
 
     /// O jogo pelo nome, na plataforma pedida quando ela existe (senão a de PC, a atual…).
@@ -498,14 +524,14 @@ impl Indice {
         /* A PLATAFORMA PEDIDA PRIMEIRO, EM TODAS AS FORMAS DO NOME: a forma mais fiel que
          * casava com outro console encerrava a busca, e a do console certo nem era olhada. */
         plataforma
-            .and_then(|p| achadas.iter().find_map(|l| l.iter().filter(|(pp, _)| pp == p).map(|(_, id)| *id).min()))
+            .and_then(|p| achadas.iter().find_map(|l| l.iter().filter(|(pp, _)| *pp == p).map(|(_, id)| *id).min()))
             .or_else(|| achadas.first()?.iter().min_by_key(|(pp, id)| (ordem_da_plataforma(pp), *id)).map(|(_, id)| *id))
     }
 
     /// TODOS os jogos com este nome exato nesta plataforma. Mais de um é sinal de dúvida: há um
     /// "Prey" de 2006 e outro de 2017.
     pub fn todos(&self, titulo: &str, plataforma: &str) -> Vec<u32> {
-        let mut v: Vec<u32> = self.0.get(&crate::steam::chave(titulo)).into_iter().flatten().filter(|(p, _)| p == plataforma).map(|(_, id)| *id).collect();
+        let mut v: Vec<u32> = self.da_chave(&crate::steam::chave(titulo)).filter(|(p, _)| *p == plataforma).map(|(_, id)| id).collect();
         v.sort_unstable();
         v.dedup();
         v
@@ -518,13 +544,13 @@ impl Indice {
             .chain(crate::steam::candidatos(nome).iter().map(|c| crate::steam::chave(c)))
             .filter(|c| !c.is_empty())
             .collect();
-        chaves.iter().any(|c| self.0.get(c).is_some_and(|l| l.iter().any(|(_, i)| *i == id)))
+        chaves.iter().any(|c| self.da_chave(c).any(|(_, i)| i == id))
     }
 
     /// Os jogos de cada forma do nome, da mais fiel para a mais curta.
-    fn das_formas(&self, titulo: &str, de_console: bool) -> Vec<&Vec<(String, u32)>> {
+    fn das_formas(&self, titulo: &str, de_console: bool) -> Vec<Vec<(&str, u32)>> {
         let formas = if de_console { crate::steam::candidatos_de_console(titulo) } else { crate::steam::candidatos(titulo) };
-        formas.iter().filter_map(|c| self.0.get(&crate::steam::chave(c))).collect()
+        formas.iter().map(|c| self.da_chave(&crate::steam::chave(c)).collect::<Vec<_>>()).filter(|l| !l.is_empty()).collect()
     }
 }
 
@@ -676,7 +702,7 @@ He wants revenge &amp; more.</Overview>
         eprintln!("agora, por ficha: mediana {:.3} ms, p99 {:.3} ({} conferidas)", tempos[tempos.len() / 2], tempos[tempos.len() * 99 / 100], tempos.len());
         let t = std::time::Instant::now();
         let i = Indice::load(&dir).unwrap();
-        eprintln!("a lista de nomes: {:.1} ms, {} nomes", ms(t), i.0.len());
+        eprintln!("a lista de nomes: {:.1} ms, {} nomes", ms(t), i.nomes.len());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
