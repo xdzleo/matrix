@@ -1,0 +1,1003 @@
+//! A BARRA DE VIDRO: três ilhas soltas acima da borda (o nome, os apps, o relógio), com o que
+//! está atrás borrado ao vivo, e tudo reagindo ao cursor: o ícone cresce, uma gota escorre de
+//! um para o outro, a borda acende onde ele passa, o clique espalha luz e o app aberto pula.
+//!
+//! QUEM MEXE É O WINDOWS. O vidro, as molas e a lente são do Smooth (`smooth::vidro`,
+//! `smooth::pecas`) e rodam no compositor do sistema: daqui só sai o destino de cada coisa. O
+//! laço do Matrix ocupado não faz a barra engasgar, e parada ela não custa nada. O que se
+//! pinta (ícone, texto) é pintado uma vez, no processador, e só quando muda.
+//!
+//! DUAS JANELAS: a que se vê é do compositor, vai um pouco acima da faixa (a sombra e o ícone
+//! grande cabem) e deixa todo clique passar; a que ouve o mouse e o controle é a de
+//! `barra_console`, do tamanho da faixa e sem nada pintado. Sem o compositor, `barra_console`
+//! pinta a barra lisa de antes.
+use crate::smooth::cores::Color;
+use crate::smooth::gfx::{Gfx, Layer};
+use crate::smooth::molas::{Motion, Spring};
+use crate::smooth::pecas::{bloom, dip, glide, hop, light, Frame, Lens};
+use crate::smooth::pincel::{Bitmap, Painter};
+use crate::smooth::vidro::{fade, go, scale, ui_color, Backdrop, Glass, GlassStyle, Palette, Shape};
+use crate::smooth::{rect, Rect};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+use windows::core::*;
+use windows::Foundation::Numerics::{Vector2, Vector3};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::UI::Composition::Desktop::DesktopWindowTarget;
+use windows::UI::Composition::*;
+
+/// A altura da faixa nas unidades do desenho; tudo abaixo é medido nelas.
+pub const ALTURA: f32 = 60.;
+/// Quanto a janela que se vê sobe além da faixa.
+const SOBRA: f32 = 40.;
+const LADO: f32 = 48.;
+const PONTA: f32 = 7.;
+const ICONE: f32 = 30.;
+/// Quanto cresce o ícone bem debaixo do cursor, e até onde a lente alcança.
+const CRESCE: f32 = 1.38;
+const ALCANCE: f32 = 92.;
+/// A altura do pulo de quem abre e de quem só vem para a frente.
+const ABRIU: f32 = 15.;
+const VEIO: f32 = 6.;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cores {
+    pub texto: Color,
+    pub fraco: Color,
+    /// O da frente, o foco do controle e quem chama.
+    pub acento: Color,
+    pub vidro: Palette,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Item {
+    /// Quem ele é, de uma lista para a outra.
+    pub chave: String,
+    /// O `HBITMAP` do ícone; 0 enquanto não chega.
+    pub icone: isize,
+    pub inicial: String,
+    pub janelas: usize,
+    pub na_frente: bool,
+    pub chama: bool,
+    /// O número da tela, quando a janela está em outra.
+    pub tela: u8,
+}
+
+/// Um botão do controle e o que ele faz.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Dica {
+    pub botao: &'static str,
+    pub rotulo: &'static str,
+    pub cor: Color,
+    /// Só o anel, com a letra da cor dele (o tema Xbox).
+    pub anel: bool,
+}
+
+/// Tudo o que a barra mostra. Só o que mudou desde a última é refeito.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cena {
+    pub largura: i32,
+    pub altura: i32,
+    pub cores: Cores,
+    /// Sem transparência no Windows, o vidro é fechado.
+    pub fechado: bool,
+    pub itens: Vec<Item>,
+    pub foco: Option<usize>,
+    pub nome: String,
+    pub hora: String,
+    /// Da direita para a esquerda; as que não cabem saem.
+    pub dicas: Vec<Dica>,
+}
+
+/// Onde fica cada ícone na faixa: (x, lado do lugar dele), no meio da tela. Com muitos apps os
+/// lugares se apertam, em vez de sair da tela.
+pub fn posicoes(n: usize, largura: i32, altura: i32) -> Vec<(i32, i32)> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let k = altura as f32 / ALTURA;
+    let lado = ((LADO * k) as i32).min(((largura as f32 - 4. * PONTA * k) / n as f32) as i32).max(1);
+    let x0 = (largura - lado * n as i32) / 2;
+    (0..n as i32).map(|i| (x0 + lado * i, lado)).collect()
+}
+
+/// O lado em que o ícone é pedido: o maior que ele chega a ter.
+pub fn lado_do_icone(altura: i32) -> i32 {
+    (altura as f32 / ALTURA * ICONE * CRESCE).ceil() as i32
+}
+
+/// O destaque que escorre: a beirada da frente corre na mola rápida e a de trás na lenta, então
+/// ele estica no caminho e se junta ao chegar, como uma gota.
+struct Gota {
+    visual: ShapeVisual,
+    p: CompositionPropertySet,
+    em: Option<Rect>,
+}
+
+impl Gota {
+    fn nova(gfx: &Gfx, area: (f32, f32), raio: f32, fundo: Color, linha: Color, grossa: f32) -> Result<Gota> {
+        let c = &gfx.compositor;
+        let p = c.CreatePropertySet()?;
+        for n in [h!("e"), h!("d"), h!("y"), h!("a")] {
+            p.InsertScalar(n, 0.)?;
+        }
+        let conta = |e: String| -> Result<ExpressionAnimation> {
+            let e = c.CreateExpressionAnimationWithExpression(&HSTRING::from(e))?;
+            e.SetReferenceParameter(h!("p"), &p)?;
+            Ok(e)
+        };
+        let g = c.CreateRoundedRectangleGeometry()?;
+        let m = grossa / 2.;
+        g.StartAnimation(h!("Offset"), &conta(format!("Vector2(p.e + {m}, p.y + {m})"))?)?;
+        g.StartAnimation(h!("Size"), &conta(format!("Vector2(Max(p.d - p.e - {grossa}, 0), Max(p.a - {grossa}, 0))"))?)?;
+        g.SetCornerRadius(Vector2 { X: raio, Y: raio })?;
+        let f = c.CreateSpriteShapeWithGeometry(&g)?;
+        f.SetFillBrush(&c.CreateColorBrushWithColor(ui_color(fundo))?)?;
+        f.SetStrokeThickness(grossa)?;
+        // A linha é mais clara em cima, como a borda do vidro.
+        let b = c.CreateLinearGradientBrush()?;
+        b.SetStartPoint(Vector2 { X: 0., Y: 0. })?;
+        b.SetEndPoint(Vector2 { X: 0., Y: 1. })?;
+        for (t, q) in [(0., 1.), (1., 0.35)] {
+            b.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(t, ui_color(linha.alpha(linha.a * q)))?)?;
+        }
+        f.SetStrokeBrush(&b)?;
+        let visual = c.CreateShapeVisual()?;
+        visual.SetSize(Vector2 { X: area.0, Y: area.1 })?;
+        visual.SetOpacity(0.)?;
+        visual.Shapes()?.Append(&f)?;
+        Ok(Gota { visual, p, em: None })
+    }
+
+    fn ir(&mut self, r: Rect, m: &Motion) -> Result<()> {
+        let antes = self.em.replace(r);
+        if antes == Some(r) {
+            return Ok(());
+        }
+        let mola = m.follow().filter(|_| antes.is_some());
+        let direita = antes.is_some_and(|a| r.x > a.x);
+        let (frente, tras) = (mola.map(|s| Spring::new(s.omega * 1.35, 0.9)), mola.map(|s| Spring::new(s.omega * 0.8, 0.8)));
+        let (e, d) = if direita { (tras, frente) } else { (frente, tras) };
+        for (n, v, s) in [(h!("e"), r.x, e), (h!("d"), r.right(), d), (h!("y"), r.y, mola), (h!("a"), r.h, mola)] {
+            go(&self.p, n, None, v, s, Duration::ZERO)?;
+        }
+        if antes.is_none() {
+            fade(&self.visual, None, 1., m.content_in(), Duration::ZERO)?;
+        }
+        Ok(())
+    }
+
+    fn sumir(&mut self, m: &Motion) -> Result<()> {
+        if self.em.take().is_some() {
+            fade(&self.visual, None, 0., m.popover(), Duration::ZERO)?;
+        }
+        Ok(())
+    }
+
+    fn espremer(&self, quanto: f32, mola: Option<Spring>) -> Result<()> {
+        let Some(r) = self.em else { return Ok(()) };
+        let r = r.inset(quanto, quanto);
+        for (n, v) in [(h!("e"), r.x), (h!("d"), r.right()), (h!("y"), r.y), (h!("a"), r.h)] {
+            go(&self.p, n, None, v, mola, Duration::ZERO)?;
+        }
+        Ok(())
+    }
+}
+
+/// Um app na barra. O de fora escorrega até o lugar dele e cresce com a lente; o desenho dentro
+/// afunda e pula. São dois para um movimento não brigar com o outro.
+struct Vivo {
+    item: Item,
+    lugar: Rect,
+    fora: ContainerVisual,
+    foto: Layer,
+    ponto: Frame,
+    selo: Option<Layer>,
+}
+
+/// Uma ilha de vidro com um texto pintado dentro.
+struct Letreiro {
+    vidro: Glass,
+    folha: Layer,
+}
+
+pub struct Vidro {
+    gfx: Rc<Gfx>,
+    pub janela: HWND,
+    _alvo: DesktopWindowTarget,
+    tudo: ContainerVisual,
+    lente: Lens,
+    /// A lente está indo até o foco do controle, numa mola.
+    lente_anda: bool,
+    cena: Option<Cena>,
+    apps: Option<Glass>,
+    placa: Option<Gota>,
+    gota: Option<Gota>,
+    anel: Option<Gota>,
+    vivos: Vec<Vivo>,
+    nome: Option<Letreiro>,
+    relogio: Option<Letreiro>,
+    /// Os que estão indo embora: de onde tirar, e quando.
+    saindo: Vec<(ContainerVisual, Visual, Instant)>,
+    sobre: Option<usize>,
+    fontes: Fontes,
+    fundo: Option<CompositionBrush>,
+}
+
+#[derive(Default)]
+struct Fontes {
+    altura: i32,
+    normal: HFONT,
+    pequena: HFONT,
+}
+
+impl Fontes {
+    unsafe fn acertar(&mut self, altura: i32) {
+        if self.altura != altura {
+            self.soltar();
+            let k = altura as f32 / ALTURA;
+            (self.altura, self.normal, self.pequena) = (altura, fonte((k * 15.5) as i32), fonte((k * 12.5) as i32));
+        }
+    }
+    unsafe fn soltar(&mut self) {
+        for f in [&mut self.normal, &mut self.pequena] {
+            if !f.is_invalid() {
+                let _ = DeleteObject(std::mem::take(f));
+            }
+        }
+    }
+}
+
+/// A letra da casa, suavizada em cinza: a de subpixel precisa saber o que está atrás.
+unsafe fn fonte(altura: i32) -> HFONT {
+    crate::text::registrar_fontes();
+    CreateFontW(-altura.max(8), 0, 0, 0, 500, 0, 0, 0, DEFAULT_CHARSET.0 as u32, OUT_DEFAULT_PRECIS.0 as u32, CLIP_DEFAULT_PRECIS.0 as u32, ANTIALIASED_QUALITY.0 as u32, 0, w!("Tungsten Sans Medium"))
+}
+
+fn cabecalho(w: i32, h: i32) -> BITMAPINFO {
+    BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() },
+        ..Default::default()
+    }
+}
+
+fn largura(f: HFONT, s: &str) -> i32 {
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        let antes = SelectObject(dc, f);
+        let mut t = SIZE::default();
+        let _ = GetTextExtentPoint32W(dc, &s.encode_utf16().collect::<Vec<_>>(), &mut t);
+        SelectObject(dc, antes);
+        let _ = DeleteDC(dc);
+        t.cx
+    }
+}
+
+/// O texto numa linha, no meio da altura, com reticências se não couber em `w`.
+fn escrever(f: HFONT, s: &str, w: i32, h: i32, cor: Color, meio: bool) -> Option<Rc<Bitmap>> {
+    if s.is_empty() || w <= 0 || h <= 0 {
+        return None;
+    }
+    unsafe {
+        let mut bits = std::ptr::null_mut();
+        let b = CreateDIBSection(None, &cabecalho(w, h), DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+        let dc = CreateCompatibleDC(None);
+        let (antes, letra) = (SelectObject(dc, b), SelectObject(dc, f));
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, COLORREF(0xffffff));
+        let mut r = RECT { left: 0, top: 0, right: w, bottom: h };
+        DrawTextW(dc, &mut s.encode_utf16().collect::<Vec<_>>(), &mut r, DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS | if meio { DT_CENTER } else { DT_LEFT });
+        let _ = GdiFlush();
+        // O quanto a letra cobre cada ponto vira a transparência dele.
+        let canal = |c: f32, a: f32| (c * a * 255.).round() as u8;
+        let mut px = Vec::with_capacity((w * h * 4) as usize);
+        for p in std::slice::from_raw_parts(bits as *const u32, (w * h) as usize) {
+            let a = (p >> 8 & 0xff) as f32 / 255. * cor.a;
+            px.extend_from_slice(&[canal(cor.b, a), canal(cor.g, a), canal(cor.r, a), canal(1., a)]);
+        }
+        SelectObject(dc, letra);
+        SelectObject(dc, antes);
+        let _ = DeleteObject(b);
+        let _ = DeleteDC(dc);
+        Some(Bitmap::new(w as u32, h as u32, px))
+    }
+}
+
+/// Os pontos de um ícone já lido (ver `barra_icones`).
+fn do_icone(h: isize) -> Option<Rc<Bitmap>> {
+    unsafe {
+        let origem = HBITMAP(h as *mut _);
+        let mut info = BITMAP::default();
+        if h == 0 || GetObjectW(origem, std::mem::size_of::<BITMAP>() as i32, Some(&mut info as *mut _ as *mut _)) == 0 {
+            return None;
+        }
+        let (w, h) = (info.bmWidth, info.bmHeight.abs());
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        let dc = CreateCompatibleDC(None);
+        let n = GetDIBits(dc, origem, 0, h as u32, Some(px.as_mut_ptr() as *mut _), &mut cabecalho(w, h), DIB_RGB_COLORS);
+        let _ = DeleteDC(dc);
+        multiplicar(&mut px);
+        (n == h).then(|| Bitmap::new(w as u32, h as u32, px))
+    }
+}
+
+/// O Shell dá uns ícones com a cor já multiplicada pelo alfa e outros não; crua, a beirada fica
+/// serrilhada e branca. Uma cor acima do alfa só existe na crua.
+fn multiplicar(px: &mut [u8]) {
+    if px.chunks_exact(4).any(|p| p[0].max(p[1]).max(p[2]) > p[3]) {
+        for p in px.chunks_exact_mut(4) {
+            let a = p[3] as u32;
+            p[..3].iter_mut().for_each(|c| *c = ((*c as u32 * a + 127) / 255) as u8);
+        }
+    }
+}
+
+/// O compositor desta thread. Só existe depois da primeira barra; sem ele, `None` para sempre.
+pub fn compositor() -> Option<Rc<Gfx>> {
+    thread_local! {
+        static GFX: std::cell::OnceCell<Option<Rc<Gfx>>> = const { std::cell::OnceCell::new() };
+    }
+    GFX.with(|g| {
+        g.get_or_init(|| unsafe {
+            use windows::Win32::System::WinRT::*;
+            // As animações precisam dela enquanto a thread viver, então nunca é solta.
+            let fila = DispatcherQueueOptions { dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_NONE };
+            if let Ok(f) = CreateDispatcherQueueController(fila) {
+                std::mem::forget(f);
+            }
+            let gfx = Gfx::new().inspect_err(|e| eprintln!("barra: sem o vidro ({e})")).ok();
+            // Nem o compositor: solto com a thread já se desmontando, ele derrubaria a saída.
+            std::mem::forget(gfx.clone());
+            gfx
+        })
+        .clone()
+    })
+}
+
+fn movimento() -> Motion {
+    Motion { reduced: crate::motion::system_prefers_reduced(), ..Motion::default() }
+}
+
+/// Os "efeitos de transparência" do Windows estão desligados?
+pub fn sem_transparencia() -> bool {
+    use windows::Win32::System::Registry::*;
+    let (mut v, mut n) = (1u32, 4u32);
+    unsafe {
+        let _ = RegGetValueW(HKEY_CURRENT_USER, w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"), w!("EnableTransparency"), RRF_RT_REG_DWORD, None, Some(&mut v as *mut _ as *mut _), Some(&mut n));
+    }
+    v == 0
+}
+
+unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match m {
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        _ => DefWindowProcW(h, m, wp, lp),
+    }
+}
+
+impl Vidro {
+    /// `dona`: a janela que ouve o mouse. A do vidro é dela, e anda sempre junto na pilha.
+    pub fn novo(dona: HWND) -> Option<Vidro> {
+        let gfx = compositor()?;
+        unsafe { Self::montar(gfx, dona) }.inspect_err(|e| eprintln!("barra: o vidro não montou ({e})")).ok()
+    }
+
+    unsafe fn montar(gfx: Rc<Gfx>, dona: HWND) -> Result<Vidro> {
+        let instancia = GetModuleHandleW(None)?;
+        let nome = w!("matrix-vidro-da-barra");
+        // A segunda vez falha, e não faz falta.
+        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(procedimento), hInstance: instancia.into(), lpszClassName: nome, ..Default::default() });
+        let estilo = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED;
+        let janela = CreateWindowExW(estilo, nome, w!("Vidro da barra do Matrix"), WS_POPUP, 0, 0, 1, 1, dona, None, instancia, None)?;
+        let feito = (|| -> Result<Vidro> {
+            SetLayeredWindowAttributes(janela, COLORREF(0), 255, LWA_ALPHA)?;
+            let sim = BOOL(1);
+            for a in [DWMWA_USE_HOSTBACKDROPBRUSH, DWMWA_EXCLUDED_FROM_PEEK] {
+                let _ = DwmSetWindowAttribute(janela, a, &sim as *const _ as *const _, 4);
+            }
+            let c = &gfx.compositor;
+            let alvo = c.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(janela, false)?;
+            let (raiz, tudo) = (c.CreateContainerVisual()?, c.CreateContainerVisual()?);
+            raiz.Children()?.InsertAtTop(&tudo)?;
+            alvo.SetRoot(&raiz)?;
+            Ok(Vidro {
+                lente: Lens::new(&gfx)?,
+                gfx: gfx.clone(),
+                janela,
+                _alvo: alvo,
+                tudo,
+                lente_anda: false,
+                cena: None,
+                apps: None,
+                placa: None,
+                gota: None,
+                anel: None,
+                vivos: Vec::new(),
+                nome: None,
+                relogio: None,
+                saindo: Vec::new(),
+                sobre: None,
+                fontes: Fontes::default(),
+                fundo: None,
+            })
+        })();
+        if feito.is_err() {
+            let _ = DestroyWindow(janela);
+        }
+        feito
+    }
+
+    /// Um fundo pronto no lugar do que está atrás da janela: a foto de teste.
+    #[cfg(any(test, feature = "bancada"))]
+    #[allow(dead_code)]
+    pub fn com_fundo(&mut self, b: CompositionBrush) {
+        self.fundo = Some(b);
+    }
+
+    /// Põe a janela sobre a faixa. `aparecer`: ela estava escondida, e sobe da borda.
+    pub fn lugar(&self, faixa: RECT, aparecer: bool) {
+        let k = (faixa.bottom - faixa.top) as f32 / ALTURA;
+        let sobra = (SOBRA * k).round() as i32;
+        if aparecer {
+            let m = movimento();
+            let mola = m.emerge(0.35);
+            let _ = go(&self.tudo, h!("Offset.Y"), mola.map(|_| ALTURA * k), 0., mola, Duration::ZERO);
+            let _ = fade(&self.tudo, mola.map(|_| 0.), 1., m.content_in(), Duration::ZERO);
+        }
+        unsafe {
+            let _ = SetWindowPos(self.janela, None, faixa.left, faixa.top - sobra, faixa.right - faixa.left, faixa.bottom - faixa.top + sobra, SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+    }
+
+    pub fn esconder(&mut self) {
+        self.cursor(None, None);
+        unsafe {
+            let _ = ShowWindow(self.janela, SW_HIDE);
+        }
+    }
+
+    /// Leva a barra para esta cena, mexendo só no que mudou.
+    pub fn mostrar(&mut self, cena: Cena) {
+        self.recolher();
+        if self.gfx.recover() {
+            self.cena = None;
+        }
+        if self.cena.as_ref() == Some(&cena) {
+            return;
+        }
+        if let Err(e) = self.refazer(&cena) {
+            eprintln!("barra: o vidro não se refez ({e})");
+        }
+        self.cena = Some(cena);
+    }
+
+    /// Tira do vidro o que já acabou de sumir.
+    fn recolher(&mut self) {
+        let agora = Instant::now();
+        self.saindo.retain(|(casa, v, quando)| {
+            let fica = agora < *quando;
+            if !fica {
+                let _ = casa.Children().and_then(|c| c.Remove(v));
+            }
+            fica
+        });
+    }
+
+    fn refazer(&mut self, cena: &Cena) -> Result<()> {
+        let k = cena.altura as f32 / ALTURA;
+        let area = (cena.largura as f32, cena.altura as f32 + (SOBRA * k).round());
+        let m = movimento();
+        let base = |c: &Cena| (c.largura, c.altura, c.cores, c.fechado);
+        let do_zero = self.apps.is_none() || self.cena.as_ref().is_none_or(|a| base(a) != base(cena));
+        if do_zero {
+            self.do_zero(cena, area, k)?;
+        }
+        let antes = self.cena.take().filter(|_| !do_zero);
+        let mudou = |f: &dyn Fn(&Cena) -> bool| antes.as_ref().is_none_or(f);
+        if mudou(&|a| a.itens != cena.itens) {
+            self.itens(cena, k, &m, do_zero)?;
+        }
+        if mudou(&|a| a.itens.len() != cena.itens.len() || a.nome != cena.nome) {
+            self.dizer_nome(cena, k, &m, do_zero)?;
+        }
+        if mudou(&|a| a.itens.len() != cena.itens.len() || a.hora != cena.hora || a.dicas != cena.dicas) {
+            self.dizer_hora(cena, k, &m, do_zero)?;
+        }
+        if mudou(&|a| a.itens != cena.itens || a.foco != cena.foco) {
+            self.focar(cena.foco, &m)?;
+        }
+        Ok(())
+    }
+
+    /// A tela, a escala ou o tema mudou: tudo de novo, no lugar.
+    fn do_zero(&mut self, cena: &Cena, area: (f32, f32), k: f32) -> Result<()> {
+        let c = self.gfx.compositor.clone();
+        self.tudo.Children()?.RemoveAll()?;
+        self.saindo.clear();
+        self.vivos.clear();
+        unsafe { self.fontes.acertar(cena.altura) };
+        self.tudo.SetSize(Vector2 { X: area.0, Y: area.1 })?;
+        let fundo = match &self.fundo {
+            _ if cena.fechado => Backdrop::Solid,
+            Some(b) => Backdrop::Wallpaper(b.clone()),
+            None => Backdrop::Live,
+        };
+        let estilo = GlassStyle::new(&self.gfx, fundo, k, 0.62)?;
+        let ilha = |ancora: f32| -> Result<Glass> {
+            let g = Glass::new(&self.gfx, area)?;
+            g.style(&estilo, &cena.cores.vidro)?;
+            g.set_anchor(ancora, 0.5)?;
+            self.tudo.Children()?.InsertAtTop(&g.root)?;
+            // O brilho de cima do vidro, que some antes do meio.
+            let lustre = c.CreateSpriteVisual()?;
+            lustre.StartAnimation(h!("Offset"), &g.expr(h!("Vector3(g.px - g.w * g.ax, g.py - g.h * g.ay, 0)"))?)?;
+            lustre.StartAnimation(h!("Size"), &g.expr(h!("Vector2(g.w, g.h * 0.55)"))?)?;
+            let b = c.CreateLinearGradientBrush()?;
+            b.SetStartPoint(Vector2 { X: 0., Y: 0. })?;
+            b.SetEndPoint(Vector2 { X: 0., Y: 1. })?;
+            for (t, a) in [(0., 0.19), (0.45, 0.06), (1., 0.)] {
+                b.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(t, ui_color(Color::WHITE.alpha(a)))?)?;
+            }
+            lustre.SetBrush(&b)?;
+            g.content.Children()?.InsertAtTop(&lustre)?;
+            self.luz_do_cursor(&g, area, k)?;
+            Ok(g)
+        };
+        let (nome, relogio, apps) = (ilha(0.)?, ilha(1.)?, ilha(0.5)?);
+        let letreiro = |vidro: Glass| -> Result<Letreiro> {
+            let folha = self.gfx.layer()?;
+            vidro.content.Children()?.InsertAtTop(&folha.visual)?;
+            Ok(Letreiro { vidro, folha })
+        };
+        let (nome, relogio) = (letreiro(nome)?, letreiro(relogio)?);
+        let branco = Color::WHITE;
+        let raio = 14. * k;
+        let placa = Gota::nova(&self.gfx, area, raio, branco.alpha(0.13), branco.alpha(0.16), 1.)?;
+        let gota = Gota::nova(&self.gfx, area, raio, branco.alpha(0.12), branco.alpha(0.34), 1.)?;
+        let a = cena.cores.acento;
+        let anel = Gota::nova(&self.gfx, area, raio, a.alpha(0.26), a, (2. * k).round().max(1.))?;
+        for g in [&placa, &gota, &anel] {
+            apps.content.Children()?.InsertAtTop(&g.visual)?;
+        }
+        (self.nome, self.relogio, self.apps) = (Some(nome), Some(relogio), Some(apps));
+        (self.placa, self.gota, self.anel) = (Some(placa), Some(gota), Some(anel));
+        Ok(())
+    }
+
+    /// A luz que anda com o cursor: um clarão dentro do vidro e a borda acesa perto dele.
+    fn luz_do_cursor(&self, g: &Glass, area: (f32, f32), k: f32) -> Result<()> {
+        let c = &self.gfx.compositor;
+        let conta = |e: String| -> Result<ExpressionAnimation> {
+            let e = c.CreateExpressionAnimationWithExpression(&HSTRING::from(e))?;
+            e.SetReferenceParameter(h!("l"), &self.lente.props)?;
+            Ok(e)
+        };
+        let (d, meio) = (190. * k, area.1 - ALTURA * k / 2.);
+        let clarao = c.CreateSpriteVisual()?;
+        clarao.SetSize(Vector2 { X: d, Y: d })?;
+        clarao.SetBrush(&light(c, Color::WHITE.alpha(0.17))?)?;
+        clarao.StartAnimation(h!("Offset"), &conta(format!("Vector3(l.x - {}, {}, 0)", d / 2., meio - d / 2. - 10. * k))?)?;
+        clarao.StartAnimation(h!("Opacity"), &conta("l.k".into())?)?;
+        g.content.Children()?.InsertAtTop(&clarao)?;
+
+        let geo = c.CreateRoundedRectangleGeometry()?;
+        geo.StartAnimation(h!("Offset"), &g.expr(h!("Vector2(g.px - g.w * g.ax + 0.75, g.py - g.h * g.ay + 0.75)"))?)?;
+        geo.StartAnimation(h!("Size"), &g.expr(h!("Vector2(Max(g.w - 1.5, 0), Max(g.h - 1.5, 0))"))?)?;
+        geo.StartAnimation(h!("CornerRadius"), &g.expr(h!("Vector2(Min(g.r, g.h / 2) - 0.75, Min(g.r, g.h / 2) - 0.75)"))?)?;
+        let f = c.CreateSpriteShapeWithGeometry(&geo)?;
+        f.SetStrokeThickness(1.5)?;
+        let b = light(c, Color::WHITE.alpha(0.95))?;
+        b.SetMappingMode(CompositionMappingMode::Absolute)?;
+        b.SetEllipseRadius(Vector2 { X: 105. * k, Y: 62. * k })?;
+        b.StartAnimation(h!("EllipseCenter"), &conta(format!("Vector2(l.x, {meio})"))?)?;
+        f.SetStrokeBrush(&b)?;
+        let borda = c.CreateShapeVisual()?;
+        borda.SetSize(Vector2 { X: area.0, Y: area.1 })?;
+        borda.Shapes()?.Append(&f)?;
+        borda.StartAnimation(h!("Opacity"), &conta("l.k".into())?)?;
+        g.above.Children()?.InsertAtBottom(&borda)
+    }
+
+    fn itens(&mut self, cena: &Cena, k: f32, m: &Motion, primeira: bool) -> Result<()> {
+        let mut velhos = std::mem::take(&mut self.vivos);
+        let pos = posicoes(cena.itens.len(), cena.largura, cena.altura);
+        let Some(apps) = &self.apps else { return Ok(()) };
+        let (Some(a), Some(z)) = (pos.first(), pos.last()) else {
+            apps.hide()?;
+            return velhos.into_iter().try_for_each(|v| self.despedir(v, m));
+        };
+        let (sobra, ponta) = ((SOBRA * k).round(), (PONTA * k).round());
+        let ilha = rect(a.0 as f32 - ponta, sobra + (5. * k).round(), (z.0 + z.1 - a.0) as f32 + ponta * 2., (50. * k).round());
+        if !apps.visible() {
+            apps.show()?;
+        }
+        apps.move_to(Shape { rect: ilha, radius: ilha.h / 2. }, m.panel().filter(|_| !primeira))?;
+
+        let casa = apps.above.Children()?;
+        let mut novos = Vec::with_capacity(cena.itens.len());
+        for (item, (x, lado)) in cena.itens.iter().zip(&pos) {
+            let lugar = rect(*x as f32, ilha.y, *lado as f32, ilha.h);
+            let i = (ICONE * k).min(*lado as f32 * 0.8).round();
+            let foto = rect((lugar.cx() - i / 2.).round(), (lugar.cy() - i / 2. - 2. * k).round(), i, i);
+            let achado = velhos.iter().position(|v| v.item.chave == item.chave);
+            let nasceu = achado.is_none();
+            let mut v = match achado {
+                Some(p) => velhos.swap_remove(p),
+                None => {
+                    let fora = self.gfx.compositor.CreateContainerVisual()?;
+                    let folha = self.gfx.layer()?;
+                    fora.Children()?.InsertAtTop(&folha.visual)?;
+                    casa.InsertAtTop(&fora)?;
+                    let ponto = Frame::new(&self.gfx, (cena.largura as f32, sobra + cena.altura as f32), 0., cena.cores.fraco)?;
+                    casa.InsertAtTop(&ponto.visual)?;
+                    Vivo { item: item.clone(), lugar, fora, foto: folha, ponto, selo: None }
+                }
+            };
+            if nasceu || v.item.icone != item.icone || v.foto.stale() || v.fora.Size()?.X != i {
+                let img = do_icone(item.icone);
+                let letra = if img.is_none() { escrever(self.fontes.normal, &item.inicial, i as i32, i as i32, cena.cores.texto, true) } else { None };
+                // Mais pontos do que se vê parado: ele cresce debaixo do cursor.
+                v.foto.paint(i, i, if img.is_some() { CRESCE } else { 1. }, |p: &mut Painter| match &img {
+                    Some(b) => p.image_fit(b, p.area(), 1.),
+                    None => {
+                        p.fill(p.area(), i / 4., Color::WHITE.alpha(0.16));
+                        if let Some(l) = &letra {
+                            p.image_at(l, 0., 0.);
+                        }
+                    }
+                })?;
+                v.foto.stretch()?;
+                v.foto.visual.SetSize(Vector2 { X: i, Y: i })?;
+                v.fora.SetSize(Vector2 { X: i, Y: i })?;
+                // Ele cresce e pula a partir do chão.
+                for o in [v.fora.cast::<Visual>()?, v.foto.visual.cast()?] {
+                    o.SetCenterPoint(Vector3 { X: i / 2., Y: i, Z: 0. })?;
+                }
+            }
+            glide(&v.fora, foto.x, foto.y, m.follow().filter(|_| !nasceu))?;
+            let pulo: Visual = v.foto.visual.cast()?;
+            if nasceu {
+                if !m.reduced {
+                    self.lente.attach(&v.fora.cast()?, ALCANCE * k, CRESCE)?;
+                }
+                if !primeira {
+                    fade(&v.fora, Some(0.), 1., m.content_in(), Duration::ZERO)?;
+                    scale(&pulo, Some(0.35), 1., m.bounce(), Duration::ZERO)?;
+                }
+            } else if !m.reduced {
+                let abriu = item.janelas > 0 && v.item.janelas == 0;
+                if abriu || item.chama && !v.item.chama {
+                    hop(&pulo, ABRIU * k, m.hop())?;
+                } else if item.janelas == 0 && v.item.janelas > 0 {
+                    dip(&pulo, 7. * k, m.bounce())?;
+                }
+            }
+
+            /* ---- o traço de aberto ---- */
+            let vale = |i: &Item| i.na_frente || i.chama;
+            if item.janelas == 0 {
+                v.ponto.hide(m.popover())?;
+            } else {
+                let w = if vale(item) { 17. } else if item.janelas > 1 { 10. } else { 5. };
+                let (w, h) = ((w * k).round(), (3.6 * k).round().max(2.));
+                if nasceu || vale(item) != vale(&v.item) {
+                    v.ponto.color(&self.gfx, if vale(item) { cena.cores.acento } else { cena.cores.fraco })?;
+                }
+                let r = rect((lugar.cx() - w / 2.).round(), ilha.bottom() - (8. * k).round(), w, h);
+                v.ponto.go(r, h / 2., m.follow().filter(|_| !primeira), m.content_in())?;
+            }
+
+            /* ---- em que tela ela está ---- */
+            if item.tela != v.item.tela || (nasceu && item.tela > 0) {
+                if let Some(s) = v.selo.take() {
+                    v.fora.Children()?.Remove(&s.visual)?;
+                }
+                if item.tela > 0 {
+                    let d = (17. * k).round();
+                    let s = self.gfx.layer()?;
+                    let n = escrever(self.fontes.pequena, &item.tela.to_string(), d as i32, d as i32, cena.cores.texto, true);
+                    s.paint(d, d, 1., |p| {
+                        p.fill(p.area(), d / 2., cena.cores.vidro.solid);
+                        p.stroke(p.area(), d / 2., 1., Color::WHITE.alpha(0.3));
+                        if let Some(n) = &n {
+                            p.image_at(n, 0., 0.);
+                        }
+                    })?;
+                    s.visual.SetOffset(Vector3 { X: i - d * 0.62, Y: -d * 0.3, Z: 0. })?;
+                    v.fora.Children()?.InsertAtTop(&s.visual)?;
+                    v.selo = Some(s);
+                }
+            }
+            v.lugar = lugar;
+            v.item = item.clone();
+            novos.push(v);
+        }
+        velhos.into_iter().try_for_each(|v| self.despedir(v, m))?;
+        self.vivos = novos;
+        self.sobre = self.sobre.filter(|s| *s < self.vivos.len());
+
+        if let Some(p) = &mut self.placa {
+            match self.vivos.iter().find(|v| v.item.na_frente) {
+                Some(v) => p.ir(quadro(v.lugar, k), m)?,
+                None => p.sumir(m)?,
+            }
+        }
+        if let Some(g) = &mut self.gota {
+            match self.sobre {
+                Some(s) => g.ir(quadro(self.vivos[s].lugar, k), m)?,
+                None => g.sumir(m)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// O app saiu da barra: encolhe, apaga e só depois é tirado.
+    fn despedir(&mut self, v: Vivo, m: &Motion) -> Result<()> {
+        let Some(apps) = &self.apps else { return Ok(()) };
+        let t = m.popover();
+        scale(&v.foto.visual, None, 0.4, m.retreat(), Duration::ZERO)?;
+        fade(&v.fora, None, 0., t, Duration::ZERO)?;
+        v.ponto.hide(t)?;
+        for o in [v.fora.cast()?, v.ponto.visual.cast()?] {
+            self.saindo.push((apps.above.clone(), o, Instant::now() + t));
+        }
+        Ok(())
+    }
+
+    /// As medidas de uma ilha de texto: (onde começa a dos apps, onde acaba, y, altura).
+    fn vaga(cena: &Cena, k: f32) -> (f32, f32, f32, f32) {
+        let u = |v: f32| (v * k).round();
+        let pos = posicoes(cena.itens.len(), cena.largura, cena.altura);
+        let meio = cena.largura as f32 / 2.;
+        let alto = u(42.);
+        (
+            pos.first().map_or(meio, |p| p.0 as f32) - u(PONTA),
+            pos.last().map_or(meio, |p| (p.0 + p.1) as f32) + u(PONTA),
+            u(SOBRA) + ((cena.altura as f32 - alto) / 2.).round(),
+            alto,
+        )
+    }
+
+    /// O nome à esquerda, numa ilha do tamanho dele.
+    fn dizer_nome(&mut self, cena: &Cena, k: f32, m: &Motion, primeira: bool) -> Result<()> {
+        let u = |v: f32| (v * k).round();
+        let (inicio, _, y, alto) = Self::vaga(cena, k);
+        let (margem, dentro) = (u(9.), u(18.));
+        let Some(l) = &self.nome else { return Ok(()) };
+        let cabe = inicio - u(10.) - margem - dentro * 2.;
+        if cena.nome.is_empty() || cabe < u(60.) {
+            return l.vidro.hide();
+        }
+        let w = (largura(self.fontes.normal, &cena.nome) as f32 + 1.).min(u(560.)).min(cabe);
+        let texto = escrever(self.fontes.normal, &cena.nome, w as i32, alto as i32, cena.cores.texto, false);
+        l.folha.paint(w, alto, 1., |p| {
+            if let Some(t) = &texto {
+                p.image_at(t, 0., 0.);
+            }
+        })?;
+        l.folha.visual.SetOffset(Vector3 { X: margem + dentro, Y: y, Z: 0. })?;
+        let mola = m.panel().filter(|_| !primeira && l.vidro.visible());
+        if mola.is_some() {
+            fade(&l.folha.visual, Some(0.25), 1., m.content_in(), Duration::ZERO)?;
+        }
+        l.vidro.show()?;
+        l.vidro.move_to(Shape { rect: rect(margem, y, w + dentro * 2., alto), radius: alto / 2. }, mola)
+    }
+
+    /// Os botões (com o controle na barra) e o relógio, à direita.
+    fn dizer_hora(&mut self, cena: &Cena, k: f32, m: &Motion, primeira: bool) -> Result<()> {
+        let u = |v: f32| (v * k).round();
+        let (_, fim, y, alto) = Self::vaga(cena, k);
+        let (margem, dentro, bola, perto, longe) = (u(9.), u(18.), u(23.), u(7.), u(16.));
+        let Some(l) = &self.relogio else { return Ok(()) };
+        let tela = cena.largura as f32;
+        let hora = largura(self.fontes.normal, &cena.hora) as f32 + 1.;
+        let cabe = tela - margem - u(10.) - fim - dentro * 2.;
+        if hora > cabe {
+            return l.vidro.hide();
+        }
+        let mut dicas: Vec<(&Dica, f32)> = Vec::new();
+        let mut w = hora;
+        for d in &cena.dicas {
+            let r = largura(self.fontes.pequena, d.rotulo) as f32 + 1.;
+            let mais = bola + perto + r + longe;
+            if w + mais > cabe {
+                break;
+            }
+            w += mais;
+            dicas.push((d, r));
+        }
+        let texto = escrever(self.fontes.normal, &cena.hora, hora as i32, alto as i32, cena.cores.texto, false);
+        l.folha.paint(w, alto, 1., |p| {
+            let mut x = w - hora;
+            if let Some(t) = &texto {
+                p.image_at(t, x, 0.);
+            }
+            for (d, r) in &dicas {
+                x -= longe + r;
+                if let Some(t) = escrever(self.fontes.pequena, d.rotulo, *r as i32, alto as i32, cena.cores.texto.alpha(0.82), false) {
+                    p.image_at(&t, x, 0.);
+                }
+                x -= perto + bola;
+                let b = rect(x, ((alto - bola) / 2.).round(), bola, bola);
+                if d.anel {
+                    p.stroke(b, bola / 2., (1.5 * k).max(1.), d.cor);
+                } else {
+                    p.fill(b, bola / 2., d.cor);
+                }
+                if let Some(t) = escrever(self.fontes.pequena, d.botao, bola as i32, bola as i32, if d.anel { d.cor } else { Color::WHITE }, true) {
+                    p.image_at(&t, b.x, b.y);
+                }
+            }
+        })?;
+        l.folha.visual.SetOffset(Vector3 { X: tela - margem - dentro - w, Y: y, Z: 0. })?;
+        let mola = m.panel().filter(|_| !primeira && l.vidro.visible());
+        l.vidro.show()?;
+        l.vidro.move_to(Shape { rect: rect(tela - margem - w - dentro * 2., y, w + dentro * 2., alto), radius: alto / 2. }, mola)
+    }
+
+    /// O foco do controle: o anel vai até o app, e a lente junto, como se o cursor estivesse ali.
+    fn focar(&mut self, foco: Option<usize>, m: &Motion) -> Result<()> {
+        let k = self.k();
+        let Some(anel) = &mut self.anel else { return Ok(()) };
+        match foco.and_then(|f| self.vivos.get(f)) {
+            Some(v) => {
+                let chegou = anel.em.is_none();
+                anel.ir(quadro(v.lugar, k), m)?;
+                if self.sobre.is_none() {
+                    // Chegando agora, a lente já nasce no lugar; depois ela corre junto do anel.
+                    go(&self.lente.props, h!("x"), None, v.lugar.cx(), m.follow().filter(|_| !chegou), Duration::ZERO)?;
+                    self.lente_anda = true;
+                    self.lente.strength(1., m.popover())?;
+                }
+            }
+            None => {
+                if anel.em.is_some() && self.sobre.is_none() {
+                    self.lente.strength(0., m.popover())?;
+                }
+                anel.sumir(m)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn k(&self) -> f32 {
+        self.fontes.altura as f32 / ALTURA
+    }
+
+    /// O cursor em `x` da faixa, em cima do app `sobre`; `None`: ele saiu.
+    pub fn cursor(&mut self, x: Option<f32>, sobre: Option<usize>) {
+        let _ = self.mexer(x, sobre.filter(|s| *s < self.vivos.len()));
+    }
+
+    fn mexer(&mut self, x: Option<f32>, sobre: Option<usize>) -> Result<()> {
+        if let Some(x) = x.filter(|_| sobre.is_some() || self.sobre.is_some()) {
+            if std::mem::take(&mut self.lente_anda) {
+                self.lente.props.StopAnimation(h!("x"))?;
+            }
+            self.lente.follow(x)?;
+        }
+        let antes = std::mem::replace(&mut self.sobre, sobre);
+        if antes == sobre {
+            return Ok(());
+        }
+        let (m, k) = (movimento(), self.k());
+        let Some(gota) = &mut self.gota else { return Ok(()) };
+        match sobre {
+            Some(s) => gota.ir(quadro(self.vivos[s].lugar, k), &m)?,
+            None => gota.sumir(&m)?,
+        }
+        if sobre.is_none() {
+            self.lente.strength(0., m.popover())?;
+            if let Some(f) = self.cena.as_ref().and_then(|c| c.foco) {
+                return self.focar(Some(f), &m);
+            }
+        } else if antes.is_none() {
+            self.lente.strength(1., m.popover())?;
+        }
+        Ok(())
+    }
+
+    /// O botão desceu no app `i`, neste ponto da faixa: ele afunda e o vidro acende dali.
+    pub fn apertar(&mut self, i: usize, x: f32, y: f32) {
+        let _ = self.afundar(i, x, y);
+    }
+
+    fn afundar(&mut self, i: usize, x: f32, y: f32) -> Result<()> {
+        let (m, k) = (movimento(), self.k());
+        let (Some(v), Some(apps), false) = (self.vivos.get(i), &self.apps, m.reduced) else { return Ok(()) };
+        scale(&v.foto.visual, None, 0.8, m.feedback(), Duration::ZERO)?;
+        if let Some(g) = &self.gota {
+            g.espremer(2. * k, m.feedback())?;
+        }
+        let t = m.bloom();
+        let luz = bloom(&self.gfx, quadro(v.lugar, k), 14. * k, (x, y + (SOBRA * k).round()), Color::WHITE.alpha(0.4), t)?;
+        apps.content.Children()?.InsertAtTop(&luz)?;
+        self.saindo.push((apps.content.clone(), luz.cast()?, Instant::now() + t));
+        Ok(())
+    }
+
+    /// O botão subiu. `foi`: o clique valeu, e o app dá um pulo.
+    pub fn soltar(&mut self, i: usize, foi: bool) {
+        let _ = self.voltar(i, foi);
+    }
+
+    fn voltar(&self, i: usize, foi: bool) -> Result<()> {
+        let (m, k) = (movimento(), self.k());
+        let Some(v) = self.vivos.get(i).filter(|_| !m.reduced) else { return Ok(()) };
+        if let Some(g) = &self.gota {
+            g.espremer(0., m.bounce())?;
+        }
+        let foto: Visual = v.foto.visual.cast()?;
+        match foi {
+            true if v.item.janelas == 0 => hop(&foto, ABRIU * k, m.hop()),
+            true => hop(&foto, VEIO * k, m.hop().mul_f32(0.65)),
+            false => scale(&foto, None, 1., m.bounce(), Duration::ZERO),
+        }
+    }
+}
+
+/// O destaque em volta de um app.
+fn quadro(lugar: Rect, k: f32) -> Rect {
+    lugar.inset((1.5 * k).round(), (4. * k).round())
+}
+
+impl Drop for Vidro {
+    fn drop(&mut self) {
+        unsafe {
+            self.fontes.soltar();
+            let _ = DestroyWindow(self.janela);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn os_apps_cabem_e_ficam_no_meio() {
+        assert_eq!(posicoes(3, 1000, 60), [(428, 48), (476, 48), (524, 48)]);
+        assert!(posicoes(0, 1000, 60).is_empty());
+        // Sessenta apps numa tela de 1080p: apertados, mas todos nela.
+        let p = posicoes(60, 1920, 60);
+        assert!(p[0].0 > 0 && p[59].0 + p[59].1 < 1920 && p[0].1 == 31, "{:?}", p[0]);
+        assert_eq!(posicoes(2, 3840, 120), [(1824, 96), (1920, 96)]);
+    }
+
+    #[test]
+    fn o_icone_cru_e_multiplicado_e_o_pronto_fica() {
+        let mut cru = [200, 100, 0, 128, 9, 9, 9, 255];
+        multiplicar(&mut cru);
+        assert_eq!(cru, [100, 50, 0, 128, 9, 9, 9, 255]);
+        let antes = [100, 50, 0, 128, 0, 0, 0, 0];
+        let mut pronto = antes;
+        multiplicar(&mut pronto);
+        assert_eq!(pronto, antes);
+    }
+
+    #[test]
+    fn a_letra_vira_transparencia() {
+        unsafe {
+            let f = fonte(20);
+            let cor = Color { r: 1., g: 0.5, b: 0., a: 1. };
+            let b = escrever(f, "Matrix", 120, 40, cor, false).unwrap();
+            let (mut cheio, mut vazio) = (0, 0);
+            for p in b.bgra.chunks_exact(4) {
+                assert!(p[2] <= p[3] && p[1] <= p[3] && p[0] == 0, "alfa já multiplicado: {p:?}");
+                cheio += (p[3] > 200) as u32;
+                vazio += (p[3] == 0) as u32;
+            }
+            assert!(cheio > 40 && vazio > 2000, "{cheio} {vazio}");
+            assert!(escrever(f, "", 10, 10, cor, false).is_none());
+            assert!(largura(f, "Matrix 3") > largura(f, "Matrix"));
+            let _ = DeleteObject(f);
+        }
+    }
+}

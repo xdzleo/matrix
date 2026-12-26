@@ -40,6 +40,7 @@ mod pergunta_steam;
 mod barra_console;
 mod barra_icones;
 mod barra_previa;
+mod barra_vidro;
 mod janelas_vivas;
 mod troca_viva;
 mod smooth;

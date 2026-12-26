@@ -2,6 +2,21 @@
 //! de fursonek. Os nomes ficam como lá, para comparar com o original ser fácil.
 //!
 //! `miniaturas` é MIT ou Apache-2.0; `janelas` é GPL-3.0-only, e é por ela que o Matrix também é.
+/// O vidro da barra (`barra_vidro`): MIT ou Apache-2.0.
+#[allow(dead_code)]
+pub mod cores;
+#[allow(dead_code)]
+pub mod efeito;
+#[allow(dead_code)]
+pub mod gfx;
+#[allow(dead_code)]
+pub mod molas;
+#[allow(dead_code)]
+pub mod pecas;
+#[allow(dead_code)]
+pub mod pincel;
+#[allow(dead_code)]
+pub mod vidro;
 pub mod janelas;
 #[allow(dead_code)]
 pub mod miniaturas;
@@ -33,6 +48,9 @@ impl Rect {
     }
     pub fn cy(&self) -> f32 {
         self.y + self.h / 2.0
+    }
+    pub fn inset(&self, dx: f32, dy: f32) -> Rect {
+        rect(self.x + dx, self.y + dy, (self.w - 2.0 * dx).max(0.0), (self.h - 2.0 * dy).max(0.0))
     }
     pub fn offset(&self, dx: f32, dy: f32) -> Rect {
         rect(self.x + dx, self.y + dy, self.w, self.h)

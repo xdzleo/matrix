@@ -223,7 +223,14 @@ unsafe fn mandar(barra: HWND, nome: PCWSTR, w: usize) -> bool {
     0 != SendMessageTimeoutW(barra, msg(nome), WPARAM(w), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, Some(&mut r)).0
 }
 
+/// Onde está a barra do Windows desta tela, à vista ou presa.
+pub fn rodape(tela: windows::Win32::Graphics::Gdi::HMONITOR) -> Option<RECT> {
+    let mut r = RECT::default();
+    barra_da_tela(tela).filter(|h| unsafe { GetWindowRect(*h, &mut r).is_ok() }).map(|_| r)
+}
+
 /// O Windows tem uma barra dele nesta tela (à vista ou presa)?
+#[cfg(test)]
 pub fn tem_barra(tela: windows::Win32::Graphics::Gdi::HMONITOR) -> bool {
     barras().iter().any(|(_, m)| *m == tela)
 }

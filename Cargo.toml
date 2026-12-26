@@ -151,6 +151,18 @@ features = [
   "Win32_Graphics_DirectComposition",
   # A matriz das miniaturas ao vivo da barra (ver `src/smooth`).
   "Foundation_Numerics",
+  # O vidro da barra (ver `src/barra_vidro.rs`): o compositor do Windows e o Direct2D que pinta nele.
+  "Foundation_Collections",
+  "UI",
+  "UI_Composition",
+  "UI_Composition_Desktop",
+  "Graphics",
+  "Graphics_Effects",
+  "System",
+  "Win32_Graphics_Direct2D",
+  "Win32_Graphics_Direct2D_Common",
+  "Win32_System_WinRT_Composition",
+  "Win32_System_WinRT_Graphics_Direct2D",
   # O jogo ao vivo atrás do menu rápido (ver `src/jogo_atras.rs`).
   "Graphics_Capture",
   "Graphics_DirectX",
