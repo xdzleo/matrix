@@ -2,8 +2,8 @@
 //! desenho por 584 ms (medido): 398 passando o nome de cada download para minúsculas, 147
 //! copiando cada título e procurando a capa dele, 24 pondo tudo em ordem. Quem publica o
 //! catálogo é uma linha ao fundo; ela entrega isto pronto, e a tela só emenda.
+use crate::mapa_junto::conta;
 use crate::{library, recomp, sources};
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 /// Do ajudante para a tela, uma vez: quem recebe fica com ele, e nada sobra em dobro na memória.
@@ -31,8 +31,9 @@ pub struct Pronto {
     pub titulos: Arc<Vec<sources::Entry>>,
     /// Os nomes das opções, para a aba Recomp achar a cópia de um port.
     pub nomes: recomp::Fontes,
-    /// O endereço da primeira opção de cada jogo → a posição dele no catálogo.
-    pub por_uri: HashMap<String, u32>,
+    /// A conta do endereço da primeira opção de cada jogo e a posição dele no catálogo, em
+    /// ordem. O endereço em si já está em `titulos`: ver `posicao`.
+    por_uri: Vec<(u64, u32)>,
     /// Vai embora depois de emendada: a tela tem a dela.
     pub peca: Option<Peca>,
 }
@@ -50,10 +51,22 @@ impl Pronto {
     pub fn novo(titulos: Arc<Vec<sources::Entry>>) -> Self {
         Self {
             nomes: recomp::Fontes::novo(&titulos),
-            por_uri: titulos.iter().enumerate().map(|(n, e)| (e.uri.clone(), n as u32)).collect(),
+            por_uri: {
+                let mut v: Vec<_> = titulos.iter().enumerate().map(|(n, e)| (conta(e.uri().as_bytes()), n as u32)).collect();
+                v.sort_unstable();
+                v
+            },
             peca: Some(Peca::nova(&titulos)),
             titulos,
         }
+    }
+
+    /// O jogo do catálogo cuja primeira opção é este endereço. Repetido, vale o último.
+    pub fn posicao(&self, uri: &str) -> Option<u32> {
+        let c = conta(uri.as_bytes());
+        let fim = self.por_uri.partition_point(|x| x.0 <= c);
+        self.por_uri[..fim].iter().rev().take_while(|x| x.0 == c).map(|x| x.1)
+            .find(|&n| self.titulos.get(n as usize).is_some_and(|e| e.uri() == uri))
     }
 }
 
@@ -66,7 +79,7 @@ impl Peca {
             // Só o de PC: é por este número que vêm o preço da Steam e as listas do Catálogo.
             if e.de_pc() { lib.appid[i] = e.appid; }
             lib.set_cover_key(i, &e.cover_url);
-            lib.set_target(i, &e.uri);
+            lib.set_target(i, &e.uri());
         }
         let capas = titulos.iter().map(|e| if e.cover_url.is_empty() { String::new() } else { crate::covers::Cache::file_name(&e.cover_url) }).collect();
         Self { ordem: lib.sorted_by_title(), lib, capas }
@@ -78,7 +91,7 @@ mod tests {
     use super::*;
 
     fn jogo(title: &str, uri: &str, platform: &str) -> sources::Entry {
-        sources::Entry { title: title.into(), uri: uri.into(), platform: platform.into(), cover_url: format!("https://x/{title}"), appid: 7, ..Default::default() }
+        sources::Entry { title: title.into(), options: crate::opcoes::de_teste(&[("F", title, uri)]), platform: platform.into(), cover_url: format!("https://x/{title}"), appid: 7, ..Default::default() }
     }
 
     /// A biblioteca emendada é a mesma que a tela montava título por título, na mesma ordem.
@@ -99,7 +112,7 @@ mod tests {
             antes.plataforma[i] = library::console_do_codigo(&e.platform);
             if e.de_pc() { antes.appid[i] = e.appid; }
             antes.set_cover_key(i, &e.cover_url);
-            antes.set_target(i, &e.uri);
+            antes.set_target(i, &e.uri());
         }
         let entrega = Entrega::com(Pronto::novo(Arc::new(titulos.to_vec())));
         let mut pronto = entrega.tirar().unwrap();
@@ -114,6 +127,6 @@ mod tests {
         }
         assert_eq!(agora.ordem_emendada(base, &peca.ordem), antes.sorted_by_title());
         // O endereço repetido vale para o último, como antes.
-        assert_eq!(pronto.por_uri["u3"], 4);
+        assert_eq!((pronto.posicao("u3"), pronto.posicao("u1"), pronto.posicao("u9")), (Some(4), Some(0), None));
     }
 }

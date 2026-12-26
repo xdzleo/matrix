@@ -55,6 +55,7 @@ mod fan_nct;
 mod launchbox_fichas;
 mod fichas;
 mod mapa_junto;
+mod opcoes;
 mod extras_console;
 mod atalhos;
 mod cartuchos;
@@ -5945,7 +5946,7 @@ unsafe fn run() -> windows::core::Result<()> {
                         let id=queue::identidade(&jogo.uri).0;
                         if !jogo.uri.is_empty()&&ui.downloads.iter().any(|l|l.id==id&&l.rotulo=="PRONTA"){downloads.send(download::Command::Esquecer(id));}
                         let marcas=marcar_foco(&ui,&lib,&visible);
-                        lib=jogos_no_disco::tirar_da_biblioteca(&lib,&jogo.alvos,|t|catalogo.iter().find(|e|e.title.eq_ignore_ascii_case(t)).map(|e|e.uri.clone()));
+                        lib=jogos_no_disco::tirar_da_biblioteca(&lib,&jogo.alvos,|t|catalogo.iter().find(|e|e.title.eq_ignore_ascii_case(t)).map(|e|e.uri()));
                         // Os da Microsoft Store têm o cartão da conta: ele volta a dizer "Baixar".
                         let da_conta:Vec<usize>=(0..lib.len()).filter(|&i|lib.baixando[i]==library::INSTALADO&&lib.target(i).starts_with(xbox_loja::PREFIXO)).collect();
                         for i in da_conta{
@@ -9174,10 +9175,10 @@ unsafe fn run() -> windows::core::Result<()> {
                 celular::Pedido::Jogo { i } if i < lib.len() => {
                     let mut v = celular::jogo_json(&lib, i);
                     if lib.source[i] == library::Source::Catalogue {
-                        let opcoes: Vec<serde_json::Value> = catalogo_pronto.por_uri.get(lib.target(i)).map(|&n| {
+                        let opcoes: Vec<serde_json::Value> = catalogo_pronto.posicao(lib.target(i)).map(|n| {
                             catalogo[n as usize].options.iter().map(|o| serde_json::json!({
                                 "fonte": o.source_name, "titulo": o.title, "tamanho": o.file_size,
-                                "data": o.upload_date.chars().take(10).collect::<String>(), "uri": o.uri,
+                                "data": o.upload_date().chars().take(10).collect::<String>(), "uri": o.uri(),
                             })).collect()
                         }).unwrap_or_default();
                         v["opcoes"] = opcoes.into();
@@ -9274,18 +9275,18 @@ unsafe fn run() -> windows::core::Result<()> {
                 celular::Pedido::Baixar { i, titulo, uri } => {
                     // A biblioteca pode ter mudado desde que o celular a leu: confere pelo título
                     // e, havendo o mesmo nome noutro console, pela opção pedida.
-                    let e_dele = |i: usize| uri.as_ref().is_some_and(|uri| opcao_do_cartao(&lib, i, &catalogo, &catalogo_pronto.por_uri, |u| u == uri));
+                    let e_dele = |i: usize| uri.as_ref().is_some_and(|uri| opcao_do_cartao(&lib, i, &catalogo_pronto, |u| u == uri));
                     let i = if i < lib.len() && lib.title(i) == titulo && (uri.is_none() || e_dele(i)) { Some(i) }
                         else { cartao_do_catalogo(&lib, &titulo, e_dele).filter(|_| uri.is_some()).or_else(|| (0..lib.len()).find(|&g| lib.title(g) == titulo)) };
                     match i {
                         None => serde_json::json!({ "erro": "esse jogo saiu da biblioteca" }),
                         Some(i) if lib.source[i] == library::Source::Catalogue => {
                             // Só uma das opções do próprio jogo: o celular não manda baixar qualquer endereço.
-                            let opcao = catalogo_pronto.por_uri.get(lib.target(i))
-                                .and_then(|&n| catalogo[n as usize].options.iter().find(|o| Some(&o.uri) == uri.as_ref()).cloned());
+                            let opcao = catalogo_pronto.posicao(lib.target(i))
+                                .and_then(|n| catalogo[n as usize].options.iter().map(|o| o.uri()).find(|o| Some(o) == uri.as_ref()));
                             match opcao {
-                                Some(o) => {
-                                    downloads.send(download::Command::EnfileirarPor { titulo: lib.title(i).to_string(), uri: o.uri.clone(), pelo_debrid: ui.debrid_ok });
+                                Some(uri) => {
+                                    downloads.send(download::Command::EnfileirarPor { titulo: lib.title(i).to_string(), uri, pelo_debrid: ui.debrid_ok });
                                     ui.status = format!("{} entrou na fila pelo celular", lib.title(i));
                                     serde_json::json!({ "ok": true, "status": format!("{} entrou na fila{}", lib.title(i), if ui.debrid_ok { " pelo Real-Debrid" } else { "" }) })
                                 }
@@ -10742,7 +10743,7 @@ unsafe fn run() -> windows::core::Result<()> {
              * quem baixava a segunda ficava sem capa em Downloads e sem barra no cartão. */
             for linha in snapshot.linhas.iter().filter(|l| !l.titulo.is_empty()) {
                 if !onde_na_lib.contains_key(&linha.id) {
-                    if let Some(i) = cartao_do_catalogo(&lib, &linha.titulo, |i| opcao_do_cartao(&lib, i, &catalogo, &catalogo_pronto.por_uri, |u| queue::identidade(u).0 == linha.id)) { onde_na_lib.insert(linha.id, i); }
+                    if let Some(i) = cartao_do_catalogo(&lib, &linha.titulo, |i| opcao_do_cartao(&lib, i, &catalogo_pronto, |u| queue::identidade(u).0 == linha.id)) { onde_na_lib.insert(linha.id, i); }
                 }
             }
             // Instalando, o cartão já aponta para o instalador: é por ele que a barra e a capa chegam.
@@ -10842,7 +10843,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 if let Some(i) = (0..lib.len())
                     .find(|&i| !lib.target(i).is_empty()
                         && (lib.target(i) == pronto.uri || (!pronto.antes.is_empty() && lib.target(i) == pronto.antes)))
-                    .or_else(|| cartao_do_catalogo(&lib, &pronto.titulo, |i| opcao_do_cartao(&lib, i, &catalogo, &catalogo_pronto.por_uri, |u| u == pronto.uri)).filter(|_| !(0..lib.len()).any(|i| lib.target(i) == pronto.alvo)))
+                    .or_else(|| cartao_do_catalogo(&lib, &pronto.titulo, |i| opcao_do_cartao(&lib, i, &catalogo_pronto, |u| u == pronto.uri)).filter(|_| !(0..lib.len()).any(|i| lib.target(i) == pronto.alvo)))
                 {
                     lib.source[i] = library::Source::Local;
                     lib.set_target(i, &pronto.alvo);
@@ -11155,7 +11156,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     .map(|&i| i as usize)
                     .filter(|&g| g < lib.len())
                     .filter_map(|g| match lib.source[g] {
-                        library::Source::Catalogue => catalogo_pronto.por_uri.get(lib.target(g)).map(|&n| catalogo[n as usize].appid),
+                        library::Source::Catalogue => catalogo_pronto.posicao(lib.target(g)).map(|n| catalogo[n as usize].appid),
                         library::Source::Steam => Some(lib.title_id[g] as u32),
                         _ => None,
                     })
@@ -11418,7 +11419,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 .map(|g| match lib.source[g] {
                     /* SEM A STEAM, O LAUNCHBOX: jogo de console do catálogo (PS2, Switch…)
                      * não tem número na Steam; a ficha vem do LaunchBox, pela plataforma. */
-                    library::Source::Catalogue => catalogo_pronto.por_uri.get(lib.target(g)).map_or(0, |&n| {
+                    library::Source::Catalogue => catalogo_pronto.posicao(lib.target(g)).map_or(0, |n| {
                         let e = &catalogo[n as usize];
                         if e.appid > 0 { e.appid } else { nomes_lb.get(&sources::chave_lb(&e.title, &e.platform)).copied().unwrap_or(0) }
                     }),
@@ -11453,7 +11454,7 @@ unsafe fn run() -> windows::core::Result<()> {
             let posicao = if ui.screen == layout::Screen::Detail { Some(ui.detail) } else if ui.screen == layout::Screen::Library { Some(ui.selected) } else { None };
             if let Some(g) = posicao.and_then(|p| visible.get(p)).map(|&g| g as usize).filter(|&g| g < lib.len()) {
                 let pedido = match lib.source[g] {
-                    library::Source::Catalogue => catalogo_pronto.por_uri.get(lib.target(g)).map(|&n| &catalogo[n as usize])
+                    library::Source::Catalogue => catalogo_pronto.posicao(lib.target(g)).map(|n| &catalogo[n as usize])
                         .filter(|e| e.appid == 0).map(|e| (e.title.clone(), e.platform.clone())),
                     library::Source::Steam | library::Source::Xbox => None,
                     library::Source::Classics => Some((lib.title(g).to_string(), lib.plataforma[g].to_string())),
@@ -11593,17 +11594,17 @@ unsafe fn run() -> windows::core::Result<()> {
                     // Catálogo não tem o que sincronizar: o botão (e a posição
                     // dele na navegação) some junto, como em `DetailAction::visible`.
                     ui.steam_unlocked.clear();ui.steam_unlocked_ids.clear();ui.sync_plano=None;
-                    ui.detail_options = catalogo_pronto.por_uri
-                        .get(lib.target(g))
-                        .map(|&n| {
+                    ui.detail_options = catalogo_pronto
+                        .posicao(lib.target(g))
+                        .map(|n| {
                             catalogo[n as usize].options
                                 .iter()
                                 .map(|o| layout::CatalogueOption {
-                                    source: o.source_name.clone(),
-                                    title: o.title.clone(),
-                                    size: o.file_size.clone(),
-                                    date: o.upload_date.chars().take(10).collect(),
-                                    uri: o.uri.clone(),
+                                    source: o.source_name.to_string(),
+                                    title: o.title.to_string(),
+                                    size: o.file_size.to_string(),
+                                    date: o.upload_date().chars().take(10).collect(),
+                                    uri: o.uri(),
                                 })
                                 .collect()
                         })
@@ -16778,8 +16779,8 @@ fn cartao_do_catalogo(lib: &library::Library, titulo: &str, e_dele: impl Fn(usiz
     primeiro
 }
 /// Alguma opção de download deste cartão do catálogo passa em `confere`.
-fn opcao_do_cartao(lib: &library::Library, i: usize, catalogo: &[sources::Entry], por_uri: &std::collections::HashMap<String, u32>, confere: impl Fn(&str) -> bool) -> bool {
-    por_uri.get(lib.target(i)).and_then(|&n| catalogo.get(n as usize)).is_some_and(|e| e.options.iter().any(|o| confere(&o.uri)))
+fn opcao_do_cartao(lib: &library::Library, i: usize, catalogo: &catalogo_pronto::Pronto, confere: impl Fn(&str) -> bool) -> bool {
+    catalogo.posicao(lib.target(i)).and_then(|n| catalogo.titulos.get(n as usize)).is_some_and(|e| e.options.iter().any(|o| confere(&o.uri())))
 }
 /// O console de um alvo de emulador, com o nome que o filtro dos Clássicos usa.
 fn console_do_alvo(alvo: &str) -> &'static str {
@@ -16797,10 +16798,9 @@ fn a_segunda_versao_acha_o_cartao_do_jogo() {
     // O mesmo nome noutro console: vale o que tem a opção baixada.
     let ps2 = lib.push("Jogo", library::Source::Catalogue, 0, 0);
     lib.set_target(ps2, "https://exemplo.org/ps2-ntsc.zip");
-    let entrada = |uri: &str, outra: &str| sources::Entry { uri: uri.into(), options: [uri, outra].iter().map(|u| sources::DownloadOption { uri: u.to_string(), ..Default::default() }).collect(), ..Default::default() };
-    let catalogo = [entrada(lib.target(cartao), "https://exemplo.org/pc-2.zip"), entrada(lib.target(ps2), "https://exemplo.org/ps2-pal.zip")];
-    let por_uri: std::collections::HashMap<String, u32> = catalogo.iter().enumerate().map(|(n, e)| (e.uri.clone(), n as u32)).collect();
-    let acha = |uri: &str| cartao_do_catalogo(&lib, "Jogo", |i| opcao_do_cartao(&lib, i, &catalogo, &por_uri, |u| u == uri));
+    let entrada = |uri: &str, outra: &str| sources::Entry { options: opcoes::de_teste(&[("", "Jogo", uri), ("", "Jogo", outra)]), ..Default::default() };
+    let catalogo = catalogo_pronto::Pronto::novo(std::sync::Arc::new(vec![entrada(lib.target(cartao), "https://exemplo.org/pc-2.zip"), entrada(lib.target(ps2), "https://exemplo.org/ps2-pal.zip")]));
+    let acha = |uri: &str| cartao_do_catalogo(&lib, "Jogo", |i| opcao_do_cartao(&lib, i, &catalogo, |u| u == uri));
     assert_eq!(acha("https://exemplo.org/ps2-pal.zip"), Some(ps2));
     assert_eq!(acha("https://exemplo.org/pc-2.zip"), Some(cartao));
     assert_eq!(acha("https://exemplo.org/sumiu.zip"), Some(cartao));

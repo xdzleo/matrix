@@ -37,6 +37,30 @@ pub fn tirar_texto<'a>(b: &'a [u8], em: &mut usize) -> &'a str {
     std::str::from_utf8(t).unwrap_or_default()
 }
 
+/// Um texto de JSON sem copiar: aponta para o arquivo lido, e só vira cópia quando tem escape. O
+/// `Cow` do serde só empresta sozinho num campo direto; dentro de `Vec` e `Option` ele copia.
+#[derive(Default)]
+pub struct Fio<'a>(std::borrow::Cow<'a, str>);
+
+impl std::ops::Deref for Fio<'_> {
+    type Target = str;
+    fn deref(&self) -> &str { &self.0 }
+}
+
+impl<'de: 'a, 'a> serde::Deserialize<'de> for Fio<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = std::borrow::Cow<'de, str>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("a string") }
+            fn visit_borrowed_str<E>(self, t: &'de str) -> Result<Self::Value, E> { Ok(t.into()) }
+            fn visit_str<E>(self, t: &str) -> Result<Self::Value, E> { Ok(t.to_string().into()) }
+            fn visit_string<E>(self, t: String) -> Result<Self::Value, E> { Ok(t.into()) }
+        }
+        d.deserialize_str(V).map(Fio)
+    }
+}
+
 /// Trechos de bytes guardados em blocos que não mudam mais de lugar: guardar mais um nunca copia os
 /// de antes, e o bloco grande volta ao Windows inteiro quando é solto.
 #[derive(Default)]

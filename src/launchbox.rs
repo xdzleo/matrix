@@ -610,7 +610,7 @@ fn auditoria_launchbox() {
     let (mut sem, mut achou) = (0, 0);
     for t in titles.iter().filter(|t| t.cover_url.is_empty()) {
         sem += 1;
-        if let Some(url) = t.options.first().and_then(|o| index.cover(&o.title)).or_else(|| index.cover(&t.title)) {
+        if let Some(url) = t.options.first().and_then(|o| index.cover(o.title)).or_else(|| index.cover(&t.title)) {
             achou += 1;
             writeln!(saida, "{}\t{}", t.title, url).unwrap();
         }

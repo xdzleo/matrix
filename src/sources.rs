@@ -25,6 +25,35 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 
+use crate::mapa_junto::Fio;
+use crate::opcoes::Opcoes;
+
+/// Uma fonte lida só para montar o catálogo: os mesmos campos de `Source`, com os textos ainda
+/// no arquivo em vez de uma cópia de cada um.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct Lida<'a> {
+    #[serde(borrow)]
+    name: Fio<'a>,
+    #[serde(borrow)]
+    downloads: Vec<BaixarLido<'a>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct BaixarLido<'a> {
+    #[serde(borrow)]
+    title: Fio<'a>,
+    #[serde(borrow)]
+    uris: Vec<Fio<'a>>,
+    #[serde(borrow)]
+    upload_date: Option<Fio<'a>>,
+    #[serde(borrow)]
+    file_size: Option<Fio<'a>>,
+    #[serde(borrow)]
+    platform: Fio<'a>,
+}
+
 /// Um título disponível numa fonte.
 #[derive(Clone, Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -511,16 +540,12 @@ fn le_copiado() -> Option<String> {
 #[derive(Clone, Debug, Default)]
 pub struct Entry {
     pub title: String,
-    pub source_name: String,
-    pub file_size: String,
     /// Endereço da arte, quando o título casou com o catálogo da Steam. As
     /// fontes não trazem arte nenhuma; ver `steam.rs`.
     pub cover_url: String,
-    /// O primeiro endereço de download. E o que o botao da ficha abre.
-    pub uri: String,
     /// Todas as opções deste jogo, de todas as fontes — como a lista de
     /// "opções de download" do Hydra. A primeira é a de `uri`.
-    pub options: Vec<DownloadOption>,
+    pub options: Opcoes,
     /// O identificador da Steam quando o nome casou; zero quando não.
     pub appid: u32,
     /// A plataforma do cartão, como a fonte diz ("ps2"); vazia nos de PC. Todas as opções
@@ -529,6 +554,10 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// O primeiro endereço de download. E o que o botao da ficha abre.
+    pub fn uri(&self) -> String {
+        self.options.first().map(|o| o.uri()).unwrap_or_default()
+    }
     pub fn de_pc(&self) -> bool {
         self.console().is_empty()
     }
@@ -538,33 +567,20 @@ impl Entry {
     }
 }
 
-/// Uma opção de download de um jogo do catálogo.
-#[derive(Clone, Debug, Default)]
-pub struct DownloadOption {
-    pub source_name: String,
-    /// O nome do repack como a fonte publica ("Hollow Knight v1.5.78 [DODI]").
-    pub title: String,
-    pub file_size: String,
-    pub upload_date: String,
-    pub uri: String,
-    /// A plataforma, como a fonte diz ("ps2"); vazia nas de PC.
-    pub platform: String,
-}
-
 /// O melhor endereço de um repack, não o primeiro: a FitGirl publica a página
 /// de paste ANTES do magnético, e pegar o primeiro mandava a pessoa ao
 /// navegador com um torrent ali do lado. Ordem: torrent (sem conta), nativo,
 /// direto, só com Real-Debrid, e por último o que só abre no navegador.
-pub fn best_uri(uris: &[String]) -> Option<String> {
+fn best_uri<'a>(uris: impl Iterator<Item = &'a str>) -> Option<&'a str> {
     use crate::queue::Route;
-    let rank = |uri: &String| match crate::queue::route_of(uri) {
+    let rank = |uri: &str| match crate::queue::route_of(uri) {
         Route::Torrent => 0,
         Route::Native => 1,
         Route::Direct => 2,
         Route::DebridOnly => 3,
         Route::Unsupported => 4,
     };
-    uris.iter().filter(|u| supported_uri(u)).min_by_key(|u| rank(u)).cloned()
+    uris.filter(|u| supported_uri(u)).min_by_key(|u| rank(u))
 }
 
 /// Agrupa os títulos das fontes por jogo, como o Hydra: o mesmo jogo em
@@ -575,76 +591,100 @@ pub fn best_uri(uris: &[String]) -> Option<String> {
 /// E UM CARTÃO POR CONSOLE. Com todos num só, o "God of War" era um cartão "de PS5" com a
 /// capa do jogo de 2018 e as versões de PS2, PS3, PS4 e PC misturadas nas opções: o filtro
 /// do PS2 não o mostrava, e baixar pelo Catálogo podia trazer o de outro aparelho.
+#[cfg(test)]
 pub fn group_by_game(sources: &[Source], steam: Option<&crate::steam::Index>) -> Vec<Entry> {
-    let mut order: Vec<String> = Vec::new();
-    let mut groups: std::collections::HashMap<String, Entry> = std::collections::HashMap::new();
+    let mut juntos = Agrupador::default();
     for source in sources {
-        for download in source.usable() {
-            let Some(uri) = best_uri(&download.uris) else { continue };
-            /* O NOME DO CARTÃO SEM O QUE AS FONTES PÕEM NA FRENTE: "5749 - Solatorobo" virava
-             * um cartão chamado "5749", e "[PS VR] Arca's Path VR" ficava com a etiqueta. */
-            let sem_frente = crate::steam::sem_prefixo(&download.title);
-            let cleaned = crate::steam::strip_repack_noise(sem_frente.as_deref().unwrap_or(&download.title));
-            let cleaned = crate::steam::artigo_na_frente(cleaned.trim()).unwrap_or(cleaned);
-            let console = crate::library::console_do_codigo(&download.platform);
-            // "Outros consoles" são vários: cada código é um.
-            let console = if console == "Outros consoles" { download.platform.trim() } else { console };
-            /* NO CONSOLE, O SUBTÍTULO FAZ PARTE DO NOME ("Pokemon - Ruby Version"): cortado no
-             * traço, a série inteira virava um cartão só, com o Ocarina e o Majora's Mask
-             * dentro do mesmo "Legend of Zelda, The". */
-            let cleaned = if console.is_empty() { cleaned } else { crate::steam::nome_de_console(&download.title) };
-            let cleaned = cleaned.trim();
-            /* O NÚMERO E O NOME DA STEAM só valem para PC e console de agora; e, com
-             * subtítulo, só quando a Steam tem o nome inteiro. */
-            let appid = steam.filter(|_| console.is_empty() || crate::library::console_de_agora(console)).and_then(|index| {
-                let id = index.find(&download.title)?;
-                let inteiro = console.is_empty() || !cleaned.contains(" - ")
-                    || index.name(id).is_some_and(|n| crate::steam::chave(n) == crate::steam::chave(cleaned));
-                inteiro.then_some(id)
-            });
-            let key = match appid {
-                Some(id) => format!("{console}|steam:{id}"),
-                None => format!("{console}|nome:{}", crate::steam::normalize(cleaned)),
-            };
-            let option = DownloadOption {
-                source_name: source.name.clone(),
-                title: download.title.clone(),
-                file_size: download.file_size.clone().unwrap_or_default(),
-                upload_date: download.upload_date.clone().unwrap_or_default(),
-                uri: uri.clone(),
-                platform: download.platform.clone(),
-            };
-            match groups.get_mut(&key) {
-                Some(entry) => {
-                    entry.options.push(option)
-                }
-                None => {
-                    let title = appid
-                        .and_then(|id| steam.and_then(|index| index.name(id)))
-                        // Há nomes na Steam com espaço na ponta: o cartão ia para o alto da lista.
-                        .map(|nome| nome.trim().to_string())
-                        .unwrap_or_else(|| if cleaned.is_empty() { download.title.clone() } else { cleaned.to_string() });
-                    groups.insert(
-                        key.clone(),
-                        Entry {
-                            title,
-                            source_name: source.name.clone(),
-                            file_size: option.file_size.clone(),
-                            cover_url: appid.map(crate::steam::cover_url).unwrap_or_default(),
-                            uri,
-                            platform: option.platform.clone(),
-                            options: vec![option],
-                            appid: appid.unwrap_or(0),
-                        },
-                    );
-                    order.push(key);
-                }
-            }
+        for d in &source.downloads {
+            let baixar = Baixar { title: &d.title, file_size: d.file_size.as_deref().unwrap_or_default(), upload_date: d.upload_date.as_deref().unwrap_or_default(), platform: &d.platform };
+            juntos.por(&source.name, baixar, d.uris.iter().map(String::as_str), steam);
         }
     }
-    let mut titles: Vec<Entry> = order.into_iter().filter_map(|k| groups.remove(&k)).collect();
-    titles.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
-    titles
+    juntos.pronto()
+}
+
+/// Um download de uma fonte, com o texto ainda no arquivo de onde ele foi lido.
+struct Baixar<'a> {
+    title: &'a str,
+    file_size: &'a str,
+    upload_date: &'a str,
+    platform: &'a str,
+}
+
+/// O catálogo sendo montado, uma fonte de cada vez: cada arquivo é lido, agrupado e solto antes
+/// do próximo. Com todos abertos juntos eram centenas de megabytes só durante a montagem.
+#[derive(Default)]
+struct Agrupador {
+    jogos: Vec<Entry>,
+    /// A chave de cada jogo → a posição dele em `jogos`, que é a ordem em que apareceu.
+    chaves: crate::mapa_junto::MapaJunto,
+    opcoes: crate::opcoes::Juntando,
+}
+
+impl Agrupador {
+    /// Falso quando a entrada não dá para baixar (sem título, ou sem endereço que sirva).
+    fn por<'a>(&mut self, fonte: &str, download: Baixar<'_>, uris: impl Iterator<Item = &'a str>, steam: Option<&crate::steam::Index>) -> bool {
+        if download.title.is_empty() { return false; }
+        let Some(uri) = best_uri(uris) else { return false };
+        /* O NOME DO CARTÃO SEM O QUE AS FONTES PÕEM NA FRENTE: "5749 - Solatorobo" virava
+         * um cartão chamado "5749", e "[PS VR] Arca's Path VR" ficava com a etiqueta. */
+        let sem_frente = crate::steam::sem_prefixo(download.title);
+        let cleaned = crate::steam::strip_repack_noise(sem_frente.as_deref().unwrap_or(download.title));
+        let cleaned = crate::steam::artigo_na_frente(cleaned.trim()).unwrap_or(cleaned);
+        let console = crate::library::console_do_codigo(download.platform);
+        // "Outros consoles" são vários: cada código é um.
+        let console = if console == "Outros consoles" { download.platform.trim() } else { console };
+        /* NO CONSOLE, O SUBTÍTULO FAZ PARTE DO NOME ("Pokemon - Ruby Version"): cortado no
+         * traço, a série inteira virava um cartão só, com o Ocarina e o Majora's Mask
+         * dentro do mesmo "Legend of Zelda, The". */
+        let cleaned = if console.is_empty() { cleaned } else { crate::steam::nome_de_console(download.title) };
+        let cleaned = cleaned.trim();
+        /* O NÚMERO E O NOME DA STEAM só valem para PC e console de agora; e, com
+         * subtítulo, só quando a Steam tem o nome inteiro. */
+        let appid = steam.filter(|_| console.is_empty() || crate::library::console_de_agora(console)).and_then(|index| {
+            let id = index.find(download.title)?;
+            let inteiro = console.is_empty() || !cleaned.contains(" - ")
+                || index.name(id).is_some_and(|n| crate::steam::chave(n) == crate::steam::chave(cleaned));
+            inteiro.then_some(id)
+        });
+        let key = match appid {
+            Some(id) => format!("{console}|steam:{id}"),
+            None => format!("{console}|nome:{}", crate::steam::normalize(cleaned)),
+        };
+        let jogo = match self.chaves.get(&key) {
+            Some(jogo) => jogo,
+            None => {
+                let title = appid
+                    .and_then(|id| steam.and_then(|index| index.name(id)))
+                    // Há nomes na Steam com espaço na ponta: o cartão ia para o alto da lista.
+                    .map(|nome| nome.trim().to_string())
+                    .unwrap_or_else(|| if cleaned.is_empty() { download.title.to_string() } else { cleaned.to_string() });
+                let jogo = self.jogos.len() as u32;
+                self.jogos.push(Entry {
+                    title,
+                    cover_url: appid.map(crate::steam::cover_url).unwrap_or_default(),
+                    platform: download.platform.to_string(),
+                    options: Opcoes::default(),
+                    appid: appid.unwrap_or(0),
+                });
+                self.chaves.por(&key, jogo, |antes, _| antes);
+                jogo
+            }
+        };
+        self.opcoes.por(jogo, fonte, download.title, download.file_size, download.upload_date, uri, download.platform);
+        true
+    }
+
+    fn pronto(self) -> Vec<Entry> {
+        let Self { mut jogos, chaves, opcoes } = self;
+        drop(chaves);
+        let delas = opcoes.pronto(jogos.len());
+        for (jogo, dele) in jogos.iter_mut().zip(delas) { jogo.options = dele; }
+        // O nome em minúsculas uma vez por jogo, e não duas por comparação. A ordem é a mesma.
+        jogos.sort_by_cached_key(|j| j.title.to_lowercase());
+        jogos.shrink_to_fit();
+        jogos
+    }
 }
 
 /// O que se sabe de uma fonte entre uma abertura e outra.
@@ -1456,29 +1496,32 @@ fn publish_cached(
      * única pista de um download que falhou seria a ausência de títulos, e
      * ausência não distingue "falhou" de "essa fonte é pequena". */
     let states = catalogue.states();
-    // Cada fonte é lida uma vez só: são centenas de megabytes, e eram duas.
-    let mut sources = Vec::new();
+    // Cada fonte é lida uma vez só, e solta antes da próxima: são centenas de megabytes.
+    let mut juntos = Agrupador::default();
     let rows: Vec<Row> = catalogue
         .urls()
         .into_iter()
         .map(|url| {
             let state = states.get(&url).cloned().unwrap_or_default();
             let protected = state.problem == CHALLENGE;
-            match catalogue.cached(&url) {
-                Some(source) => {
-                    let row = Row {
-                        name: source.name.clone(),
-                        titles: source.usable().count(),
+            let bytes = std::fs::read(catalogue.cache_path(&url)).unwrap_or_default();
+            match serde_json::from_slice::<Lida>(&bytes) {
+                Ok(fonte) => {
+                    let titles = fonte.downloads.iter().filter(|d| {
+                        let baixar = Baixar { title: &d.title, file_size: d.file_size.as_deref().unwrap_or_default(), upload_date: d.upload_date.as_deref().unwrap_or_default(), platform: &d.platform };
+                        juntos.por(&fonte.name, baixar, d.uris.iter().map(|u| &**u), steam)
+                    }).count();
+                    Row {
+                        name: fonte.name.to_string(),
+                        titles,
                         cached: true,
                         updated: state.updated,
                         problem: state.problem,
                         protected,
                         url,
-                    };
-                    sources.push(source);
-                    row
+                    }
                 }
-                None => Row {
+                Err(_) => Row {
                     name: String::new(),
                     titles: 0,
                     cached: false,
@@ -1497,8 +1540,7 @@ fn publish_cached(
     /* UM CARTÃO POR JOGO, com as opções de todas as fontes dentro — o mesmo
      * jogo aparece em várias fontes e às vezes várias vezes na mesma. A arte
      * vem do catálogo da Steam, casada pelo nome; sem casamento, degradê. */
-    let mut titles = group_by_game(&sources, steam);
-    drop(sources);
+    let mut titles = juntos.pronto();
     por_as_capas(&mut titles, catalogue.root());
 
     let total = titles.len();
@@ -1534,7 +1576,7 @@ fn por_as_capas(titles: &mut [Entry], raiz: &std::path::Path) {
         if let Some(caixas) = crate::launchbox::Consoles::load(raiz) {
             for t in titles.iter_mut().filter(|t| t.cover_url.is_empty() && !t.de_pc()) {
                 // As opções são o mesmo jogo escrito de jeitos diferentes; três bastam.
-                let achada = std::iter::once(t.title.as_str()).chain(t.options.iter().take(3).map(|o| o.title.as_str()))
+                let achada = std::iter::once(t.title.as_str()).chain(t.options.iter().take(3).map(|o| o.title))
                     .find_map(|nome| caixas.cover(nome, &t.platform));
                 if let Some(url) = achada { t.cover_url = url; }
             }
@@ -1544,7 +1586,7 @@ fn por_as_capas(titles: &mut [Entry], raiz: &std::path::Path) {
     if titles.iter().any(|t| t.cover_url.is_empty()) {
         if let Some(caixas) = crate::launchbox::Index::load(raiz) {
             for t in titles.iter_mut().filter(|t| t.cover_url.is_empty()) {
-                let achada = if t.de_pc() { t.options.first().and_then(|o| caixas.cover(&o.title)).or_else(|| caixas.cover(&t.title)) } else { caixas.cover_de_console(&t.title) };
+                let achada = if t.de_pc() { t.options.first().and_then(|o| caixas.cover(o.title)).or_else(|| caixas.cover(&t.title)) } else { caixas.cover_de_console(&t.title) };
                 if let Some(url) = achada {
                     t.cover_url = url;
                 }
@@ -1768,7 +1810,7 @@ async fn procurar_na_loja(
             // Console de antes não se pergunta: a loja só tem o jogo de PC de mesmo nome. Eram
             // milhares de pedidos, um a cada 1,6 s, na frente dos que valem.
             .filter(|e| e.de_pc() || crate::library::console_de_agora(e.console()))
-            .filter_map(|e| e.options.first().map(|o| (!e.de_pc(), o.title.clone())))
+            .filter_map(|e| e.options.first().map(|o| (!e.de_pc(), o.title.to_string())))
             .filter(|(_, t)| match buscas.get(t) {
                 None => true,
                 Some(v) => v[0].as_u64() == Some(0) && v.get(2).and_then(serde_json::Value::as_u64) != Some(BUSCA_VERSAO),
@@ -1913,7 +1955,7 @@ fn aplicar_capas_switch_2(titles: &mut [Entry], raiz: &std::path::Path) {
     let caixas_ns2 = crate::launchbox::Switch2::load(raiz);
     let nintendo = capas_switch_2(raiz);
     for t in titles.iter_mut().filter(|t| e_switch_2(t)) {
-        let caixa = t.options.first().and_then(|o| caixas_ns2.cover(&o.title)).or_else(|| caixas_ns2.cover(&t.title));
+        let caixa = t.options.first().and_then(|o| caixas_ns2.cover(o.title)).or_else(|| caixas_ns2.cover(&t.title));
         if let Some(url) = caixa.or_else(|| nintendo.get(&t.title).filter(|u| !u.is_empty()).cloned()) {
             t.cover_url = url;
         }
@@ -1922,7 +1964,7 @@ fn aplicar_capas_switch_2(titles: &mut [Entry], raiz: &std::path::Path) {
 
 /// Jogo de Switch 2 numa fonte: o pacote vem marcado `[NUP]`, o formato do console.
 fn e_switch_2(t: &Entry) -> bool {
-    t.console() == "Nintendo Switch 2" || t.options.iter().any(|o| o.title.to_ascii_uppercase().contains("[NUP]"))
+    t.console() == "Nintendo Switch 2" || t.options.iter().any(|o| o.title.as_bytes().windows(5).any(|p| p.eq_ignore_ascii_case(b"[NUP]")))
 }
 
 /// Nome do jogo -> capa do Switch 2 na Nintendo ("" = a Nintendo não tem).
@@ -2416,10 +2458,10 @@ fn real_catalogue_groups_by_game() {
     println!("repacks: {repacks}; casados com a Steam: {matched} ({:.1}%)", matched as f32 * 100.0 / repacks as f32);
     println!("jogos depois de agrupar: {}; com capa: {with_cover} ({:.1}%); com mais de uma opcao: {multi}", games.len(), with_cover as f32 * 100.0 / games.len() as f32);
     for g in games.iter().filter(|g| g.options.len() > 2).take(5) {
-        println!("  {} -> {} opcoes: {}", g.title, g.options.len(), g.options.iter().map(|o| o.source_name.as_str()).collect::<Vec<_>>().join(", "));
+        println!("  {} -> {} opcoes: {}", g.title, g.options.len(), g.options.iter().map(|o| o.source_name).collect::<Vec<_>>().join(", "));
     }
     for g in games.iter().filter(|g| g.cover_url.is_empty()).take(8) {
-        println!("  sem casamento: {}", g.options[0].title);
+        println!("  sem casamento: {}", g.options.first().unwrap().title);
     }
 }
 
@@ -2466,7 +2508,7 @@ fn auditoria_das_capas() {
     for g in &games {
         let tem = !g.cover_url.is_empty() && cache.get(&g.cover_url).is_some();
         com_capa += usize::from(tem);
-        writeln!(saida, "{}\t{}\t{}\t{}\t{}\t{}\t{}", g.appid, u8::from(tem), g.title, g.options[0].title, g.platform, g.options[0].source_name, u8::from(!g.cover_url.is_empty())).unwrap();
+        writeln!(saida, "{}\t{}\t{}\t{}\t{}\t{}\t{}", g.appid, u8::from(tem), g.title, g.options.first().unwrap().title, g.platform, g.options.first().unwrap().source_name, u8::from(!g.cover_url.is_empty())).unwrap();
     }
     println!("fontes {} | jogos {} | casados {} | com capa no cache {}", sources.len(), games.len(), games.iter().filter(|g| g.appid != 0).count(), com_capa);
 }
@@ -2505,9 +2547,9 @@ fn same_game_from_many_sources_becomes_one_card_with_options() {
     assert_eq!(games.len(), 2, "{:?}", games.iter().map(|g| &g.title).collect::<Vec<_>>());
     let hk = games.iter().find(|g| g.title == "Hollow Knight").unwrap();
     assert_eq!(hk.cover_url, crate::steam::cover_url(367520));
-    assert_eq!(hk.options.iter().map(|o| o.source_name.as_str()).collect::<Vec<_>>(), ["FitGirl", "SteamRIP"]);
-    assert_eq!(hk.options[0].upload_date, "2024-01-02T00:00:00Z");
-    assert_eq!(hk.uri, hk.options[0].uri);
+    assert_eq!(hk.options.iter().map(|o| o.source_name).collect::<Vec<_>>(), ["FitGirl", "SteamRIP"]);
+    assert_eq!(hk.options.first().unwrap().upload_date(), "2024-01-02T00:00:00Z");
+    assert_eq!(hk.uri(), "magnet:?xt=urn:btih:0123456789012345678901234567890123456789");
     let indie = games.iter().find(|g| g.title == "Jogo Indie Sem Steam").unwrap();
     assert!(indie.cover_url.is_empty());
     assert_eq!(indie.options.len(), 2);
@@ -2567,9 +2609,9 @@ fn best_link_wins_over_first_link() {
         "https://1fichier.com/?x".to_string(),
         "magnet:?xt=urn:btih:0123456789012345678901234567890123456789".to_string(),
     ];
-    assert!(best_uri(&uris).unwrap().starts_with("magnet:"));
+    assert!(best_uri(uris.iter().map(String::as_str)).unwrap().starts_with("magnet:"));
     let hosters = vec!["https://gofile.io/d/x".to_string(), "https://pixeldrain.com/u/abc123".to_string()];
-    assert_eq!(best_uri(&hosters).as_deref(), Some("https://pixeldrain.com/u/abc123"));
+    assert_eq!(best_uri(hosters.iter().map(String::as_str)), Some("https://pixeldrain.com/u/abc123"));
     assert_eq!(best_uri(&["ftp://x".to_string()]), None);
 }
 
