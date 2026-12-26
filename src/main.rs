@@ -1019,16 +1019,14 @@ float3 midia_nitida(Texture2D<float4> t, float2 uv, float2 passo) {
 }
 
 // As capas e os icones tambem nao tem versoes menores. `aperto` e quantos texels cabem num
-// pixel da tela; as quatro leituras se afastam conforme ele, e ate 1,6 uma leitura ja e o melhor.
-// Medido contra a reducao direta do original (40 capas): 170 px de largura, 35,0 -> 41,8 dB;
-// 230, 41,2 -> 43,8; acima de 320 nada muda, nem o custo.
-float4 capa_nitida(Texture2DArray<float4> t, float3 uv, float2 passo) {
-    float tw, th, fatias;
-    t.GetDimensions(tw, th, fatias);
-    float aperto = max(passo.x * tw, passo.y * th);
-    if (aperto < 1.6) { return t.SampleLevel(atlas_sampler, uv, 0); }
-    float2 a = passo * saturate((aperto - 1.0) * 0.62) * float2(0.125, 0.375);
-    float2 b = passo * saturate((aperto - 1.0) * 0.62) * float2(0.375, -0.125);
+// pixel da tela, um numero por capa, feito no vertice; as quatro leituras se afastam conforme ele.
+// Medido contra a reducao direta do original (40 capas): 90 px de largura, 28,5 -> 37,5 dB;
+// 170, 35,0 -> 41,7; 230, 41,2 -> 43,5. Dai para cima quase nada muda, e fica uma leitura so.
+float4 capa_nitida(Texture2DArray<float4> t, float3 uv, float aperto, float2 lado) {
+    [branch] if (aperto < 1.9) { return t.SampleLevel(atlas_sampler, uv, 0); }
+    float2 abre = aperto / lado * saturate((aperto - 1.0) * 0.62);
+    float2 a = abre * float2(0.125, 0.375);
+    float2 b = abre * float2(0.375, -0.125);
     return (t.SampleLevel(atlas_sampler, float3(uv.xy + a, uv.z), 0) + t.SampleLevel(atlas_sampler, float3(uv.xy - a, uv.z), 0)
         + t.SampleLevel(atlas_sampler, float3(uv.xy + b, uv.z), 0) + t.SampleLevel(atlas_sampler, float3(uv.xy - b, uv.z), 0)) * 0.25;
 }
@@ -1054,6 +1052,8 @@ struct VSOut {
     // e fora de ordem as duas assinaturas não casam e o pipeline não é criado.
     nointerpolation float2 half_size : HALFSIZE;
     nointerpolation float in_grid : INGRID;
+    // Quantos texels da capa ou do icone cabem num pixel da tela (ver `capa_nitida`).
+    nointerpolation float aperto : APERTO;
     float2 local : LOCAL;
     float2 uv : TEXCOORD0;
     float2 t : T;
@@ -1100,6 +1100,9 @@ VSOut vs(VSIn input) {
     if (abs(o.params.z - 1.0) < 0.5 && input.params.y > 0.5) { cu = input.params.y > 1.5 ? float2(1.0 - c.y, c.x) : float2(c.y, 1.0 - c.x); }
     o.uv = lerp(input.uv.xy, input.uv.zw, cu);
     o.t = c;
+    float2 lado = o.params.z > 4.5 ? float2(128.0, 128.0) : abs(input.uv.zw - input.uv.xy) * float2(512.0, 768.0);
+    float2 aperto = lado / max(input.rect.zw, 0.0001);
+    o.aperto = max(aperto.x, aperto.y);
     return o;
 }
 
@@ -1487,14 +1490,14 @@ float4 shade(VSOut i) {
     }
     if (i.params.z > 4.5) {
         float coverage = saturate(0.5 - d) * i.fill.a;
-        float4 art = capa_nitida(icons, float3(i.t, i.params.w), fwidth(i.t));
+        float4 art = capa_nitida(icons, float3(i.t, i.params.w), i.aperto, float2(128.0, 128.0));
         // Com borda, o ícone sai recortado pelo alfa dele (`QuadList::icone_solto`).
         if (i.border.a > 0.0) { coverage *= art.a; }
         return float4(art.rgb * coverage, coverage);
     }
     if (i.params.z > 3.5) {
         float coverage = saturate(0.5 - d) * i.fill.a;
-        float3 art = capa_nitida(covers, float3(i.uv, i.params.w), fwidth(i.uv)).rgb;
+        float3 art = capa_nitida(covers, float3(i.uv, i.params.w), i.aperto, float2(512.0, 768.0)).rgb;
         return float4(art * coverage, coverage);
     }
     // Meio pixel de cada lado da borda: suavização sem passo extra.
@@ -5239,6 +5242,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 Err(error) => { eprintln!("CLI: {error}"); cli_inbox=None; },
             }
         }
+        if frame == 0 { boot_mark("laco: sons do tema"); }
         let filters_before = (ui.source_filter, ui.mode, ui.console_classicos, xboxish::escolha_da_biblioteca(&ui));
         let busca_antes = ui.query.clone();
         /* AS TELAS DIVIDIDAS ENTRE DUAS PESSOAS: o "jogo da TV sem foco" com um jogo aberto.
@@ -5264,7 +5268,9 @@ unsafe fn run() -> windows::core::Result<()> {
             if active_game.is_some() { DASHBOARD_REQUESTED.with(|v| v.set(true)); }
             dirty = true;
         }
+        if frame == 0 { boot_mark("laco: frente e telas divididas"); }
         if ui.esconder_barra && !background_test && !console_test { janelas_vivas::preparar(); }
+        if frame == 0 { boot_mark("laco: janelas vivas"); }
         let barras_a_cada = std::time::Duration::from_millis(if barras_mudou { BARRA_JA }
             else if active_game.is_some() && launcher_stage.is_none() && !DASHBOARD_REQUESTED.with(std::cell::Cell::get) && frente_das_barras != hwnd
                 && !barra_console::focada() && !mouse_controle::LIVRE.load(std::sync::atomic::Ordering::Relaxed) { 1000 } else { 200 });
@@ -5297,7 +5303,9 @@ unsafe fn run() -> windows::core::Result<()> {
             if let Some(tv) = guarda_tv::tela_sem_barra().filter(|_| !background_test && !console_test) {
                 if !sem_barra.contains(&tv) { sem_barra.push(tv); }
             }
+            if frame == 0 { boot_mark("laco: barra do console"); }
             barra_tarefas::manter(&sem_barra);
+            if frame == 0 { boot_mark("laco: barra do Windows"); }
             // A tela que some e volta (`memoria_telas`). Com outra pessoa no outro monitor, não.
             if !background_test && !console_test && !dividida && lembrar_em.elapsed() >= std::time::Duration::from_secs(1) {
                 lembrar_em = Instant::now();
