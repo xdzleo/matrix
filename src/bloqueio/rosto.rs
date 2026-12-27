@@ -835,6 +835,8 @@ impl Rosto {
             if modo {
                 self.painel.move_to(Shape { rect: self.m.painel(c.modo), radius: RAIO * self.m.k }, self.mov.panel().filter(|_| self.painel.visible()))?;
                 self.pintar_painel(&c)?;
+                // O que o cursor acendia era do painel de antes.
+                self.sobre.hide(self.mov.popover())?;
             }
             if modo || a.digitados != c.digitados {
                 self.pontos(&c)?;

@@ -88,6 +88,8 @@ enum Noticia {
     Conferida(Conferida),
     /// A conta do Windows tem mesmo uma senha, e ela foi usada.
     WindowsVale,
+    /// Pediria a senha do Windows, mas a conta não tem uma: não há o que pedir.
+    SemSenha,
     /// Da entrada do Windows: o Windows aceitou, ou dispensou a tela.
     Aceita,
     Dispensada,
@@ -456,7 +458,9 @@ impl Tela {
     }
 
     fn conferida(&mut self, r: Conferida) -> Result<()> {
-        let certa = matches!(r, Conferida::Pin(Resposta::Certa) | Conferida::Windows(DoWindows::Certa | DoWindows::Vazia));
+        // Numa conta sem senha, deixar vazio não pode passar por cima do PIN que a pessoa escolheu.
+        let pulou = matches!(r, Conferida::Windows(DoWindows::Vazia)) && self.criar.is_none() && !self.p.login && self.a.entrada == Entrada::Pin && senha::tem_pin();
+        let certa = !pulou && matches!(r, Conferida::Pin(Resposta::Certa) | Conferida::Windows(DoWindows::Certa | DoWindows::Vazia));
         if certa && self.criar.is_some() {
             // Provou quem é: agora pode escolher o novo.
             (self.estado, self.criar, self.cena.conferindo) = (Estado::Pedindo, Some(Criar::Novo), false);
@@ -484,6 +488,10 @@ impl Tela {
             Conferida::Windows(DoWindows::Errada) if self.p.login && self.cena.modo == Modo::Pin => {
                 (self.cena.modo, self.cena.trocar) = (Modo::Senha, DO_WINDOWS);
                 "A senha do Windows mudou. Escreva a nova uma vez".into()
+            }
+            Conferida::Windows(_) if pulou => {
+                (self.entrada, self.cena.modo, self.cena.trocar) = (Entrada::Pin, Modo::Pin, "");
+                "Sua conta do Windows não tem senha. Use o PIN".into()
             }
             Conferida::Windows(DoWindows::Recusou(n)) => format!("O Windows recusou a entrada ({n})"),
             Conferida::Windows(_) => "Senha errada".into(),
@@ -811,6 +819,10 @@ unsafe fn laco(a: Ajustes, p: Pedido) -> Result<i32> {
             SetWindowsHookExW(WH_KEYBOARD_LL, Some(teclado), inst, 0)?;
         }
     }
+    if !login && t.criar.is_none() && t.entrada == Entrada::Windows {
+        let carteiro = t.carteiro.clone();
+        std::thread::spawn(move || senha::conta_sem_senha() && carteiro.levar(Noticia::SemSenha));
+    }
     if login {
         let carteiro = t.carteiro.clone();
         std::thread::spawn(move || {
@@ -868,6 +880,12 @@ unsafe fn laco(a: Ajustes, p: Pedido) -> Result<i32> {
                 Noticia::Dados(d) => (t.cena.rede, t.cena.bateria, t.cena.musica) = (d.rede, d.bateria, d.musica),
                 Noticia::Conferida(r) => t.conferida(r)?,
                 Noticia::WindowsVale | Noticia::Aceita => t.fato(Fato::WindowsAbriu)?,
+                Noticia::SemSenha => {
+                    t.entrada = Entrada::Livre;
+                    if t.estado == Estado::Pedindo {
+                        t.fato(Fato::WindowsAbriu)?;
+                    }
+                }
                 Noticia::Dispensada => t.terminar(DESISTIU),
             }
         }
@@ -884,6 +902,13 @@ unsafe fn laco(a: Ajustes, p: Pedido) -> Result<i32> {
             if let Some(j) = t.janelas.iter().find(|j| j.principal && t.fim.is_none() && GetForegroundWindow() != j.h) {
                 let _ = SetWindowPos(j.h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
                 let _ = SetForegroundWindow(j.h);
+            }
+        }
+        // Quem volta de outra área (o Ctrl+Alt+Del cancelado) volta sem o teclado: até tê-lo, insiste.
+        let mut sem_teclado = false;
+        if t.p.vai.is_some() && t.fim.is_none() && !t.janelas.iter().any(|j| GetForegroundWindow() == j.h) {
+            if let Some(j) = t.janelas.iter().find(|j| j.principal) {
+                sem_teclado = !SetForegroundWindow(j.h).as_bool() || GetForegroundWindow() != j.h;
             }
         }
         if t.p.teste.is_some_and(|d| ja - nasceu >= d) {
@@ -918,7 +943,7 @@ unsafe fn laco(a: Ajustes, p: Pedido) -> Result<i32> {
         // Dorme até a próxima coisa marcada: parada, a tela só acorda na virada do minuto.
         let recolhe = (matches!(t.estado, Estado::Pedindo | Estado::Conferindo) && t.criar.is_none()).then_some(t.toque + PARADO).filter(|r| *r > ja);
         let teste = t.p.teste.map(|d| nasceu + d).filter(|_| t.fim.is_none());
-        let prazo = [t.fim.map(|f| f.0), faxina, t.confirma.map(|c| c.1), recolhe, teste, login.then_some(sinal)].into_iter().flatten().fold(minuto, Instant::min);
+        let prazo = [t.fim.map(|f| f.0), faxina, t.confirma.map(|c| c.1), recolhe, teste, login.then_some(sinal), sem_teclado.then(|| ja + Duration::from_millis(100))].into_iter().flatten().fold(minuto, Instant::min);
         let ms = prazo.saturating_duration_since(ja).as_millis() as u32 + 1;
         MsgWaitForMultipleObjectsEx(Some(&[fila.wake_handle()]), ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
     }

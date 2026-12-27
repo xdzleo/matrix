@@ -195,6 +195,37 @@ pub fn conferir_no_windows(senha: &str) -> DoWindows {
     }
 }
 
+/// Esta conta não tem senha? Só pergunta ao Windows se ele diz que ela pode não ter: numa conta com
+/// senha, cada pergunta contaria como um erro.
+pub fn conta_sem_senha() -> bool {
+    #[repr(C)]
+    struct Info1 {
+        nome: *mut u16,
+        senha: *mut u16,
+        idade: u32,
+        nivel: u32,
+        casa: *mut u16,
+        nota: *mut u16,
+        marcas: u32,
+        roteiro: *mut u16,
+    }
+    #[link(name = "netapi32")]
+    extern "system" {
+        fn NetUserGetInfo(servidor: PCWSTR, quem: PCWSTR, nivel: u32, saida: *mut *mut Info1) -> u32;
+        fn NetApiBufferFree(b: *mut Info1) -> u32;
+    }
+    const PODE_NAO_TER: u32 = 0x20;
+    let (quem, mut i) = (HSTRING::from(usuario()), std::ptr::null_mut());
+    let pode = unsafe {
+        let pode = NetUserGetInfo(PCWSTR::null(), PCWSTR(quem.as_ptr()), 1, &mut i) == 0 && !i.is_null() && (*i).marcas & PODE_NAO_TER != 0;
+        if !i.is_null() {
+            NetApiBufferFree(i);
+        }
+        pode
+    };
+    pode && conferir_no_windows("") == DoWindows::Vazia
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

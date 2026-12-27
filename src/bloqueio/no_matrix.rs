@@ -171,6 +171,7 @@ fn do_bloqueio(d: &Dados) -> Vec<Linha> {
     let liga = |faz, glifo, sim, titulo: &str, detalhe: &str| linha(faz, glifo, End::Toggle(sim), titulo, detalhe);
     let abre = |faz, glifo, titulo: String, detalhe: String| linha(faz, glifo, End::Arrow, titulo, detalhe);
     let (com, porque) = match a.entrada {
+        Entrada::Pin if !d.tem_pin => ("PIN", "Ainda não há um: crie na linha de baixo"),
         Entrada::Pin => ("PIN", "Números, pelo teclado ou pelo controle"),
         Entrada::Windows => ("senha do Windows", "A da sua conta, pelo teclado ou pelo controle"),
         Entrada::Livre => ("qualquer botão", "Só um descanso de tela: qualquer pessoa entra"),
@@ -187,7 +188,7 @@ fn do_bloqueio(d: &Dados) -> Vec<Linha> {
         Tema::Claro => ("claras", "Sempre as mesmas"),
     };
     let mut v = vec![
-        liga(Faz::Ligar, icon::KEY, a.ligado, "Bloqueio do Matrix", "A tela de bloqueio daqui, com relógio, música e PIN. Ctrl+Alt+L tranca na hora."),
+        liga(Faz::Ligar, icon::KEY, a.ligado, "Bloqueio do Matrix", "A tela de bloqueio daqui, com relógio e música. O PIN é opcional. Ctrl+Alt+L tranca na hora."),
         abre(Faz::Agora, icon::KEY, "Bloquear agora".into(), "Tranca o PC já.".into()),
         abre(Faz::Testar, icon::PLAY, "Testar por 20 segundos".into(), "Tranca de verdade e abre sozinho no fim, mesmo sem a senha.".into()),
         abre(Faz::Entrada, icon::ACCOUNT, format!("Entrar com: {com}"), mudar(porque)),
@@ -507,9 +508,10 @@ impl Servico {
         const NAO_ABRIU: &str = "Não deu para abrir a tela de bloqueio.";
         match faz {
             Faz::Ligar => {
-                // Sem o PIN, a tranca pediria a senha do Windows, que não foi o que a pessoa escolheu.
-                if !d.a.ligado && d.a.entrada == Entrada::Pin && !d.tem_pin && !criar_pin(d)? {
-                    return Ok(());
+                // Quem não criou um PIN não é obrigado a ter um, nem a escrever a senha do Windows.
+                if !d.a.ligado && d.a.entrada == Entrada::Pin && !d.tem_pin {
+                    d.a.entrada = Entrada::Livre;
+                    d.recado = "Ligado sem PIN: qualquer botão abre. Para trancar de verdade, crie um PIN.".into();
                 }
                 d.a.ligado = !d.a.ligado;
             }
@@ -524,6 +526,7 @@ impl Servico {
                 if !criar_pin(d)? {
                     return Ok(());
                 }
+                d.a.entrada = Entrada::Pin;
                 d.recado = "PIN guardado.".into();
             }
             Faz::Login => {
@@ -620,7 +623,7 @@ fn de_conta(d: &mut Dados, faz: Faz) {
     match faz {
         Faz::Ligar => d.a.ligado = !d.a.ligado,
         Faz::Login => d.no_login = !d.no_login,
-        Faz::Pin => d.tem_pin = true,
+        Faz::Pin => (d.tem_pin, d.a.entrada) = (true, Entrada::Pin),
         Faz::Acordar => {
             let h = proximo(&ACORDAR_EM, d.acorda.as_ref().map_or(0, |a| a.0));
             d.acorda = (h > 0).then(|| (h, daqui_a(h)));
@@ -664,6 +667,47 @@ mod tests {
                 assert!(!l.titulo.is_empty() && !l.detalhe.is_empty() && v[i + 1..].iter().all(|o| o.faz != l.faz), "{}", l.titulo);
             }
         }
+    }
+
+    /// TRANCA A TELA de quem roda, e espera alguém abrir. Só com uma pasta de ajustes à parte.
+    #[test]
+    #[ignore = "tranca o PC de verdade"]
+    fn ao_vivo_do_ajuste_ate_a_tranca() {
+        assert!(super::super::ajustes::pasta().to_string_lossy().contains("vivo-casa"));
+        let area = |quer: &str| {
+            for _ in 0..1500 {
+                if chamar::area_na_frente().is_some_and(|a| a.starts_with(quer)) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("não chegou em {quer}");
+        };
+        let mut s = Servico::new(false);
+        let mut aperta = |f| {
+            s.tomar();
+            s.apertar(f);
+            loop {
+                if let Some(p) = s.tomar() {
+                    return p;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let p = aperta(Faz::Ligar);
+        println!("ligou: {:?}", p.estados[0]);
+        assert_eq!((Ajustes::ler().ligado, Ajustes::ler().entrada), (true, Entrada::Livre));
+        for f in [Faz::Agora, Faz::Testar] {
+            std::thread::sleep(Duration::from_millis(1500));
+            assert!(chamar::residente().is_some());
+            aperta(f);
+            area("MatrixBloqueio");
+            assert!(chamar::coberto(), "o controle fica de fora");
+            area("Default");
+            println!("{f:?}: trancou e abriu");
+        }
+        aperta(Faz::Ligar);
+        assert!(!Ajustes::ler().ligado && chamar::residente().is_none());
     }
 
     #[test]
