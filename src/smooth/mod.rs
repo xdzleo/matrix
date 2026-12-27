@@ -1,7 +1,8 @@
 //! O QUE VEIO DO SMOOTH (https://github.com/fursonek/smooth), a barra e o gerenciador de janelas
 //! de fursonek. Os nomes ficam como lá, para comparar com o original ser fácil.
 //!
-//! `miniaturas` é MIT ou Apache-2.0; `janelas` é GPL-3.0-only, e é por ela que o Matrix também é.
+//! `miniaturas` é MIT ou Apache-2.0; `janelas` e `busca` são GPL-3.0-only, e é por elas que o Matrix
+//! também é.
 /// O vidro da barra (`barra_vidro`): MIT ou Apache-2.0.
 #[allow(dead_code)]
 pub mod cores;
@@ -17,6 +18,7 @@ pub mod pecas;
 pub mod pincel;
 #[allow(dead_code)]
 pub mod vidro;
+pub mod busca;
 pub mod janelas;
 #[allow(dead_code)]
 pub mod miniaturas;

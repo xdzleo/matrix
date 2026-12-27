@@ -8,7 +8,7 @@
 //! Explorer usa) e os apps abertos, juntos por programa, como a barra do Windows faz. Um
 //! traço debaixo do ícone diz que o programa está aberto; laranja, que está na frente. À
 //! esquerda, o nome do que está na frente (ou em foco); à direita, a memória, o processador e o
-//! relógio. O primeiro ícone é o Iniciar do Windows (o botão direito abre o menu do Win+X).
+//! relógio. O primeiro ícone é o Iniciar (`iniciar`; o botão direito abre o menu do Win+X).
 //!
 //! OS JOGOS ficam numa ilha ao lado, com a capa por ícone: o aberto, os do quick resume (com a
 //! seta que volta por cima) e os jogados por último. O A abre ou volta de onde parou.
@@ -90,10 +90,30 @@ pub enum Acao {
     Forcar(usize),
     /// Abrir este jogo, ou voltar a ele no quick resume.
     Jogar(String),
-    /// O menu Iniciar.
-    Iniciar,
+    /// O menu Iniciar, na barra desta tela.
+    Iniciar(isize),
     /// O menu do botão direito dele (Win+X).
     MenuDoIniciar,
+    /// Um app do menu Iniciar.
+    AbrirApp { id: String, nome: String, exe: String, tela: isize },
+    /// Suspender, reiniciar ou desligar, já confirmado.
+    Energia(crate::console_model::PowerAction),
+}
+
+/// Onde e com que cara o menu Iniciar abre.
+#[derive(Clone)]
+pub struct Ancora {
+    /// A janela da barra.
+    pub barra: usize,
+    pub tela: isize,
+    pub tudo: RECT,
+    pub faixa: RECT,
+    /// O meio do botão Iniciar.
+    pub botao: i32,
+    pub cores: Cores,
+    pub fechado: bool,
+    /// Quem estava na frente.
+    pub volta: usize,
 }
 
 const ATALHO_FOCO: i32 = 0x5655;
@@ -269,7 +289,7 @@ fn assentar(itens: &mut Vec<Item>, antes: &[Item]) {
 /// várias janelas, já na frente, passa para a próxima dele.
 pub fn acao_de(item: &Item, frente: usize, tela: isize) -> Option<Acao> {
     if item.iniciar {
-        return Some(Acao::Iniciar);
+        return Some(Acao::Iniciar(tela));
     }
     if let Some(j) = item.jogo.as_ref().filter(|_| item.janelas.is_empty()) {
         return Some(Acao::Jogar(j.alvo.clone()));
@@ -472,7 +492,7 @@ impl Barra {
                 icone: crate::barra_icones::pegar(&i.chave_icone(), lado).map_or(0, |b| b.0 as isize),
                 inicial: inicial(&i.nome),
                 janelas: i.janelas.len(),
-                na_frente: i.janelas.iter().any(|(j, _)| *j == self.frente),
+                na_frente: i.janelas.iter().any(|(j, _)| *j == self.frente) || i.iniciar && crate::iniciar::na_tela(self.tela),
                 chama: i.chama,
                 tela: if self.varias_telas { i.tela } else { 0 },
                 iniciar: i.iniciar,
@@ -985,7 +1005,7 @@ pub fn atualizar(console: HMONITOR, passiva: bool, outras: bool) {
                     continue;
                 }
                 let mut mudou = era_principal != b.principal || eram_varias != b.varias_telas;
-                if !focada && !e_barra(frente.0 as usize) && b.frente != frente.0 as usize {
+                if !focada && !e_barra(frente.0 as usize) && !crate::iniciar::e_ele(frente.0 as usize) && b.frente != frente.0 as usize {
                     b.frente = frente.0 as usize;
                     mudou = true;
                 }
@@ -1323,8 +1343,62 @@ unsafe fn outra_barra(passo: i32) {
     });
 }
 
+/// A tecla de atalho chegou a esta janela: a frente é dela.
+pub unsafe fn atalho_da_frente(h: HWND, qual: usize) {
+    if qual == ATALHO_FOCO as usize {
+        let _ = UnregisterHotKey(h, ATALHO_FOCO);
+        let _ = SetForegroundWindow(h);
+    }
+}
+
+/// O lugar do menu Iniciar na barra desta tela; `None` com a barra lisa, que não tem vidro.
+pub fn ancora(tela: isize) -> Option<Ancora> {
+    BARRAS.with(|b| {
+        let b = b.borrow();
+        let b = b.iter().find(|b| b.tela == tela && b.vidro.is_some())?;
+        let r = b.faixa;
+        let i = b.itens.iter().position(|i| i.iniciar)?;
+        let (x, lado) = *posicoes(quantos_jogos(&b.itens), b.itens.len(), r.right - r.left, r.bottom - r.top).get(i)?;
+        Some(Ancora {
+            barra: b.hwnd.0 as usize,
+            tela,
+            tudo: crate::monitors::rect_of_id(tela).unwrap_or(r),
+            faixa: r,
+            botao: r.left + x + lado / 2,
+            cores: cores_do_vidro(crate::temas::no_xbox()),
+            fechado: b.fechado,
+            volta: if b.focada { b.anterior.0 as usize } else { b.frente },
+        })
+    })
+}
+
+/// O menu Iniciar abriu ou fechou: o botão dele acende ou apaga.
+pub fn repintar_todas() {
+    BARRAS.with(|b| {
+        if let Ok(mut b) = b.try_borrow_mut() {
+            b.iter_mut().filter(|b| b.passiva || b.focada).for_each(Barra::repintar);
+        }
+    });
+}
+
+/// O pedido que vem aí é do controle.
+pub fn marcar_controle() {
+    PELO_CONTROLE.set(true);
+}
+
+/// Os botões do controle no menu Iniciar. `fixo`: o que o X faz agora, se faz algo.
+pub fn dicas_do_menu(fixo: Option<&'static str>) -> Vec<Dica> {
+    let xbox = crate::temas::no_xbox();
+    let tom = |casa: COLORREF, console: COLORREF| tinta(if xbox { console } else { casa });
+    let dica = |botao, rotulo, cor| Dica { botao, rotulo, cor, anel: xbox };
+    let mut v = vec![dica("A", "Abrir", tom(cor(60, 170, 60), cor(134, 192, 108)))];
+    v.extend(fixo.map(|f| dica("X", f, tom(cor(44, 124, 222), cor(118, 169, 220)))));
+    v.extend([dica("Y", "Buscar", tom(cor(206, 160, 30), cor(217, 183, 102))), dica("B", "Voltar", tom(cor(210, 64, 64), cor(223, 122, 114)))]);
+    v
+}
+
 /// A frente pela tecla de atalho registrada (ver o começo do arquivo).
-unsafe fn tomar_frente(hwnd: HWND) {
+pub unsafe fn tomar_frente(hwnd: HWND) {
     if GetForegroundWindow() == hwnd {
         return;
     }
@@ -1628,8 +1702,7 @@ unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_ERASEBKGND => LRESULT(1),
         WM_HOTKEY if wp.0 == ATALHO_FOCO as usize => {
-            let _ = UnregisterHotKey(h, ATALHO_FOCO);
-            let _ = SetForegroundWindow(h);
+            atalho_da_frente(h, wp.0);
             LRESULT(0)
         }
         WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
@@ -1644,7 +1717,7 @@ unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
             });
             if let Some(a) = acao {
                 // Quem abre ou vem para a frente dá um pulo; quem vai embora, não.
-                if matches!(a, Acao::Trazer(_) | Acao::Abrir { .. } | Acao::Iniciar | Acao::Jogar(_)) {
+                if matches!(a, Acao::Trazer(_) | Acao::Abrir { .. } | Acao::Iniciar(_) | Acao::Jogar(_)) {
                     BARRAS.with(|b| {
                         let Ok(mut b) = b.try_borrow_mut() else { return };
                         let Some(b) = b.iter_mut().find(|b| b.hwnd == h) else { return };
@@ -1763,7 +1836,7 @@ fn tinta(c: COLORREF) -> crate::smooth::cores::Color {
 }
 
 /// As cores do tema em uso, para o vidro.
-fn cores_do_vidro(xbox: bool) -> Cores {
+pub fn cores_do_vidro(xbox: bool) -> Cores {
     use crate::smooth::cores::Color;
     let tom = |casa: COLORREF, console: COLORREF| tinta(if xbox { console } else { casa });
     let (cima, baixo) = (tom(cor(31, 28, 26), cor(32, 32, 32)), tom(cor(17, 15, 14), cor(18, 18, 18)));
@@ -2015,8 +2088,8 @@ mod tests {
     #[test]
     fn o_iniciar_nao_e_um_programa() {
         let i = Item::botao_iniciar();
-        assert_eq!(acao_de(&i, 0, 7), Some(Acao::Iniciar));
-        assert_eq!([WM_LBUTTONUP, WM_RBUTTONUP, WM_MBUTTONUP].map(|b| acao_do_mouse(&i, 0, 7, b)), [Some(Acao::Iniciar), Some(Acao::MenuDoIniciar), None]);
+        assert_eq!(acao_de(&i, 0, 7), Some(Acao::Iniciar(7)));
+        assert_eq!([WM_LBUTTONUP, WM_RBUTTONUP, WM_MBUTTONUP].map(|b| acao_do_mouse(&i, 0, 7, b)), [Some(Acao::Iniciar(7)), Some(Acao::MenuDoIniciar), None]);
         assert_eq!(janela_a_arrumar(&i, 5), None);
     }
 

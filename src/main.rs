@@ -38,6 +38,9 @@ mod saida_da_pessoa;
 mod inicio_steam;
 mod pergunta_steam;
 mod barra_console;
+mod iniciar;
+mod iniciar_apps;
+mod iniciar_vidro;
 mod barra_icones;
 mod barra_previa;
 mod barra_vidro;
@@ -475,6 +478,18 @@ fn jogos_da_barra(lib: &library::Library, aberto: Option<&game_session::Game>, j
     let mut recentes: Vec<usize> = (0..lib.len()).filter(|&i| lib.last_played[i] > 0 && lib.instalado(i)).collect();
     recentes.sort_by_key(|&i| std::cmp::Reverse(lib.last_played[i]));
     barra_console::escolher_jogos(aberto, guardados, recentes.into_iter().map(|i| barra_console::Jogo { alvo: lib.target(i).into(), nome: lib.title(i).into(), capa: lib.cover_key(i).into(), janela: 0, guardado: false }))
+}
+
+/// Os jogos que a busca do menu Iniciar acha: os instalados e os do quick resume.
+fn jogos_do_iniciar(lib: &library::Library) -> Vec<barra_console::Jogo> {
+    let mut v = jogos_da_barra(lib, None, 0);
+    v.retain(|j| j.guardado);
+    for i in (0..lib.len()).filter(|&i| lib.instalado(i)) {
+        if !v.iter().any(|j| j.alvo.eq_ignore_ascii_case(lib.target(i)) || j.nome == lib.title(i)) {
+            v.push(barra_console::Jogo { alvo: lib.target(i).into(), nome: lib.title(i).into(), capa: lib.cover_key(i).into(), janela: 0, guardado: false });
+        }
+    }
+    v
 }
 
 /// O aperto que pulou a abertura não chega à tela inicial.
@@ -5123,7 +5138,7 @@ unsafe fn run() -> windows::core::Result<()> {
     // Uma barra de tarefas que uma versão antiga deixou escondida (a Vitrine caiu com um jogo
     // cobrindo a TV) volta agora, se estiver numa tela de verdade; e ao fechar, a guarda solta
     // todas como o Explorer as queria.
-    struct Barras; impl Drop for Barras { fn drop(&mut self) { mouse_controle::encerrar(); barra_console::destruir(); vizinho_smooth::devolver_tudo(); barra_tarefas::soltar_tudo(); guarda_tv::restaurar_barras(); } }
+    struct Barras; impl Drop for Barras { fn drop(&mut self) { mouse_controle::encerrar(); iniciar::destruir(); barra_console::destruir(); vizinho_smooth::devolver_tudo(); barra_tarefas::soltar_tudo(); guarda_tv::restaurar_barras(); } }
     guarda_tv::restaurar_barras();
     let _barras = Barras;
     /* A BANCADA DO BOTÃO (`--bench-entrada N`): uma thread inventa N toques para os lados, com
@@ -5204,10 +5219,38 @@ unsafe fn run() -> windows::core::Result<()> {
                         jogo_da_barra=Some(alvo);
                     }
                 }
-                acao@(barra_console::Acao::Iniciar|barra_console::Acao::MenuDoIniciar)=>{
-                    // A barra larga a frente antes: o menu fecha se quem a tinha a toma de volta.
+                barra_console::Acao::Iniciar(tela)=>{
+                    let ancora=barra_console::ancora(tela);
+                    let jogos=if iniciar::aberto(){Vec::new()}else{jogos_do_iniciar(&lib)};
+                    barra_previa::fechar();
+                    if let Some(ancora)=ancora {
+                        barra_console::soltar(false);
+                        if !iniciar::abrir(ancora,jogos){mouse_controle::abrir_iniciar(false);}
+                    } else {
+                        // Sem o vidro, o do Windows. A barra larga a frente antes: ele fecha se quem
+                        // a tinha a toma de volta.
+                        barra_console::soltar(true);
+                        mouse_controle::abrir_iniciar(false);
+                    }
+                }
+                barra_console::Acao::MenuDoIniciar=>{
+                    iniciar::fechar();
                     barra_console::soltar(true);
-                    mouse_controle::abrir_iniciar(acao==barra_console::Acao::MenuDoIniciar);
+                    mouse_controle::abrir_iniciar(true);
+                }
+                barra_console::Acao::AbrirApp{id,nome,exe,tela}=>{
+                    mouse_controle::abrindo();
+                    mouse_controle::LIVRE.store(true,std::sync::atomic::Ordering::Release);
+                    encaixe::nascer_em(exe.clone(),tela,barra_console::pelo_controle()&&!$dividida);
+                    alternar::garantir(alternar::Esperado::App{exe,nome},hwnd);
+                    foco_trava::liberar();
+                    let _=std::thread::Builder::new().name("matrix-abrir".into()).spawn(move||launch::abrir_sem_admin(&format!(r"shell:AppsFolder\{id}")));
+                }
+                barra_console::Acao::Energia(acao)=>{
+                    if background_test||console_test{eprintln!("energia, SÓ TESTE: {acao:?}");}
+                    else{
+                        let result=power_tx.clone();std::thread::spawn(move||{let _=result.send(console_power::execute(acao).map(|_|acao).map_err(|e|format!("O Windows recusou o pedido de energia ({}).",e.code())));});
+                    }
                 }
             }
             dirty=true;
@@ -5327,7 +5370,9 @@ unsafe fn run() -> windows::core::Result<()> {
             /* NAS OUTRAS TELAS TAMBÉM, menos com um jogo aberto e o "jogo da TV sem foco"
              * ligado (`dividida`): só ali há outra pessoa no monitor, e a barra dela fica. */
             let outras = ui.barras_todas && !dividida;
+            iniciar::vigiar();
             if ui.esconder_barra && livre && !background_test && !console_test {
+                iniciar::preparar();
                 // Uma vez por segundo, ou assim que um jogo abre, fecha ou vai para o quick resume.
                 let aberto = active_game.as_ref().map(|g| g.target.clone()).unwrap_or_default();
                 if barra_jogos_em.as_ref().is_none_or(|(t, a, n)| t.elapsed() >= std::time::Duration::from_secs(1) || *a != aberto || *n != retomar::quantos()) {
@@ -7630,6 +7675,12 @@ unsafe fn run() -> windows::core::Result<()> {
             if let Some(fw) = firewall.as_ref() {
                 if firewall_ctl.botao(fw, event.kind) { dirty = true; continue; }
             }
+            /* O MENU INICIAR ABERTO, também. */
+            if iniciar::aberto() && !matches!(event.kind,input::Kind::Guide|input::Kind::GuideHold|input::Kind::ControllerChanged(_)) {
+                if let Some(acao)=iniciar::entrada(event.kind) { barra_acoes.push(acao); }
+                dirty=true;
+                continue;
+            }
             /* A BARRA DO CONSOLE EM FOCO fica com os botões (o Xbox/PS continua daqui). */
             if barra_console::focada() && !matches!(event.kind,input::Kind::Guide|input::Kind::GuideHold|input::Kind::ControllerChanged(_)) {
                 if let Some(acao)=barra_console::entrada(event.kind) { barra_acoes.push(acao); }
@@ -8000,7 +8051,12 @@ unsafe fn run() -> windows::core::Result<()> {
          * da área de trabalho. Quem volta ao Matrix é o botão segurado (a troca de aplicativo,
          * onde ele é o primeiro cartão). COM O JOGO NA FRENTE, não: o toque é o do console, e abre o
          * menu rápido por cima do jogo. */
-        if (pending.guide || pending.guide_hold) && barra_console::focada() {
+        if (pending.guide || pending.guide_hold) && iniciar::aberto() {
+            // O toque só fecha o menu; segurado, a troca de aplicativo abre no lugar dele.
+            iniciar::fechar();
+            if !pending.guide_hold {pending.guide=false;pending.guide_at=None;}
+            dirty=true;
+        } else if (pending.guide || pending.guide_hold) && barra_console::focada() {
             let so_sai=!pending.guide_hold&&mouse_controle::LIVRE.load(std::sync::atomic::Ordering::Acquire);
             barra_console::soltar(so_sai);
             if so_sai {pending.guide=false;pending.guide_at=None;dirty=true;}

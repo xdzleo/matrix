@@ -15,6 +15,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const DA_JANELA: &str = "janela:";
 /// E o de um que é a capa de um jogo, do cache delas.
 const DA_CAPA: &str = "capa:";
+/// E o de um app do menu Iniciar, pelo nome dele na pasta dos apps.
+const DO_APP: &str = "app:";
 
 #[derive(Default)]
 struct Guardados {
@@ -31,6 +33,33 @@ fn com<T>(f: impl FnOnce(&mut Guardados) -> T) -> T {
 
 pub fn da_janela(h: usize) -> String {
     format!("{DA_JANELA}{h}")
+}
+
+pub fn do_app(id: &str) -> String {
+    format!("{DO_APP}{id}")
+}
+
+/// Solta os ícones de app que não estão em `ficam`: o menu pode ter mostrado centenas. Só da thread
+/// da janela, que é a única que os usa.
+pub fn esquecer_apps(ficam: &HashSet<String>) {
+    let sai = |c: &str| c.starts_with(DO_APP) && !ficam.contains(c);
+    let soltos: Vec<isize> = com(|g| {
+        let saem: Vec<String> = g.prontos.keys().filter(|c| sai(c)).cloned().collect();
+        saem.iter()
+            .filter_map(|c| g.prontos.remove(c).map(|v| (c, v)))
+            .flat_map(|(c, v)| {
+                for (lado, _) in &v {
+                    g.pedidos.remove(&(c.clone(), *lado));
+                }
+                v.into_iter().filter_map(|(_, b)| b).collect::<Vec<_>>()
+            })
+            .collect()
+    });
+    for b in soltos {
+        unsafe {
+            let _ = DeleteObject(HBITMAP(b as *mut _));
+        }
+    }
 }
 
 pub fn da_capa(chave: &str) -> String {
@@ -54,6 +83,7 @@ pub fn pedir(chave: &str, lados: &[i32]) {
                 let b = unsafe { ler(&chave, lado) }.map(|b| b.0 as isize);
                 com(|g| g.prontos.entry(chave).or_default().push((lado, b)));
                 crate::barra_console::chegou_icone();
+                crate::iniciar::chegou_icone();
             }
         });
         Mutex::new(tx)
@@ -84,6 +114,10 @@ unsafe fn ler(chave: &str, lado: i32) -> Option<HBITMAP> {
         use crate::covers::{Cache, COVER_HEIGHT, COVER_WIDTH};
         let (w, h) = (COVER_WIDTH as usize, COVER_HEIGHT as usize);
         return bitmap(&quadrado_da_capa(&crate::bc7::decode(&Cache::open().get(capa)?, w, h), w, h, lado.max(1) as usize), lado.max(1));
+    }
+    if let Some(id) = chave.strip_prefix(DO_APP) {
+        let caminho = format!(r"shell:AppsFolder\{id}");
+        return do_arquivo(&caminho, lado).or_else(|| do_shell(&caminho, lado));
     }
     match chave.strip_prefix(DA_JANELA) {
         Some(h) => icone_da_janela(HWND(h.parse::<usize>().ok()? as *mut _), lado),
@@ -138,6 +172,30 @@ pub unsafe fn do_shell(caminho: &str, lado: i32) -> Option<HBITMAP> {
     item.GetImage(SIZE { cx: lado, cy: lado }, SIIGBF_ICONONLY | SIIGBF_RESIZETOFIT).ok()
 }
 
+/// O ícone direto do arquivo em que ele está. O caminho comum (`do_shell`) deixa cada ícone numa
+/// lista do Windows, a 256x256 e enquanto o programa viver: o autor do Smooth, de onde isto veio
+/// (`crates/platform/src/apps.rs`, GPL-3.0), mediu 48 MB para os apps todos.
+unsafe fn do_arquivo(caminho: &str, lado: i32) -> Option<HBITMAP> {
+    use windows::Win32::UI::Shell::*;
+    let largo: Vec<u16> = caminho.encode_utf16().chain(Some(0)).collect();
+    let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(largo.as_ptr()), None).ok()?;
+    let x: IExtractIconW = item.BindToHandler(None, &BHID_SFUIObject).ok()?;
+    let (mut onde, mut indice, mut marcas) = ([0u16; 1024], 0, 0);
+    x.GetIconLocation(GIL_FORSHELL, &mut onde, &mut indice, &mut marcas).ok()?;
+    let mut icone = HICON::default();
+    if marcas & GIL_NOTFILENAME == 0 {
+        SHDefExtractIconW(PCWSTR(onde.as_ptr()), indice, 0, Some(&mut icone), None, lado as u32).ok().ok()?;
+    } else {
+        x.Extract(PCWSTR(onde.as_ptr()), indice as u32, Some(&mut icone), None, lado as u32).ok()?;
+    }
+    if icone.is_invalid() {
+        return None;
+    }
+    let b = do_hicon(icone, lado);
+    let _ = DestroyIcon(icone);
+    b
+}
+
 /// O ícone que a janela diz ter. Quem responde é o programa, e com prazo: um travado não
 /// segura os ícones dos outros.
 unsafe fn icone_da_janela(h: HWND, lado: i32) -> Option<HBITMAP> {
@@ -156,6 +214,10 @@ unsafe fn icone_da_janela(h: HWND, lado: i32) -> Option<HBITMAP> {
     if icone == 0 {
         return None;
     }
+    do_hicon(HICON(icone as *mut _), lado)
+}
+
+unsafe fn do_hicon(icone: HICON, lado: i32) -> Option<HBITMAP> {
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: lado, biHeight: -lado, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() },
         ..Default::default()
@@ -164,7 +226,7 @@ unsafe fn icone_da_janela(h: HWND, lado: i32) -> Option<HBITMAP> {
     let bmp = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
     let dc = CreateCompatibleDC(None);
     let antes = SelectObject(dc, bmp);
-    let feito = DrawIconEx(dc, 0, 0, HICON(icone as *mut _), lado, lado, 0, None, DI_NORMAL).is_ok();
+    let feito = DrawIconEx(dc, 0, 0, icone, lado, lado, 0, None, DI_NORMAL).is_ok();
     let _ = GdiFlush();
     SelectObject(dc, antes);
     let _ = DeleteDC(dc);

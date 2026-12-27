@@ -617,6 +617,10 @@ unsafe fn laco() {
             }
         }
         conferir_fechado(&mut e, &cru);
+        // Sem o lugar do campo: o teclado fica embaixo, e a busca e a primeira fileira à vista.
+        if e.ativo && crate::iniciar::teclado_pedido() {
+            abrir_teclado(&mut e, &cru, None);
+        }
         combo(&mut e, &cru, agora);
         /* SEM CONTROLE (desligou, acabou a bateria) OU SEM VEZ, NADA FICA APERTADO: desligado no
          * meio de um arrasto, o botão do mouse ficava apertado até ele voltar. Também é a nova
@@ -641,6 +645,7 @@ unsafe fn laco() {
         // Depois do `antes`: fechado com um botão (B, View, Menu), nenhum apertado vale mais.
         conferir_fechado(&mut e, &cru);
         e.teclado_antes = teclado_flutuante::aberto();
+        crate::iniciar::teclado_esta(e.teclado_antes);
     }
 }
 
@@ -704,6 +709,10 @@ unsafe fn pode_agir_porque() -> (Option<bool>, &'static str) {
     // é a barra de tarefas, o mouse continua. Em foco, o controle é dela.
     if crate::barra_console::e_barra(frente.0 as usize) {
         return if crate::barra_console::EM_FOCO.load(Ordering::Acquire) { (None, "barra do console em foco") } else { (Some(false), "") };
+    }
+    // O menu Iniciar fica com o controle, menos enquanto o teclado digita na busca dele.
+    if crate::iniciar::e_ele(frente.0 as usize) {
+        return if crate::iniciar::digitando() { (Some(false), "") } else { (None, "menu Iniciar na frente") };
     }
     let mut pid = 0u32;
     GetWindowThreadProcessId(frente, Some(&mut pid));

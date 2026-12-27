@@ -147,14 +147,14 @@ pub fn lado_do_icone(altura: i32) -> i32 {
 
 /// O destaque que escorre: a beirada da frente corre na mola rápida e a de trás na lenta, então
 /// ele estica no caminho e se junta ao chegar, como uma gota.
-struct Gota {
-    visual: ShapeVisual,
+pub struct Gota {
+    pub visual: ShapeVisual,
     p: CompositionPropertySet,
     em: Option<Rect>,
 }
 
 impl Gota {
-    fn nova(gfx: &Gfx, area: (f32, f32), raio: f32, fundo: Color, linha: Color, grossa: f32) -> Result<Gota> {
+    pub fn nova(gfx: &Gfx, area: (f32, f32), raio: f32, fundo: Color, linha: Color, grossa: f32) -> Result<Gota> {
         let c = &gfx.compositor;
         let p = c.CreatePropertySet()?;
         for n in [h!("e"), h!("d"), h!("y"), h!("a")] {
@@ -188,7 +188,7 @@ impl Gota {
         Ok(Gota { visual, p, em: None })
     }
 
-    fn ir(&mut self, r: Rect, m: &Motion) -> Result<()> {
+    pub fn ir(&mut self, r: Rect, m: &Motion) -> Result<()> {
         let antes = self.em.replace(r);
         if antes == Some(r) {
             return Ok(());
@@ -206,7 +206,7 @@ impl Gota {
         Ok(())
     }
 
-    fn sumir(&mut self, m: &Motion) -> Result<()> {
+    pub fn sumir(&mut self, m: &Motion) -> Result<()> {
         if self.em.take().is_some() {
             fade(&self.visual, None, 0., m.popover(), Duration::ZERO)?;
         }
@@ -267,17 +267,17 @@ pub struct Vidro {
 }
 
 #[derive(Default)]
-struct Fontes {
+pub struct Fontes {
     altura: i32,
-    normal: HFONT,
-    pequena: HFONT,
+    pub normal: HFONT,
+    pub pequena: HFONT,
     /// Os sinais do Windows (a memória, o processador), no anel e soltos.
-    sinal: HFONT,
-    sinal_maior: HFONT,
+    pub sinal: HFONT,
+    pub sinal_maior: HFONT,
 }
 
 impl Fontes {
-    unsafe fn acertar(&mut self, altura: i32) {
+    pub unsafe fn acertar(&mut self, altura: i32) {
         if self.altura != altura {
             self.soltar();
             let k = altura as f32 / ALTURA;
@@ -285,7 +285,7 @@ impl Fontes {
             (self.sinal, self.sinal_maior) = (fonte_de_sinais((k * 11.) as i32), fonte_de_sinais((k * 16.) as i32));
         }
     }
-    unsafe fn soltar(&mut self) {
+    pub unsafe fn soltar(&mut self) {
         for f in [&mut self.normal, &mut self.pequena, &mut self.sinal, &mut self.sinal_maior] {
             if !f.is_invalid() {
                 let _ = DeleteObject(std::mem::take(f));
@@ -303,7 +303,7 @@ unsafe fn fonte(altura: i32) -> HFONT {
 const MEMORIA: &str = "\u{EEA0}";
 const PROCESSADOR: &str = "\u{E950}";
 /// A seta em volta: o quick resume, como nos menus.
-const VOLTA: &str = "\u{E72C}";
+pub const VOLTA: &str = "\u{E72C}";
 
 /// A fonte de sinais do Windows 11 ou, sem ela, a do 10: os dois sinais são os mesmos nas duas.
 unsafe fn fonte_de_sinais(altura: i32) -> HFONT {
@@ -362,7 +362,7 @@ fn cabecalho(w: i32, h: i32) -> BITMAPINFO {
     }
 }
 
-fn largura(f: HFONT, s: &str) -> i32 {
+pub fn largura(f: HFONT, s: &str) -> i32 {
     unsafe {
         let dc = CreateCompatibleDC(None);
         let antes = SelectObject(dc, f);
@@ -375,7 +375,12 @@ fn largura(f: HFONT, s: &str) -> i32 {
 }
 
 /// O texto numa linha, no meio da altura, com reticências se não couber em `w`.
-fn escrever(f: HFONT, s: &str, w: i32, h: i32, cor: Color, meio: bool) -> Option<Rc<Bitmap>> {
+pub fn escrever(f: HFONT, s: &str, w: i32, h: i32, cor: Color, meio: bool) -> Option<Rc<Bitmap>> {
+    escrever_assim(f, s, w, h, cor, DT_VCENTER | DT_SINGLELINE | if meio { DT_CENTER } else { DT_LEFT })
+}
+
+/// O texto neste formato do Windows, com reticências no que não couber.
+pub fn escrever_assim(f: HFONT, s: &str, w: i32, h: i32, cor: Color, formato: DRAW_TEXT_FORMAT) -> Option<Rc<Bitmap>> {
     if s.is_empty() || w <= 0 || h <= 0 {
         return None;
     }
@@ -387,7 +392,7 @@ fn escrever(f: HFONT, s: &str, w: i32, h: i32, cor: Color, meio: bool) -> Option
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, COLORREF(0xffffff));
         let mut r = RECT { left: 0, top: 0, right: w, bottom: h };
-        DrawTextW(dc, &mut s.encode_utf16().collect::<Vec<_>>(), &mut r, DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS | if meio { DT_CENTER } else { DT_LEFT });
+        DrawTextW(dc, &mut s.encode_utf16().collect::<Vec<_>>(), &mut r, formato | DT_NOPREFIX | DT_END_ELLIPSIS);
         let _ = GdiFlush();
         // O quanto a letra cobre cada ponto vira a transparência dele.
         let canal = |c: f32, a: f32| (c * a * 255.).round() as u8;
@@ -405,7 +410,7 @@ fn escrever(f: HFONT, s: &str, w: i32, h: i32, cor: Color, meio: bool) -> Option
 }
 
 /// Os pontos de um ícone já lido (ver `barra_icones`).
-fn do_icone(h: isize) -> Option<Rc<Bitmap>> {
+pub fn do_icone(h: isize) -> Option<Rc<Bitmap>> {
     unsafe {
         let origem = HBITMAP(h as *mut _);
         let mut info = BITMAP::default();
@@ -455,7 +460,7 @@ pub fn compositor() -> Option<Rc<Gfx>> {
     })
 }
 
-fn movimento() -> Motion {
+pub fn movimento() -> Motion {
     Motion { reduced: crate::motion::system_prefers_reduced(), ..Motion::default() }
 }
 
