@@ -5082,6 +5082,8 @@ unsafe fn run() -> windows::core::Result<()> {
     // O jogo escolhido na barra (abre pela porta da ficha), e quando a lista dela foi refeita.
     let mut jogo_da_barra:Option<String>=None;
     let mut barra_jogos_em:Option<(Instant,String,usize)>=None;
+    // O "Apps" da troca de aplicativo: a tela de todos os apps abre assim que a barra aparecer.
+    let mut apps_na_area:Option<Instant>=None;
     // Desde quando a frente do Windows é uma janela encoberta (ver `monitors::encoberta`).
     let mut encoberta_desde:Option<Instant>=None;
     // Desde quando a janela apresentada não está à vista, e o último "espere" à sessão.
@@ -5225,7 +5227,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     barra_previa::fechar();
                     if let Some(ancora)=ancora {
                         barra_console::soltar(false);
-                        if !iniciar::abrir(ancora,jogos){mouse_controle::abrir_iniciar(false);}
+                        if !iniciar::abrir(ancora,jogos,false){mouse_controle::abrir_iniciar(false);}
                     } else {
                         // Sem o vidro, o do Windows. A barra larga a frente antes: ele fecha se quem
                         // a tinha a toma de volta.
@@ -5381,6 +5383,17 @@ unsafe fn run() -> windows::core::Result<()> {
                 }
             }
             barra_console::atualizar(tela_console, ui.esconder_barra && livre && !background_test && !console_test, outras);
+            if let Some(desde) = apps_na_area {
+                let tela = tela_console.0 as isize;
+                if livre && barra_console::telas_a_vista().contains(&tela) {
+                    apps_na_area = None;
+                    if let Some(ancora) = barra_console::ancora(tela).filter(|_| !iniciar::aberto()) {
+                        iniciar::abrir(ancora, jogos_do_iniciar(&lib), true);
+                    }
+                } else if desde.elapsed() >= std::time::Duration::from_millis(1500) {
+                    apps_na_area = None;
+                }
+            }
             if !background_test && !console_test {
                 vizinho_smooth::acompanhar(&barra_console::telas_a_vista(), Instant::now(), barra_console::tela_cheia_em);
             }
@@ -8477,7 +8490,11 @@ unsafe fn run() -> windows::core::Result<()> {
                     ui.pc.carregando=ui.pc.resumo.programas.is_empty();ui.pc.mensagem.clear();
                     painel_pc_srv.tarefas();ui.pc.pedido_em=Some(Instant::now());
                 }
-                Action::ListaDeApps=>{ui.pc.carregando=ui.pc.apps.is_empty();painel_pc_srv.apps();}
+                /* OS APPS DA TROCA APARECEM NA ÁREA DE TRABALHO, no vidro da barra (`iniciar`): é lá
+                 * que o app vai abrir. Com um jogo aberto, ou sem a barra do Matrix, a lista
+                 * continua aqui, por cima dele. */
+                Action::ListaDeApps if !(ui.console.page==console_model::Page::Apps&&!ui.console.direto_do_inicio
+                    &&active_game.is_none()&&ui.esconder_barra&&!background_test&&!console_test&&barra_vidro::compositor().is_some())=>{ui.pc.carregando=ui.pc.apps.is_empty();painel_pc_srv.apps();}
                 Action::Encerrar(i)=>{
                     if let Some(p)=ui.pc.resumo.programas.get(i){
                         if p.protegido{ui.pc.mensagem=format!("{} é do Windows ou do Matrix e não pode ser encerrado",p.nome);}
@@ -8508,7 +8525,8 @@ unsafe fn run() -> windows::core::Result<()> {
                     troca.abrir(&mut ui,&mut icon_array,hwnd);
                 }
                 // A área de trabalho: a Tungsten se esconde, como o Minimizar da energia.
-                Action::Desktop=>{
+                Action::Desktop|Action::ListaDeApps=>{
+                    if console_action==Action::ListaDeApps {apps_na_area=Some(Instant::now());barras_em=Instant::now()-std::time::Duration::from_secs(1);}
                     ui.console.open(console_model::Page::Home);ui.screen=layout::Screen::Console;
                     jogo_sem_foco::menu(false);miniaturas.release();
                     resume_auto=false;resume_de_novo=None;DASHBOARD_REQUESTED.with(|v|v.set(false));FOCUS_RETURN.with(|v|v.set(None));

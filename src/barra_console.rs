@@ -1386,14 +1386,19 @@ pub fn marcar_controle() {
     PELO_CONTROLE.set(true);
 }
 
-/// Os botões do controle no menu Iniciar. `fixo`: o que o X faz agora, se faz algo.
-pub fn dicas_do_menu(fixo: Option<&'static str>) -> Vec<Dica> {
+/// Os botões do controle no menu Iniciar. `fixo`: o que o X faz agora, se faz algo. `abas`: em todos
+/// os apps, os ombros trocam de aba e os gatilhos, de letra.
+pub fn dicas_do_menu(fixo: Option<&'static str>, abas: bool) -> Vec<Dica> {
     let xbox = crate::temas::no_xbox();
     let tom = |casa: COLORREF, console: COLORREF| tinta(if xbox { console } else { casa });
     let dica = |botao, rotulo, cor| Dica { botao, rotulo, cor, anel: xbox };
     let mut v = vec![dica("A", "Abrir", tom(cor(60, 170, 60), cor(134, 192, 108)))];
     v.extend(fixo.map(|f| dica("X", f, tom(cor(44, 124, 222), cor(118, 169, 220)))));
     v.extend([dica("Y", "Buscar", tom(cor(206, 160, 30), cor(217, 183, 102))), dica("B", "Voltar", tom(cor(210, 64, 64), cor(223, 122, 114)))]);
+    if abas {
+        let neutra = tom(cor(92, 86, 80), cor(200, 200, 200));
+        v.extend([dica("LB RB", "Aba", neutra), dica("LT RT", "Letra", neutra)]);
+    }
     v
 }
 

@@ -9,6 +9,14 @@
 //! X fixa ou tira, Y busca (o teclado da área de trabalho digita aqui, por `mouse_controle`), B
 //! volta e LB/RB passam a página.
 //!
+//! TODOS OS APPS é o mesmo painel, crescido: os apps por letra, em três abas (LB/RB). Os gatilhos
+//! pulam de letra, e o trilho da direita também. Abre pelo botão do menu ou direto, pelo "Apps" da
+//! troca de aplicativo.
+//!
+//! SÃO DUAS JANELAS, como no Smooth: a `vitrine`, do tamanho do painel grande, só mostra e deixa os
+//! cliques passarem; a outra, sem desenho, fica do tamanho do painel e recebe tudo. Assim ele cresce
+//! sem a imagem tremer, e um clique fora dele chega a quem está embaixo.
+//!
 //! DESLIGAR E REINICIAR pedem o segundo aperto, e dizem quando há jogo no quick resume, que se
 //! perde. Sair do botão desarma.
 //!
@@ -18,7 +26,7 @@
 use crate::barra_console::{Acao, Ancora, Jogo};
 use crate::console_model::PowerAction;
 use crate::iniciar_apps::{self as apps, Entrada, Escolhas};
-use crate::iniciar_vidro::{Celula, Cena, Medidas, Onde, Painel, COLUNAS, MARGEM};
+use crate::iniciar_vidro::{Celula, Cena, Lista, Medidas, Modo, Onde, Painel, COLUNAS};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -35,6 +43,8 @@ const SAIU: u32 = 0x02A3;
 /// De outra thread: a lista de apps foi lida, ou um ícone chegou.
 const CHEGOU_LISTA: u32 = WM_APP + 0x41;
 const CHEGOU_ICONE: u32 = WM_APP + 0x42;
+/// O painel mudou de tamanho e espera os apps.
+const FALTAM_OS_APPS: u32 = WM_APP + 0x43;
 /// Os ícones chegam em rajada: um desenho serve a vários.
 const RELOGIO_DOS_ICONES: usize = 0x5661;
 /// O painel acabou de sumir: hora de soltar tudo.
@@ -51,6 +61,9 @@ static TECLADO_FECHOU: AtomicU64 = AtomicU64::new(0);
 
 struct Menu {
     hwnd: HWND,
+    vitrine: HWND,
+    /// Onde a janela que recebe os cliques está.
+    na_tela: RECT,
     painel: Option<Painel>,
     ancora: Ancora,
     /// Quem estava na frente, para devolver.
@@ -61,9 +74,16 @@ struct Menu {
     jogos: Vec<Jogo>,
     busca: String,
     todos: bool,
+    /// Aberto já em todos os apps: o B fecha em vez de voltar aos fixados.
+    direto: bool,
+    aba: usize,
+    /// Quantos há em cada aba.
+    quantos: [usize; 3],
     grade: Vec<Entrada>,
     recentes: Vec<Entrada>,
-    rolagem: usize,
+    lista: Lista,
+    /// A letra escolhida, e a rolagem em que ela vale: as do fim não chegam ao topo da lista.
+    letra: Option<(usize, usize)>,
     foco: Option<Onde>,
     sobre: Option<Onde>,
     apertou: Option<Onde>,
@@ -132,8 +152,9 @@ pub fn preparar() {
     anotar_abertos();
 }
 
-/// Abre o menu acima da barra; já aberto, fecha. `false`: sem o compositor do Windows não há menu.
-pub fn abrir(ancora: Ancora, jogos: Vec<Jogo>) -> bool {
+/// Abre o menu acima da barra, ou já em todos os apps; se estava aberto, fecha. `false`: sem o
+/// compositor do Windows não há menu.
+pub fn abrir(ancora: Ancora, jogos: Vec<Jogo>, tudo: bool) -> bool {
     if aberto() {
         fechar();
         return true;
@@ -141,10 +162,12 @@ pub fn abrir(ancora: Ancora, jogos: Vec<Jogo>) -> bool {
     let Some(gfx) = crate::barra_vidro::compositor() else { return false };
     unsafe {
         if MENU.with(|m| m.borrow().is_none()) {
-            let Some(hwnd) = criar() else { return false };
+            let Some((hwnd, vitrine)) = criar() else { return false };
             MENU.with(|m| {
                 *m.borrow_mut() = Some(Menu {
                     hwnd,
+                    vitrine,
+                    na_tela: RECT::default(),
                     painel: None,
                     ancora: ancora.clone(),
                     volta: 0,
@@ -153,9 +176,13 @@ pub fn abrir(ancora: Ancora, jogos: Vec<Jogo>) -> bool {
                     jogos: Vec::new(),
                     busca: String::new(),
                     todos: false,
+                    direto: false,
+                    aba: 0,
+                    quantos: [0; 3],
                     grade: Vec::new(),
                     recentes: Vec::new(),
-                    rolagem: 0,
+                    lista: Lista::default(),
+                    letra: None,
                     foco: None,
                     sobre: None,
                     apertou: None,
@@ -173,13 +200,16 @@ pub fn abrir(ancora: Ancora, jogos: Vec<Jogo>) -> bool {
             m.ancora = ancora;
             m.jogos = jogos;
             m.busca.clear();
-            (m.todos, m.rolagem, m.sobre, m.apertou, m.armado, m.ponto) = (false, 0, None, None, None, None);
+            (m.todos, m.direto, m.aba, m.letra) = (tudo, tudo, 0, None);
+            (m.sobre, m.apertou, m.armado, m.ponto) = (None, None, None, None);
+            m.lista = Lista::default();
             m.controle = crate::mouse_controle::controle_em_uso();
             m.listar();
             m.foco = m.controle.then_some(if m.grade.is_empty() { Onde::Busca } else { Onde::Grade(0) });
             let cena = m.cena();
-            let (r, de) = m.lugar(&cena.medidas);
-            m.painel = match Painel::novo(gfx, m.hwnd, &cena, None) {
+            let (r, janela, de) = m.lugar(&cena.medidas);
+            m.na_tela = r;
+            m.painel = match Painel::novo(gfx, m.vitrine, &cena, None) {
                 Ok(p) => Some(p),
                 Err(e) => {
                     eprintln!("iniciar: o painel não montou ({e})");
@@ -190,7 +220,9 @@ pub fn abrir(ancora: Ancora, jogos: Vec<Jogo>) -> bool {
             m.aberto_em = Instant::now();
             ABERTO.store(m.hwnd.0 as usize, Ordering::Release);
             TECLADO.store(0, Ordering::Release);
-            let _ = SetWindowPos(m.hwnd, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            for (h, r) in [(m.vitrine, janela), (m.hwnd, r)] {
+                let _ = SetWindowPos(h, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            }
             m.painel.as_ref().unwrap().entrar(de);
             true
         });
@@ -199,13 +231,15 @@ pub fn abrir(ancora: Ancora, jogos: Vec<Jogo>) -> bool {
         }
     }
     // Fora do empréstimo: o Windows responde a estes chamando a janela.
-    let (h, barra) = com(|m| (m.hwnd, m.ancora.barra)).unwrap_or_default();
+    let (h, vitrine, barra) = com(|m| (m.hwnd, m.vitrine, m.ancora.barra)).unwrap_or_default();
     unsafe {
         if !SetForegroundWindow(h).as_bool() || GetForegroundWindow() != h {
             crate::barra_console::tomar_frente(h);
         }
         // A sombra dele passa por trás da barra.
-        let _ = SetWindowPos(h, HWND(barra as *mut _), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        for h in [vitrine, h] {
+            let _ = SetWindowPos(h, HWND(barra as *mut _), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
     }
     crate::barra_console::repintar_todas();
     apps::reler(|| avisar(CHEGOU_LISTA));
@@ -264,6 +298,7 @@ unsafe fn acabar(h: HWND) {
     }
     let _ = ShowWindow(h, SW_HIDE);
     com(|m| {
+        let _ = ShowWindow(m.vitrine, SW_HIDE);
         m.painel = None;
         m.jogos = Vec::new();
         m.busca.clear();
@@ -330,6 +365,7 @@ pub fn destruir() {
         drop(m.painel);
         unsafe {
             let _ = DestroyWindow(m.hwnd);
+            let _ = DestroyWindow(m.vitrine);
         }
     }
 }
@@ -348,14 +384,36 @@ pub fn chegou_icone() {
     avisar(CHEGOU_ICONE);
 }
 
-unsafe fn criar() -> Option<HWND> {
+/// A janela que recebe os cliques e a que mostra o painel.
+unsafe fn criar() -> Option<(HWND, HWND)> {
+    unsafe extern "system" fn so_mostra(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        if m == WM_ERASEBKGND { LRESULT(1) } else { DefWindowProcW(h, m, wp, lp) }
+    }
     let instancia = GetModuleHandleW(None).ok()?;
     let nome = w!("matrix-iniciar");
+    let nome_da_vitrine = w!("matrix-iniciar-vidro");
     if !CLASSE.get() {
+        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(so_mostra), hInstance: instancia.into(), lpszClassName: nome_da_vitrine, ..Default::default() });
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(procedimento), hInstance: instancia.into(), lpszClassName: nome, hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), ..Default::default() });
         CLASSE.set(true);
     }
-    let h = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW, nome, w!("Iniciar do Matrix"), WS_POPUP, 0, 0, 10, 10, None, None, instancia, None).ok()?;
+    let comum = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
+    let h = CreateWindowExW(comum, nome, w!("Iniciar do Matrix"), WS_POPUP, 0, 0, 10, 10, None, None, instancia, None).ok()?;
+    let Ok(vitrine) = CreateWindowExW(comum | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED, nome_da_vitrine, w!(""), WS_POPUP, 0, 0, 10, 10, None, None, instancia, None) else {
+        let _ = DestroyWindow(h);
+        return None;
+    };
+    let _ = SetLayeredWindowAttributes(vitrine, COLORREF(0), 255, LWA_ALPHA);
+    for h in [h, vitrine] {
+        enfeitar(h);
+    }
+    Some((h, vitrine))
+}
+
+unsafe fn enfeitar(h: HWND) {
+    // Cobre muito da tela, mas não é um programa em tela cheia: sem esta marca o Windows pode calar
+    // as notificações.
+    let _ = SetPropW(h, w!("NonRudeHWND"), HANDLE(1 as _));
     let sim = BOOL(1);
     for a in [DWMWA_USE_HOSTBACKDROPBRUSH, DWMWA_EXCLUDED_FROM_PEEK, DWMWA_USE_IMMERSIVE_DARK_MODE] {
         let _ = DwmSetWindowAttribute(h, a, &sim as *const _ as *const _, 4);
@@ -364,19 +422,24 @@ unsafe fn criar() -> Option<HWND> {
     let _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &canto as *const _ as *const _, 4);
     // Sem a animação de abrir do Windows por cima da nossa.
     let _ = DwmSetWindowAttribute(h, DWMWA_TRANSITIONS_FORCEDISABLED, &sim as *const _ as *const _, 4);
-    Some(h)
 }
 
 /* ---------------- o que ele mostra e o que cada coisa faz ---------------- */
 
 impl Menu {
-    fn em_lista(&self) -> bool {
-        self.todos || !self.busca.trim().is_empty()
+    fn buscando(&self) -> bool {
+        !self.busca.trim().is_empty()
+    }
+
+    /// Nas abas de todos os apps (e não numa busca feita dali).
+    fn nas_abas(&self) -> bool {
+        self.todos && !self.buscando()
     }
 
     fn medidas(&self) -> Medidas {
-        let f = self.ancora.faixa;
-        Medidas::novas(f.bottom - f.top, (f.top - self.ancora.tudo.top) as f32 - self.folga(), self.em_lista())
+        let (f, t) = (self.ancora.faixa, self.ancora.tudo);
+        let modo = if self.todos { Modo::Tudo } else if self.buscando() { Modo::Busca } else { Modo::Fixados };
+        Medidas::novas(f.bottom - f.top, ((t.right - t.left) as f32, (f.top - t.top) as f32 - self.folga()), modo)
     }
 
     /// O vão entre o painel e a barra.
@@ -384,60 +447,115 @@ impl Menu {
         ((self.ancora.faixa.bottom - self.ancora.faixa.top) as f32 / crate::barra_vidro::ALTURA * 8.).round()
     }
 
-    /// O lugar da janela na tela, com a margem da sombra, e o ponto dela de onde o painel nasce.
-    fn lugar(&self, m: &Medidas) -> (RECT, (f32, f32)) {
-        let (a, fora) = (&self.ancora, (MARGEM * m.k).round() as i32);
-        let (w, h) = (m.w as i32, m.h as i32);
-        let x = ((a.tudo.left + a.tudo.right - w) / 2).clamp(a.tudo.left, (a.tudo.right - w).max(a.tudo.left));
-        let y = a.faixa.top - self.folga() as i32 - h;
-        let r = RECT { left: x - fora, top: y - fora, right: x + w + fora, bottom: y + h + fora };
-        (r, ((a.botao - r.left) as f32, (a.faixa.top - r.top) as f32))
+    /// O lugar do painel na tela, o da vitrine e o ponto dela de onde o painel nasce.
+    fn lugar(&self, m: &Medidas) -> (RECT, RECT, (f32, f32)) {
+        let a = &self.ancora;
+        let (jw, jh) = (m.janela.0 as i32, m.janela.1 as i32);
+        let (cx, cy) = (m.canto.0 as i32, m.canto.1 as i32);
+        let x = (a.tudo.left + a.tudo.right - jw) / 2;
+        let y = a.faixa.top - self.folga() as i32 - m.h as i32 - cy;
+        let janela = RECT { left: x, top: y, right: x + jw, bottom: y + jh };
+        let painel = RECT { left: x + cx, top: y + cy, right: x + cx + m.w as i32, bottom: y + cy + m.h as i32 };
+        (painel, janela, ((a.botao - x) as f32, (a.faixa.top - y) as f32))
     }
 
     /// Refaz as listas do que se busca (ou não) agora.
     fn listar(&mut self) {
         let r = apps::retrato();
-        if !self.busca.trim().is_empty() {
-            self.grade = apps::buscar(&self.busca, &r, &self.escolhas, &self.jogos);
-        } else if self.todos {
-            self.grade = apps::todos(&r);
-        } else {
-            let fixados = apps::fixados(&r, &self.escolhas, &crate::janelas_vivas::retrato().fixados);
-            self.recentes = apps::recentes(&r, &self.escolhas, &fixados, &self.jogos, COLUNAS);
-            self.grade = fixados.into_iter().map(Entrada::App).collect();
-            return;
-        }
+        let medidas = self.medidas();
+        let rolagem = self.lista.rolagem;
         self.recentes.clear();
+        if self.nas_abas() {
+            let mut abas = apps::separar(&r, &self.jogos);
+            self.quantos = abas.each_ref().map(Vec::len);
+            self.grade = std::mem::take(&mut abas[self.aba]);
+            let letras: Vec<char> = self.grade.iter().map(|e| apps::letra(e.nome())).collect();
+            self.lista = Lista { abas: abas.len(), aba: self.aba, ..Lista::por_letra(&letras, medidas.colunas) };
+        } else {
+            if self.buscando() {
+                self.grade = apps::buscar(&self.busca, &r, &self.escolhas, &self.jogos);
+            } else {
+                let fixados = apps::fixados(&r, &self.escolhas, &crate::janelas_vivas::retrato().fixados);
+                self.recentes = apps::recentes(&r, &self.escolhas, &fixados, &self.jogos, COLUNAS);
+                self.grade = fixados.into_iter().map(Entrada::App).collect();
+            }
+            self.lista = Lista { recentes: self.recentes.len(), ..Lista::corrida(self.grade.len(), medidas.colunas) };
+        }
+        self.lista.rolagem = rolagem.min(medidas.fim(&self.lista));
+    }
+
+    /// A letra acesa no trilho: a escolhida, a do foco ou a do topo da lista.
+    fn letra_acesa(&self, m: &Medidas) -> Option<usize> {
+        let escolhida = self.letra.filter(|(r, l)| *r == self.lista.rolagem && *l < self.lista.letras.len()).map(|l| l.1);
+        escolhida.or_else(|| {
+            let do_foco = match self.foco {
+                Some(Onde::Grade(i)) if self.controle => Some(self.lista.fileira_de(i)),
+                _ => None,
+            };
+            self.lista.letra_da(do_foco.unwrap_or(m.das_inteiras(&self.lista).0))
+        })
+    }
+
+    /// Leva a lista até a letra `i`.
+    fn ir_para_letra(&mut self, i: usize) {
+        let Some(&(_, f)) = self.lista.letras.get(i) else { return };
+        self.lista.rolagem = f.min(self.medidas().fim(&self.lista));
+        self.letra = Some((self.lista.rolagem, i));
+        self.armado = None;
+        if self.foco.is_some() {
+            self.foco = Some(self.lista.na(f, 0));
+        }
+        self.sobre = self.ponto.and_then(|p| self.em(p));
+        self.repintar();
+    }
+
+    /// Uma letra para a frente ou para trás, com o foco nela.
+    fn passar_letra(&mut self, passo: i32) {
+        let ultima = self.lista.letras.len() as i32 - 1;
+        if ultima >= 0 {
+            let de = self.letra_acesa(&self.medidas()).unwrap_or(0) as i32;
+            self.foco = Some(Onde::Grade(0));
+            self.ir_para_letra((de + passo).clamp(0, ultima) as usize);
+        }
+    }
+
+    fn trocar_aba(&mut self, aba: usize) {
+        self.aba = aba.min(apps::ABAS.len() - 1);
+        self.relistar();
     }
 
     fn cena(&self) -> Cena {
         let medidas = self.medidas();
-        // Maior que o que se vê parado: ele cresce no clique, e a tela pode ter mais pontos.
-        let lado = (medidas.k * 36.).round() as i32;
+        let lado = medidas.icone();
+        // Em todos os apps, quem já está fixado diz.
+        let fixos: HashSet<String> = if self.nas_abas() { apps::fixados(&apps::retrato(), &self.escolhas, &crate::janelas_vivas::retrato().fixados).into_iter().map(|a| a.id).collect() } else { HashSet::new() };
         let celula = |e: &Entrada| Celula {
             chave: e.chave(),
             nome: e.nome().to_string(),
             icone: crate::barra_icones::pegar(&e.icone(), lado).map_or(0, |b| b.0 as isize),
             guardado: matches!(e, Entrada::Jogo(j) if j.guardado),
+            fixado: matches!(e, Entrada::App(a) if fixos.contains(&a.id)),
         };
         // Só os que se veem têm o ícone pedido: rolar pede os seguintes.
-        let vistos = self.rolagem * COLUNAS..(self.rolagem + medidas.linhas) * COLUNAS;
+        let vistos = medidas.a_vista(&self.lista);
         for e in self.grade.iter().skip(vistos.start).take(vistos.len()).chain(&self.recentes) {
             crate::barra_icones::pedir(&e.icone(), &[lado]);
         }
-        let grade = self.grade.iter().enumerate().map(|(i, e)| if vistos.contains(&i) { celula(e) } else { Celula { chave: String::new(), nome: String::new(), icone: 0, guardado: false } }).collect();
-        let busca = !self.busca.trim().is_empty();
+        let grade = self.grade.iter().enumerate().map(|(i, e)| if vistos.contains(&i) { celula(e) } else { Celula { chave: String::new(), nome: String::new(), icone: 0, guardado: false, fixado: false } }).collect();
+        let busca = self.buscando();
         Cena {
+            abas: if self.nas_abas() { apps::ABAS.into_iter().zip(self.quantos).collect() } else { Vec::new() },
+            letra: self.letra_acesa(&medidas),
+            lista: self.lista.clone(),
             medidas,
             cores: self.ancora.cores,
             fechado: self.ancora.fechado,
             busca: self.busca.clone(),
             botao: if busca { "Limpar" } else if self.todos { "Fixados" } else { "Todos os apps" },
-            titulo: if !busca { if self.todos { "Todos os apps".into() } else { "Fixados".into() } } else { match self.grade.len() { 1 => "1 resultado".into(), n => format!("{n} resultados") } },
+            titulo: if !busca { "Fixados".into() } else { match self.grade.len() { 1 => "1 resultado".into(), n => format!("{n} resultados") } },
             grade,
-            rolagem: self.rolagem,
             recentes: self.recentes.iter().map(celula).collect(),
-            vazio: if busca { "Nada com esse nome" } else if apps::retrato().apps.is_empty() { "Lendo os apps…" } else { "Nada fixado. Em Todos os apps, o botão direito (ou o X) fixa." },
+            vazio: if busca { "Nada com esse nome" } else if apps::retrato().apps.is_empty() { "Lendo os apps…" } else if self.todos { "Nada aqui ainda" } else { "Nada fixado. Em Todos os apps, o botão direito (ou o X) fixa." },
             foco: self.foco,
             armado: self.armado.map(|i| (i, aviso(i))),
             dicas: if self.controle { self.dicas() } else { Vec::new() },
@@ -449,7 +567,7 @@ impl Menu {
             Some(Entrada::App(a)) => Some(if self.fixado(&a.id) { "Tirar" } else { "Fixar" }),
             _ => None,
         };
-        crate::barra_console::dicas_do_menu(fixo)
+        crate::barra_console::dicas_do_menu(fixo, self.nas_abas())
     }
 
     fn fixado(&self, id: &str) -> bool {
@@ -469,20 +587,33 @@ impl Menu {
 
     fn repintar(&mut self) {
         let cena = self.cena();
+        let r = self.lugar(&cena.medidas).0;
+        if self.painel.is_some() && self.na_tela != r {
+            // O painel cresceu ou encolheu: os pontos do cursor são outros.
+            self.na_tela = r;
+            (self.ponto, self.sobre, self.apertou) = (None, None, None);
+            unsafe {
+                let _ = SetWindowPos(self.hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_NOZORDER);
+            }
+        }
         if let Some(p) = &mut self.painel {
             p.mostrar(cena);
+            if p.falta() {
+                unsafe {
+                    let _ = PostMessageW(self.hwnd, FALTAM_OS_APPS, WPARAM(0), LPARAM(0));
+                }
+            }
             p.cursor(self.ponto, self.sobre);
         }
     }
 
     /// O que mudou refaz as listas; o foco volta ao começo delas.
     fn relistar(&mut self) {
+        self.lista.rolagem = 0;
         self.listar();
-        self.rolagem = 0;
-        self.armado = None;
-        self.sobre = None;
+        (self.armado, self.sobre, self.letra) = (None, None, None);
         // Digitando, o primeiro é o que o Enter abre.
-        self.foco = if self.grade.is_empty() { (self.controle || self.em_lista()).then_some(Onde::Busca) } else if self.controle || self.em_lista() { Some(Onde::Grade(0)) } else { None };
+        self.foco = (self.controle || self.buscando()).then_some(if !self.grade.is_empty() { Onde::Grade(0) } else if self.nas_abas() { Onde::Aba(self.aba) } else { Onde::Busca });
         self.repintar();
     }
 
@@ -506,8 +637,10 @@ impl Menu {
     fn voltar(&mut self) -> bool {
         if self.armado.take().is_some() {
             self.repintar();
-        } else if !self.busca.is_empty() || self.todos {
+        } else if !self.busca.is_empty() {
             self.busca.clear();
+            self.relistar();
+        } else if self.todos && !self.direto {
             self.todos = false;
             self.relistar();
         } else {
@@ -518,7 +651,7 @@ impl Menu {
 
     fn andar(&mut self, dx: i32, dy: i32) {
         let de = self.foco.unwrap_or(Onde::Busca);
-        self.focar(self.medidas().vizinho(de, dx, dy, self.grade.len(), self.recentes.len()));
+        self.focar(self.medidas().vizinho(de, dx, dy, &self.lista));
     }
 
     fn focar(&mut self, o: Onde) {
@@ -527,8 +660,9 @@ impl Menu {
         }
         self.foco = Some(o);
         if let Onde::Grade(i) = o {
-            self.rolagem = rolar_ate(self.rolagem, i / COLUNAS, self.medidas().linhas);
+            self.lista.rolagem = self.medidas().rolar_ate(&self.lista, self.lista.fileira_de(i));
         }
+        self.letra = None;
         // O cursor parado não disputa com o foco.
         self.sobre = None;
         self.repintar();
@@ -536,13 +670,19 @@ impl Menu {
 
     /// Anda `linhas` na grade, sem passar do fim.
     fn rolar(&mut self, linhas: i32) {
-        let ultima = self.grade.len().div_ceil(COLUNAS).saturating_sub(self.medidas().linhas);
-        let nova = (self.rolagem as i32 + linhas).clamp(0, ultima as i32) as usize;
-        if nova != self.rolagem {
-            self.rolagem = nova;
+        let m = self.medidas();
+        let nova = (self.lista.rolagem as i32 + linhas).clamp(0, m.fim(&self.lista) as i32) as usize;
+        if nova != self.lista.rolagem {
+            self.lista.rolagem = nova;
+            self.letra = None;
             if let Some(Onde::Grade(i)) = self.foco {
-                let cabe = self.medidas().linhas;
-                self.foco = Some(Onde::Grade((i % COLUNAS + (i / COLUNAS).clamp(nova, nova + cabe - 1) * COLUNAS).min(self.grade.len() - 1)));
+                // O foco acompanha, na mesma coluna.
+                let f = self.lista.fileira_de(i);
+                let (de, ate) = m.das_inteiras(&self.lista);
+                let para = f.clamp(de, ate).min(self.lista.fileiras.len() - 1);
+                if para != f {
+                    self.foco = Some(self.lista.na(para, i - self.lista.fileiras[f].de));
+                }
             }
             self.sobre = self.ponto.and_then(|p| self.em(p));
             self.repintar();
@@ -550,16 +690,7 @@ impl Menu {
     }
 
     fn em(&self, (x, y): (f32, f32)) -> Option<Onde> {
-        let m = self.medidas();
-        let fora = (MARGEM * m.k).round();
-        m.em(x - fora, y - fora, self.rolagem, self.grade.len(), self.recentes.len())
-    }
-
-    /// O ponto da janela está no painel (e não na sombra dele)?
-    fn no_painel(&self, (x, y): (f32, f32)) -> bool {
-        let m = self.medidas();
-        let fora = (MARGEM * m.k).round();
-        x >= fora && y >= fora && x < fora + m.w && y < fora + m.h
+        self.medidas().em(x, y, &self.lista)
     }
 
     /// Fixa ou tira o app deste lugar.
@@ -595,6 +726,18 @@ impl Menu {
                 }
                 self.busca.clear();
                 self.relistar();
+                Feito::Nada
+            }
+            Onde::Aba(i) => {
+                self.trocar_aba(i);
+                // Quem veio pelo direcional continua nas abas.
+                if self.controle {
+                    self.focar(o);
+                }
+                Feito::Nada
+            }
+            Onde::Letra(i) => {
+                self.ir_para_letra(i);
                 Feito::Nada
             }
             Onde::Energia(i) if i > 0 && self.armado != Some(i) => {
@@ -649,11 +792,6 @@ fn pedir_teclado() {
     let _ = TECLADO.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire);
 }
 
-/// A primeira linha à vista para `linha` aparecer, mexendo o mínimo.
-fn rolar_ate(rolagem: usize, linha: usize, cabem: usize) -> usize {
-    rolagem.min(linha).max((linha + 1).saturating_sub(cabem))
-}
-
 /* ---------------- o controle ---------------- */
 
 /// Um botão do controle com o menu aberto. Devolve o que o laço deve fazer.
@@ -671,10 +809,16 @@ pub fn entrada(kind: crate::input::Kind) -> Option<Acao> {
                 let (dx, dy) = match d { Direction::Left => (-1, 0), Direction::Right => (1, 0), Direction::Up => (0, -1), Direction::Down => (0, 1) };
                 m.andar(dx, dy);
             }
-            Kind::TabPrev | Kind::TabNext => {
-                let pagina = m.medidas().cabem() as i32;
+            Kind::TabPrev | Kind::TabNext if m.nas_abas() => {
+                let n = apps::ABAS.len();
+                m.trocar_aba((m.aba + if kind == Kind::TabNext { 1 } else { n - 1 }) % n);
+            }
+            Kind::FilterPrev | Kind::FilterNext | Kind::Pagina(_) if m.nas_abas() => m.passar_letra(if matches!(kind, Kind::FilterNext | Kind::Pagina(true)) { 1 } else { -1 }),
+            Kind::TabPrev | Kind::TabNext | Kind::FilterPrev | Kind::FilterNext | Kind::Pagina(_) => {
+                let medidas = m.medidas();
+                let pagina = (medidas.inteiras() * medidas.colunas) as i32;
                 if let (Some(Onde::Grade(i)), false) = (m.foco, m.grade.is_empty()) {
-                    let para = i as i32 + if kind == Kind::TabNext { pagina } else { -pagina };
+                    let para = i as i32 + if matches!(kind, Kind::TabNext | Kind::FilterNext | Kind::Pagina(true)) { pagina } else { -pagina };
                     m.focar(Onde::Grade(para.clamp(0, m.grade.len() as i32 - 1) as usize));
                 }
             }
@@ -754,8 +898,9 @@ unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
                     VK_RIGHT => m.andar(1, 0),
                     VK_UP => m.andar(0, -1),
                     VK_DOWN => m.andar(0, 1),
-                    VK_PRIOR => m.rolar(-(m.medidas().linhas as i32)),
-                    VK_NEXT => m.rolar(m.medidas().linhas as i32),
+                    VK_PRIOR => m.rolar(-(m.medidas().inteiras() as i32)),
+                    VK_NEXT => m.rolar(m.medidas().inteiras() as i32),
+                    VK_HOME | VK_END if !m.grade.is_empty() => m.focar(Onde::Grade(if tecla == VK_END { m.grade.len() - 1 } else { 0 })),
                     VK_TAB => return m.usar(Onde::Botao),
                     VK_RETURN => {
                         // Digitou e apertou Enter: abre o primeiro.
@@ -781,8 +926,15 @@ unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
                 if m.ponto == Some(p) {
                     return;
                 }
-                m.ponto = m.no_painel(p).then_some(p);
+                m.ponto = Some(p);
                 m.sobre = m.em(p);
+                // Arrastar pelo trilho passa por todas as letras.
+                if let (Some(Onde::Letra(_)), Some(Onde::Letra(i))) = (m.apertou, m.sobre) {
+                    if m.apertou != m.sobre {
+                        m.apertou = m.sobre;
+                        m.ir_para_letra(i);
+                    }
+                }
                 if m.apertou.is_some() && m.apertou != m.sobre {
                     m.apertou = None;
                     m.painel.iter_mut().for_each(Painel::soltar);
@@ -814,16 +966,15 @@ unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_LBUTTONDOWN => {
             let p = ponto(lp);
-            let fora = com(|m| {
+            com(|m| {
                 m.apertou = m.em(p);
                 if let (Some(o), Some(painel)) = (m.apertou, &mut m.painel) {
                     painel.apertar(o, Some(p));
                 }
-                !m.no_painel(p)
+                if let Some(Onde::Letra(i)) = m.apertou {
+                    m.ir_para_letra(i);
+                }
             });
-            if fora == Some(true) {
-                fechar();
-            }
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
@@ -871,6 +1022,10 @@ unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
             });
             return LRESULT(0);
         }
+        FALTAM_OS_APPS => {
+            com(Menu::repintar);
+            return LRESULT(0);
+        }
         CHEGOU_ICONE => {
             SetTimer(h, RELOGIO_DOS_ICONES, 16, None);
             return LRESULT(0);
@@ -896,15 +1051,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_lista_rola_o_minimo_para_o_foco_aparecer() {
-        assert_eq!(rolar_ate(0, 0, 2), 0);
-        assert_eq!(rolar_ate(0, 1, 2), 0);
-        assert_eq!(rolar_ate(0, 2, 2), 1);
-        assert_eq!(rolar_ate(5, 3, 2), 3);
-        assert_eq!(rolar_ate(5, 9, 3), 7);
-    }
-
-    #[test]
     fn so_quem_abriu_agora_entra_nos_recentes() {
         let p = |v: &[&str]| v.iter().map(|n| (n.to_string(), String::new())).collect::<Vec<_>>();
         let mut antes = HashSet::new();
@@ -918,6 +1064,8 @@ mod tests {
         let faixa = RECT { left: 0, top: 1020, right: 1920, bottom: 1080 };
         Menu {
             hwnd: HWND::default(),
+            vitrine: HWND::default(),
+            na_tela: RECT::default(),
             painel: None,
             ancora: Ancora { barra: 0, tela: 7, tudo: RECT { left: 0, top: 0, ..faixa }, faixa, botao: 700, cores: crate::barra_console::cores_do_vidro(false), fechado: false, volta: 0 },
             volta: 0,
@@ -926,9 +1074,13 @@ mod tests {
             jogos: vec![Jogo { alvo: "steam://1".into(), nome: "Hytale".into(), guardado: true, ..Default::default() }, Jogo { alvo: "steam://2".into(), nome: "Celeste".into(), ..Default::default() }],
             busca: String::new(),
             todos: false,
+            direto: false,
+            aba: 0,
+            quantos: [0; 3],
             grade: Vec::new(),
             recentes: Vec::new(),
-            rolagem: 0,
+            lista: Lista::default(),
+            letra: None,
             foco: None,
             sobre: None,
             apertou: None,
@@ -974,13 +1126,47 @@ mod tests {
     fn o_painel_fica_no_meio_acima_da_barra() {
         let m = menu();
         let med = m.medidas();
-        let (r, de) = m.lugar(&med);
-        let fora = MARGEM as i32;
+        let (r, janela, de) = m.lugar(&med);
         assert_eq!((r.left + r.right) / 2, 960);
-        assert_eq!(r.bottom - fora, 1020 - 8);
-        assert!(r.top + fora >= 0);
-        assert_eq!(de, ((700 - r.left) as f32, (1020 - r.top) as f32));
-        assert!(m.no_painel((fora as f32 + 1., fora as f32 + 1.)) && !m.no_painel((1., 1.)));
+        assert_eq!((r.bottom, r.right - r.left), (1020 - 8, med.w as i32));
+        assert!(r.top >= 0);
+        assert_eq!(de, ((700 - janela.left) as f32, (1020 - janela.top) as f32));
+        // Crescido, a vitrine não se mexe e o pé do painel também não.
+        let grande = Menu { todos: true, ..menu() };
+        let (g, j, _) = grande.lugar(&grande.medidas());
+        assert_eq!((j, g.bottom, (g.left + g.right) / 2), (janela, r.bottom, 960));
+        assert!(g.top >= 0 && g.top < r.top && g.left < r.left);
+    }
+
+    #[test]
+    fn todos_os_apps_tem_abas_e_letras() {
+        let mut m = menu();
+        let nomes = ["Alfa", "Beta", "Bravo", "Hytale", "Zeta"];
+        m.jogos = (0..80).map(|i| Jogo { alvo: i.to_string(), nome: format!("{} {i:02}", nomes[i / 16]), ..Default::default() }).collect();
+        assert!(matches!(m.usar(Onde::Botao), Feito::Nada) && m.nas_abas());
+        assert_eq!((m.aba, m.foco), (0, Some(Onde::Aba(0))), "sem apps, o foco fica nas abas");
+        m.trocar_aba(1);
+        assert_eq!((m.quantos[1], m.foco), (80, Some(Onde::Grade(0))));
+        assert_eq!(m.lista.letras.iter().map(|l| l.0).collect::<String>(), "ABHZ");
+        // Os gatilhos: letra a letra, sem passar das pontas, e a acesa é a escolhida até no fim da lista.
+        for acesa in [1, 2, 3, 3] {
+            m.passar_letra(1);
+            assert_eq!(m.letra_acesa(&m.medidas()), Some(acesa));
+        }
+        assert!(matches!(m.foco, Some(Onde::Grade(i)) if m.grade[i].nome() == "Zeta 64"));
+        m.andar(-1, 0);
+        assert_eq!(m.letra_acesa(&m.medidas()), Some(2), "andou para o último do H");
+        for _ in 0..5 { m.passar_letra(-1); }
+        assert_eq!((m.lista.rolagem, m.foco), (0, Some(Onde::Grade(0))));
+        // A busca feita dali fica no painel grande, e o B desfaz um passo de cada vez.
+        "zeta".chars().for_each(|c| m.digitar(c));
+        assert_eq!((m.grade.len(), m.medidas().tudo, m.lista.abas), (16, true, 0));
+        assert!(!m.voltar() && m.nas_abas() && m.aba == 1);
+        assert!(!m.voltar() && !m.todos);
+        assert!(m.voltar());
+        // Aberto direto pela troca de aplicativo, ele fecha.
+        (m.todos, m.direto) = (true, true);
+        assert!(m.voltar());
     }
 
     /// O menu de verdade, na barra de verdade e com os apps deste PC, numa área de trabalho separada
@@ -1027,7 +1213,7 @@ mod tests {
             assert_eq!(clicar_na_barra(), [Acao::Iniciar(tela.0 as isize)]);
             let abrir = || {
                 let t = Instant::now();
-                assert!(super::abrir(barra::ancora(tela.0 as isize).unwrap(), vec![guardado.clone()]));
+                assert!(super::abrir(barra::ancora(tela.0 as isize).unwrap(), vec![guardado.clone()], false));
                 t.elapsed().as_secs_f64() * 1e3
             };
             let primeira = abrir();
@@ -1042,8 +1228,8 @@ mod tests {
             // O mouse: o lugar na janela, com a margem.
             let ponto = |o: Onde| com(|m| {
                 let med = m.medidas();
-                let (r, fora) = (med.lugar(o, m.rolagem).unwrap(), (MARGEM * med.k).round());
-                LPARAM((r.cx() + fora) as isize | ((r.cy() + fora) as isize) << 16)
+                let r = med.lugar(o, &m.lista).unwrap();
+                LPARAM(r.cx() as isize | (r.cy() as isize) << 16)
             }).unwrap();
             let clicar = |o: Onde| {
                 let p = ponto(o);
@@ -1055,22 +1241,63 @@ mod tests {
             let escrever = |s: &str| s.encode_utf16().for_each(|c| { SendMessageW(h, WM_CHAR, WPARAM(c as usize), LPARAM(0)); });
             let tecla = |t: VIRTUAL_KEY| { SendMessageW(h, WM_KEYDOWN, WPARAM(t.0 as usize), LPARAM(0)); };
 
-            // Todos os apps, a roda até o fim, e de volta.
+            // Todos os apps: o painel cresce por cima da vitrine, que não se mexe.
+            let onde = |h: HWND| { let mut r = RECT::default(); let _ = GetWindowRect(h, &mut r); r };
+            let vitrine = com(|m| m.vitrine).unwrap();
+            let (pequeno, janela) = (onde(h), onde(vitrine));
+            let t = Instant::now();
             assert!(clicar(Onde::Botao).is_empty());
-            let todos = com(|m| m.grade.len()).unwrap();
-            assert!(todos > fixados);
+            let cresce = t.elapsed().as_secs_f64() * 1e3;
+            let grande = onde(h);
+            assert_eq!((onde(vitrine), grande.bottom), (janela, pequeno.bottom));
+            assert!(grande.left < pequeno.left && grande.top < pequeno.top && grande.top > janela.top && grande.right < janela.right);
+            assert!(IsWindowVisible(vitrine).as_bool() && GetWindowLongW(vitrine, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0 != 0);
+            bombear(1500);
+            let (abas, letras, vistos, icones) = com(|m| {
+                let c = m.cena();
+                let v = m.medidas().a_vista(&m.lista);
+                (c.abas, m.lista.letras.len(), v.len(), c.grade[v].iter().filter(|c| c.icone != 0).count())
+            }).unwrap();
+            eprintln!("todos os apps em {cresce:.1} ms: {abas:?}, {letras} letras, {icones} ícones de {vistos}");
+            assert!(abas[0].1 > fixados && abas[1].1 == 1 && abas[2].1 > 0 && letras > 10 && icones * 10 >= vistos * 9);
+
+            // A roda até o fim, uma letra do trilho, e o arrasto por ele.
             let mut rolar = Vec::new();
-            for _ in 0..todos.div_ceil(COLUNAS) {
+            for _ in 0..com(|m| m.lista.fileiras.len()).unwrap() {
                 let t = Instant::now();
                 SendMessageW(h, WM_MOUSEWHEEL, WPARAM((-120i16 as u16 as usize) << 16), LPARAM(0));
                 rolar.push(t.elapsed().as_secs_f64() * 1e3);
                 bombear(10);
             }
-            assert!(com(|m| (m.rolagem + m.medidas().linhas) * COLUNAS >= m.grade.len()).unwrap(), "a roda chega ao fim");
+            assert!(com(|m| m.lista.rolagem == m.medidas().fim(&m.lista) && m.lista.rolagem > 0).unwrap(), "a roda chega ao fim");
             rolar.sort_by(f64::total_cmp);
-            eprintln!("{todos} apps; uma linha da roda: mediana {:.2} ms, pior {:.2}", rolar[rolar.len() / 2], rolar[rolar.len() - 1]);
+            eprintln!("uma linha da roda: mediana {:.2} ms, pior {:.2}", rolar[rolar.len() / 2], rolar[rolar.len() - 1]);
+            let mut pulos = Vec::new();
+            SendMessageW(h, WM_MOUSEMOVE, WPARAM(0), ponto(Onde::Letra(0)));
+            SendMessageW(h, WM_LBUTTONDOWN, WPARAM(0), ponto(Onde::Letra(0)));
+            assert_eq!(com(|m| m.lista.rolagem).unwrap(), 0);
+            for i in 1..letras {
+                let t = Instant::now();
+                SendMessageW(h, WM_MOUSEMOVE, WPARAM(0), ponto(Onde::Letra(i)));
+                pulos.push(t.elapsed().as_secs_f64() * 1e3);
+                assert_eq!(com(|m| m.cena().letra).unwrap(), Some(i));
+                bombear(10);
+            }
+            SendMessageW(h, WM_LBUTTONUP, WPARAM(0), ponto(Onde::Letra(letras - 1)));
+            pulos.sort_by(f64::total_cmp);
+            eprintln!("pular de letra: mediana {:.2} ms, pior {:.2}", pulos[pulos.len() / 2], pulos[pulos.len() - 1]);
+            assert!(barra::cliques().is_empty() && aberto());
+
+            // As abas, a busca feita dali e os três passos do Esc.
+            assert!(clicar(Onde::Aba(1)).is_empty());
+            assert_eq!(com(|m| (m.aba, m.grade.len(), m.foco)).unwrap(), (1, 1, None));
+            escrever("con");
+            assert!(com(|m| m.grade.len() > 1 && m.medidas().tudo).unwrap() && onde(h) == grande);
             tecla(VK_ESCAPE);
-            assert!(aberto() && com(|m| m.grade.len()).unwrap() == fixados);
+            assert_eq!(com(|m| (m.aba, m.todos)).unwrap(), (1, true));
+            tecla(VK_ESCAPE);
+            assert!(aberto() && com(|m| m.grade.len()).unwrap() == fixados && onde(h) == pequeno);
+            bombear(400);
 
             // A busca, e o Enter no primeiro.
             let mut letras = Vec::new();
@@ -1134,13 +1361,27 @@ mod tests {
             bombear(250);
             assert_eq!(super::entrada(Kind::Accept), Some(Acao::Jogar("steam://1".into())));
 
-            // Fora do painel, fecha; e a barra sai com ele.
+            // Direto em todos os apps, como pela troca de aplicativo: ombros, gatilhos, e o B fecha.
+            bombear(500);
+            assert!(super::abrir(barra::ancora(tela.0 as isize).unwrap(), vec![guardado.clone()], true));
+            assert!(onde(h) == grande);
+            bombear(300);
+            for k in [Kind::TabNext, Kind::TabNext, Kind::FilterNext, Kind::Pagina(true), Kind::FilterPrev] {
+                assert!(super::entrada(k).is_none());
+            }
+            assert_eq!(com(|m| (m.aba, m.cena().letra)).unwrap(), (2, Some(1)));
+            assert!(super::entrada(Kind::Back).is_none() && !aberto());
+
+            // A frente foi para outro lugar: fecha; e a barra sai com ele.
+            bombear(500);
             abrir();
             bombear(300);
-            SendMessageW(h, WM_LBUTTONDOWN, WPARAM(0), LPARAM(3 | 3 << 16));
+            SendMessageW(h, WM_ACTIVATE, WPARAM(WA_INACTIVE as usize), LPARAM(0));
             assert!(!aberto());
+            bombear(500);
+            assert!(!IsWindowVisible(h).as_bool() && !IsWindowVisible(vitrine).as_bool());
             destruir();
-            assert!(!IsWindow(h).as_bool());
+            assert!(!IsWindow(h).as_bool() && !IsWindow(vitrine).as_bool());
             barra::destruir();
         }
     }

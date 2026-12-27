@@ -29,6 +29,8 @@ pub struct App {
     pub nome: String,
     /// O executável por trás do atalho, em minúsculas; vazio nos da Loja.
     pub alvo: String,
+    /// O executável é um dos que vêm na pasta do Windows, menos os que todo mundo usa.
+    pub do_windows: bool,
 }
 
 /// O que o Windows anotou de um programa.
@@ -194,11 +196,42 @@ pub fn recentes(r: &Retrato, e: &Escolhas, fixados: &[App], jogos: &[Jogo], cabe
     v
 }
 
-/// Tudo, em ordem alfabética.
-pub fn todos(r: &Retrato) -> Vec<Entrada> {
-    let mut v: Vec<&App> = r.apps.iter().collect();
-    v.sort_by_cached_key(|a| a.nome.chars().map(crate::smooth::busca::fold).collect::<String>());
-    v.into_iter().cloned().map(Entrada::App).collect()
+/// As abas de todos os apps.
+pub const ABAS: [&str; 3] = ["Apps", "Jogos", "Ferramentas"];
+
+/// A letra sob a qual um nome fica; `#` para os números e o que não é do alfabeto.
+pub fn letra(nome: &str) -> char {
+    nome.chars().find(|c| c.is_alphanumeric()).map(|c| crate::smooth::busca::fold(c).to_ascii_uppercase()).filter(char::is_ascii_uppercase).unwrap_or('#')
+}
+
+/// Só as letras e os números, para "Batman™: Arkham" e "Batman Arkham" serem o mesmo jogo.
+fn essencia(nome: &str) -> String {
+    nome.chars().filter(|c| c.is_alphanumeric()).map(crate::smooth::busca::fold).collect()
+}
+
+/// O que ninguém procura entre os apps: as ferramentas do Windows, os prompts e os manuais.
+fn ferramenta(a: &App) -> bool {
+    const DE_APOIO: [&str; 21] = [
+        "documentation", "documentacao", "manual", "faq", "readme", "leia-me", "release notes", "revision history", "reference", "website", "on the web",
+        "samples", "sample ", "example script", "tutorial", "command prompt", "support center", "tools for ", "module docs", "reset settings", "unload kernel",
+    ];
+    let nome: String = a.nome.chars().map(crate::smooth::busca::fold).collect();
+    a.do_windows || nome.ends_with(" help") || nome.ends_with(" ajuda") || DE_APOIO.iter().any(|p| nome.contains(p))
+}
+
+/// Tudo, em ordem alfabética, nas três abas. Um jogo da biblioteca não se repete entre os apps.
+pub fn separar(r: &Retrato, jogos: &[Jogo]) -> [Vec<Entrada>; 3] {
+    let dos_jogos: std::collections::HashSet<String> = jogos.iter().map(|j| essencia(&j.nome)).collect();
+    let mut v: [Vec<Entrada>; 3] = Default::default();
+    v[1] = jogos.iter().cloned().map(Entrada::Jogo).collect();
+    for a in r.apps.iter().filter(|a| !dos_jogos.contains(&essencia(&a.nome))) {
+        v[if ferramenta(a) { 2 } else { 0 }].push(Entrada::App(a.clone()));
+    }
+    for aba in &mut v {
+        // Os números primeiro, com o que não tem letra.
+        aba.sort_by_cached_key(|e| (letra(e.nome()) != '#', letra(e.nome()), e.nome().chars().map(crate::smooth::busca::fold).collect::<String>()));
+    }
+    v
 }
 
 /// O que a busca acha, do mais provável ao menos. Um jogo da biblioteca que também está no menu
@@ -279,7 +312,7 @@ unsafe fn instalados() -> windows::core::Result<Vec<App>> {
         let (Ok(id), Ok(nome)) = (i.GetDisplayName(SIGDN_PARENTRELATIVEPARSING), i.GetDisplayName(SIGDN_NORMALDISPLAY)) else { continue };
         let i2 = i.cast::<IShellItem2>().ok();
         let ler = |k: &PROPERTYKEY| i2.as_ref().and_then(|i| i.GetString(k).ok()).map(|p| tomar(p)).unwrap_or_default();
-        v.push((App { id: tomar(id), nome: tomar(nome), alvo: ler(&ALVO).to_lowercase() }, !ler(&ARGUMENTOS).is_empty()));
+        v.push((App { id: tomar(id), nome: tomar(nome), alvo: ler(&ALVO).to_lowercase(), do_windows: false }, !ler(&ARGUMENTOS).is_empty()));
     }
     Ok(ficam(v))
 }
@@ -299,6 +332,8 @@ fn ficam(v: Vec<(App, bool)>) -> Vec<App> {
                 || ["uninstall", "desinstalar"].iter().any(|p| nome.starts_with(p)))
         })
         .map(|(mut a, args)| {
+            const COMUNS: [&str; 6] = [r"\explorer.exe", r"\taskmgr.exe", r"\notepad.exe", r"\mspaint.exe", r"\snippingtool.exe", r"\mstsc.exe"];
+            a.do_windows = a.alvo.starts_with(&windows) && !COMUNS.iter().any(|c| a.alvo.ends_with(c));
             if args && (a.alvo.starts_with(&windows) || puros.contains(&a.alvo)) {
                 a.alvo.clear();
             }
@@ -392,7 +427,7 @@ mod tests {
     use super::*;
 
     fn app(id: &str, nome: &str, alvo: &str) -> App {
-        App { id: id.into(), nome: nome.into(), alvo: alvo.into() }
+        App { id: id.into(), nome: nome.into(), alvo: alvo.into(), do_windows: false }
     }
     fn exemplo() -> Retrato {
         Retrato {
@@ -448,7 +483,7 @@ mod tests {
         assert_eq!(nomes(&buscar("cele", &r, &e, &jogos)), ["Celeste"]);
         assert!(matches!(&buscar("disc", &r, &e, &jogos)[..], [Entrada::Jogo(_)]));
         assert!(buscar("  ", &r, &e, &jogos).is_empty());
-        assert_eq!(nomes(&todos(&r)), ["Bloco de Notas", "Calculadora", "Discord", "Firefox", "Steam"]);
+        assert_eq!(nomes(&separar(&r, &[])[0]), ["Bloco de Notas", "Calculadora", "Discord", "Firefox", "Steam"]);
     }
 
     #[test]
@@ -481,6 +516,24 @@ mod tests {
         assert_eq!(v[1].alvo, "", "o atalho com argumentos não é o programa");
     }
 
+    #[test]
+    fn cada_app_na_sua_aba_e_na_sua_letra() {
+        let windows = |nome: &str, alvo: &str| App { do_windows: true, ..app(nome, nome, alvo) };
+        let r = Retrato {
+            apps: vec![
+                app("z", "Zoom", ""), app("e", "Écran", ""), app("3", "3DMark", ""), app("b", "Batman™ Arkham Knight", r"c:\b.exe"),
+                app("g", "Git FAQs (Frequently Asked Questions)", ""), app("r", "Revo Uninstaller", ""), app("rh", "Revo Uninstaller Help", ""), app("d", "Documentação", ""),
+                windows("Registry Editor", r"c:\windows\regedit.exe"), app("ex", "Explorador", r"c:\windows\explorer.exe"),
+            ],
+            uso: vec![],
+        };
+        let [apps, jogos, ferramentas] = separar(&r, &[jogo("Hytale", false), jogo("Batman: Arkham Knight", true)]);
+        assert_eq!(nomes(&apps), ["3DMark", "Écran", "Explorador", "Revo Uninstaller", "Zoom"]);
+        assert_eq!(nomes(&jogos), ["Batman: Arkham Knight", "Hytale"], "o jogo aparece uma vez só");
+        assert_eq!(nomes(&ferramentas), ["Documentação", "Git FAQs (Frequently Asked Questions)", "Registry Editor", "Revo Uninstaller Help"]);
+        assert_eq!(["Écran", "3DMark", "ça", "??NEO", "東方", ""].map(letra), ['E', '#', 'C', 'N', '#', '#']);
+    }
+
     /// Só lê: a lista deste PC, com o tempo. `cargo test … -- --ignored apps_de_verdade --nocapture`
     #[test]
     #[ignore]
@@ -494,6 +547,8 @@ mod tests {
         assert!(apps.len() > 20);
         let r = Retrato { apps, uso };
         let f = fixados(&r, &Escolhas::default(), &crate::barra_console::ler_fixados());
+        let abas = separar(&r, &[]);
+        println!("abas: {:?}\nferramentas: {:?}", abas.each_ref().map(Vec::len), nomes(&abas[2]));
         println!("fixados: {}; recentes: {}", f.len(), recentes(&r, &Escolhas::default(), &f, &[], 6).len());
         assert!(!f.is_empty());
     }
