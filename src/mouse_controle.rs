@@ -1227,6 +1227,17 @@ fn tecla_entrada(v: VIRTUAL_KEY, solta: bool) -> INPUT {
     INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: v, dwFlags: flags, ..Default::default() } } }
 }
 
+/// A tecla Windows, sozinha (o menu Iniciar) ou com o X (o menu do botão direito dele).
+pub fn abrir_iniciar(menu: bool) {
+    unsafe {
+        if menu {
+            tecla(VK_X, Some(VK_LWIN));
+        } else {
+            tecla(VK_LWIN, None);
+        }
+    }
+}
+
 unsafe fn tecla(v: VIRTUAL_KEY, junto: Option<VIRTUAL_KEY>) {
     let mut lista = Vec::with_capacity(4);
     if let Some(j) = junto {

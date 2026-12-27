@@ -1,5 +1,5 @@
-//! A BARRA DE VIDRO: três ilhas soltas acima da borda (o nome, os apps, o relógio), com o que
-//! está atrás borrado ao vivo, e tudo reagindo ao cursor: o ícone cresce, uma gota escorre de
+//! A BARRA DE VIDRO: ilhas soltas acima da borda (o nome; o Iniciar e os apps; a memória, o
+//! processador e o relógio), com o que está atrás borrado ao vivo, e tudo reagindo ao cursor: o ícone cresce, uma gota escorre de
 //! um para o outro, a borda acende onde ele passa, o clique espalha luz e o app aberto pula.
 //!
 //! QUEM MEXE É O WINDOWS. O vidro, as molas e a lente são do Smooth (`smooth::vidro`,
@@ -11,7 +11,7 @@
 //! grande cabem) e deixa todo clique passar; a que ouve o mouse e o controle é a de
 //! `barra_console`, do tamanho da faixa e sem nada pintado. Sem o compositor, `barra_console`
 //! pinta a barra lisa de antes.
-use crate::smooth::cores::Color;
+use crate::smooth::cores::{rgb, Color};
 use crate::smooth::gfx::{Gfx, Layer};
 use crate::smooth::molas::{Motion, Spring};
 use crate::smooth::pecas::{bloom, dip, glide, hop, light, Frame, Lens};
@@ -66,6 +66,19 @@ pub struct Item {
     pub chama: bool,
     /// O número da tela, quando a janela está em outra.
     pub tela: u8,
+    /// O botão Iniciar do Windows: a marca é pintada aqui.
+    pub iniciar: bool,
+}
+
+/// O uso do PC agora: a memória e o processador, de 0 a 1.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Uso {
+    pub memoria: f32,
+    /// Quanto dela está em uso, já escrito, e quanto há.
+    pub usada: String,
+    pub total: String,
+    /// Do mais antigo para o de agora.
+    pub processador: Vec<f32>,
 }
 
 /// Um botão do controle e o que ele faz.
@@ -90,6 +103,7 @@ pub struct Cena {
     pub foco: Option<usize>,
     pub nome: String,
     pub hora: String,
+    pub uso: Option<Uso>,
     /// Da direita para a esquerda; as que não cabem saem.
     pub dicas: Vec<Dica>,
 }
@@ -222,6 +236,8 @@ pub struct Vidro {
     vivos: Vec<Vivo>,
     nome: Option<Letreiro>,
     relogio: Option<Letreiro>,
+    /// A memória e o processador.
+    medidores: Option<[Letreiro; 2]>,
     /// Os que estão indo embora: de onde tirar, e quando.
     saindo: Vec<(ContainerVisual, Visual, Instant)>,
     sobre: Option<usize>,
@@ -234,6 +250,9 @@ struct Fontes {
     altura: i32,
     normal: HFONT,
     pequena: HFONT,
+    /// Os sinais do Windows (a memória, o processador), no anel e soltos.
+    sinal: HFONT,
+    sinal_maior: HFONT,
 }
 
 impl Fontes {
@@ -242,10 +261,11 @@ impl Fontes {
             self.soltar();
             let k = altura as f32 / ALTURA;
             (self.altura, self.normal, self.pequena) = (altura, fonte((k * 15.5) as i32), fonte((k * 12.5) as i32));
+            (self.sinal, self.sinal_maior) = (fonte_de_sinais((k * 11.) as i32), fonte_de_sinais((k * 16.) as i32));
         }
     }
     unsafe fn soltar(&mut self) {
-        for f in [&mut self.normal, &mut self.pequena] {
+        for f in [&mut self.normal, &mut self.pequena, &mut self.sinal, &mut self.sinal_maior] {
             if !f.is_invalid() {
                 let _ = DeleteObject(std::mem::take(f));
             }
@@ -257,6 +277,59 @@ impl Fontes {
 unsafe fn fonte(altura: i32) -> HFONT {
     crate::text::registrar_fontes();
     CreateFontW(-altura.max(8), 0, 0, 0, 500, 0, 0, 0, DEFAULT_CHARSET.0 as u32, OUT_DEFAULT_PRECIS.0 as u32, CLIP_DEFAULT_PRECIS.0 as u32, ANTIALIASED_QUALITY.0 as u32, 0, w!("Tungsten Sans Medium"))
+}
+
+const MEMORIA: &str = "\u{EEA0}";
+const PROCESSADOR: &str = "\u{E950}";
+
+/// A fonte de sinais do Windows 11 ou, sem ela, a do 10: os dois sinais são os mesmos nas duas.
+unsafe fn fonte_de_sinais(altura: i32) -> HFONT {
+    let criar = |nome: PCWSTR| CreateFontW(-altura.max(6), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET.0 as u32, OUT_DEFAULT_PRECIS.0 as u32, CLIP_DEFAULT_PRECIS.0 as u32, ANTIALIASED_QUALITY.0 as u32, 0, nome);
+    let f = criar(w!("Segoe Fluent Icons"));
+    let dc = CreateCompatibleDC(None);
+    let antes = SelectObject(dc, f);
+    let mut nome = [0u16; 32];
+    let n = GetTextFaceW(dc, Some(&mut nome)).max(1) as usize;
+    SelectObject(dc, antes);
+    let _ = DeleteDC(dc);
+    if String::from_utf16_lossy(&nome[..n - 1]) == "Segoe Fluent Icons" {
+        return f;
+    }
+    let _ = DeleteObject(f);
+    criar(w!("Segoe MDL2 Assets"))
+}
+
+/// A cor de um medidor: a do tema, puxando para o vermelho quando está quase no fim.
+fn cor_do_uso(v: f32, acento: Color) -> Color {
+    let cheio = rgb(0xff4d45);
+    if v > 0.92 {
+        cheio
+    } else if v > 0.8 {
+        acento.mix(cheio, 0.5)
+    } else {
+        acento
+    }
+}
+
+fn cento(v: f32) -> String {
+    format!("{}%", (v.clamp(0., 1.) * 100.).round() as i32)
+}
+
+/// O que cabe à direita, do mais completo ao mais curto: (a memória inteira, o gráfico do
+/// processador). `cabe`: o espaço das duas ilhas, com a folga entre elas já fora.
+fn cabem(cabe: f32, memoria: (f32, f32), processador: (f32, f32)) -> Option<(bool, bool)> {
+    [(true, true), (false, true), (false, false)].into_iter().find(|(m, p)| (if *m { memoria.0 } else { memoria.1 }) + (if *p { processador.0 } else { processador.1 }) <= cabe)
+}
+
+/// A marca do Windows: quatro ladrilhos, do azul claro ao escuro.
+fn marca_do_windows(p: &Painter, a: Rect) {
+    let lado = a.w * 0.84;
+    let a = a.center(lado, lado);
+    let (vao, raio) = (lado * 0.075, lado * 0.07);
+    let l = (lado - vao) / 2.;
+    for (x, y, cor) in [(0., 0., 0x74d7ff), (1., 0., 0x47bdfb), (0., 1., 0x35aef5), (1., 1., 0x1791e8)] {
+        p.fill(rect(a.x + x * (l + vao), a.y + y * (l + vao), l, l), raio, rgb(cor));
+    }
 }
 
 fn cabecalho(w: i32, h: i32) -> BITMAPINFO {
@@ -421,6 +494,7 @@ impl Vidro {
                 vivos: Vec::new(),
                 nome: None,
                 relogio: None,
+                medidores: None,
                 saindo: Vec::new(),
                 sobre: None,
                 fontes: Fontes::default(),
@@ -509,6 +583,9 @@ impl Vidro {
         if mudou(&|a| a.itens.len() != cena.itens.len() || a.hora != cena.hora || a.dicas != cena.dicas) {
             self.dizer_hora(cena, k, &m, do_zero)?;
         }
+        if mudou(&|a| a.itens.len() != cena.itens.len() || a.hora != cena.hora || a.dicas != cena.dicas || a.uso != cena.uso) {
+            self.dizer_uso(cena, k, &m, do_zero)?;
+        }
         if mudou(&|a| a.itens != cena.itens || a.foco != cena.foco) {
             self.focar(cena.foco, &m)?;
         }
@@ -549,13 +626,14 @@ impl Vidro {
             self.luz_do_cursor(&g, area, k)?;
             Ok(g)
         };
-        let (nome, relogio, apps) = (ilha(0.)?, ilha(1.)?, ilha(0.5)?);
+        let (nome, relogio, memoria, processador, apps) = (ilha(0.)?, ilha(1.)?, ilha(1.)?, ilha(1.)?, ilha(0.5)?);
         let letreiro = |vidro: Glass| -> Result<Letreiro> {
             let folha = self.gfx.layer()?;
             vidro.content.Children()?.InsertAtTop(&folha.visual)?;
             Ok(Letreiro { vidro, folha })
         };
         let (nome, relogio) = (letreiro(nome)?, letreiro(relogio)?);
+        self.medidores = Some([letreiro(memoria)?, letreiro(processador)?]);
         let branco = Color::WHITE;
         let raio = 14. * k;
         let placa = Gota::nova(&self.gfx, area, raio, branco.alpha(0.13), branco.alpha(0.16), 1.)?;
@@ -641,10 +719,11 @@ impl Vidro {
             };
             if nasceu || v.item.icone != item.icone || v.foto.stale() || v.fora.Size()?.X != i {
                 let img = do_icone(item.icone);
-                let letra = if img.is_none() { escrever(self.fontes.normal, &item.inicial, i as i32, i as i32, cena.cores.texto, true) } else { None };
+                let letra = if img.is_none() && !item.iniciar { escrever(self.fontes.normal, &item.inicial, i as i32, i as i32, cena.cores.texto, true) } else { None };
                 // Mais pontos do que se vê parado: ele cresce debaixo do cursor.
-                v.foto.paint(i, i, if img.is_some() { CRESCE } else { 1. }, |p: &mut Painter| match &img {
+                v.foto.paint(i, i, if img.is_some() || item.iniciar { CRESCE } else { 1. }, |p: &mut Painter| match &img {
                     Some(b) => p.image_fit(b, p.area(), 1.),
+                    None if item.iniciar => marca_do_windows(p, p.area()),
                     None => {
                         p.fill(p.area(), i / 4., Color::WHITE.alpha(0.16));
                         if let Some(l) = &letra {
@@ -842,6 +921,68 @@ impl Vidro {
         l.vidro.move_to(Shape { rect: rect(tela - margem - w - dentro * 2., y, w + dentro * 2., alto), radius: alto / 2. }, mola)
     }
 
+    /// A memória e o processador, à esquerda do relógio. Com os botões do controle à vista o
+    /// lugar é deles, e com muitos apps os medidores encurtam antes de sair.
+    fn dizer_uso(&mut self, cena: &Cena, k: f32, m: &Motion, primeira: bool) -> Result<()> {
+        let u = |v: f32| (v * k).round();
+        let (_, fim, y, alto) = Self::vaga(cena, k);
+        let Some([memoria, processador]) = &self.medidores else { return Ok(()) };
+        let f = &self.fontes;
+        let (ponta, anel, perto, folga, grafico, sinal) = (u(10.), u(24.), u(8.), u(8.), u(52.), u(16.));
+        let numero = largura(f.normal, "100%") as f32 + 1.;
+        let tela = cena.largura as f32;
+        // Onde a ilha do relógio começa.
+        let direita = tela - u(9.) - u(18.) * 2. - (largura(f.normal, &cena.hora) as f32 + 1.) - folga;
+        let uso = cena.uso.as_ref().filter(|_| cena.dicas.is_empty());
+        let curto = ponta + anel + perto + numero + ponta;
+        let em_uso = uso.map_or(0., |u| largura(f.pequena, &u.total).max(largura(f.pequena, &u.usada)) as f32 + 1.);
+        let (inteira, com_grafico) = (curto + perto + em_uso + u(4.), u(14.) * 2. + sinal + perto * 2. + numero + grafico);
+        let escolha = cabem(direita - folga - fim - u(10.), (inteira, curto), (com_grafico, curto));
+        let (Some(uso), Some((toda, grafica))) = (uso, escolha) else {
+            memoria.vidro.hide()?;
+            return processador.vidro.hide();
+        };
+        let (texto, fraco) = (cena.cores.texto, cena.cores.texto.alpha(0.62));
+        let medidor = |p: &Painter, v: f32, qual: &str| {
+            p.ring((ponta + anel / 2., alto / 2.), 11. * k, 2.4 * k, v, cor_do_uso(v, cena.cores.acento), Color::WHITE.alpha(0.16));
+            if let Some(s) = escrever(f.sinal, qual, anel as i32, alto as i32, fraco, true) {
+                p.image_at(&s, ponta, 0.);
+            }
+        };
+        let por = |p: &Painter, fonte: HFONT, s: &str, x: f32, w: f32, cor: Color| {
+            if let Some(t) = escrever(fonte, s, w as i32, alto as i32, cor, false) {
+                p.image_at(&t, x, 0.);
+            }
+        };
+        let agora = uso.processador.last().copied().unwrap_or(0.);
+        let (w_mem, w_cpu) = (if toda { inteira } else { curto }, if grafica { com_grafico } else { curto });
+        memoria.folha.paint(w_mem, alto, 1., |p| {
+            medidor(p, uso.memoria, MEMORIA);
+            let x = ponta + anel + perto;
+            por(p, f.normal, &cento(uso.memoria), x, numero, texto);
+            if toda {
+                por(p, f.pequena, &uso.usada, x + numero + perto, em_uso, fraco);
+            }
+        })?;
+        processador.folha.paint(w_cpu, alto, 1., |p| {
+            if !grafica {
+                medidor(p, agora, PROCESSADOR);
+                return por(p, f.normal, &cento(agora), ponta + anel + perto, numero, texto);
+            }
+            let x = u(14.);
+            por(p, f.sinal_maior, PROCESSADOR, x, sinal, fraco);
+            por(p, f.normal, &cento(agora), x + sinal + perto, numero, texto);
+            p.chart(rect(x + sinal + perto * 2. + numero, u(11.), grafico, alto - u(22.)), &uso.processador, 1.6 * k, cor_do_uso(agora, cena.cores.acento));
+        })?;
+        for (l, w, x) in [(processador, w_cpu, direita - w_cpu), (memoria, w_mem, direita - w_cpu - folga - w_mem)] {
+            l.folha.visual.SetOffset(Vector3 { X: x, Y: y, Z: 0. })?;
+            let mola = m.panel().filter(|_| !primeira && l.vidro.visible());
+            l.vidro.show()?;
+            l.vidro.move_to(Shape { rect: rect(x, y, w, alto), radius: alto / 2. }, mola)?;
+        }
+        Ok(())
+    }
+
     /// O foco do controle: o anel vai até o app, e a lente junto, como se o cursor estivesse ali.
     fn focar(&mut self, foco: Option<usize>, m: &Motion) -> Result<()> {
         let k = self.k();
@@ -969,6 +1110,18 @@ mod tests {
         let p = posicoes(60, 1920, 60);
         assert!(p[0].0 > 0 && p[59].0 + p[59].1 < 1920 && p[0].1 == 31, "{:?}", p[0]);
         assert_eq!(posicoes(2, 3840, 120), [(1824, 96), (1920, 96)]);
+    }
+
+    #[test]
+    fn os_medidores_encurtam_antes_de_sair() {
+        let (mem, cpu) = ((150., 90.), (148., 90.));
+        assert_eq!([300., 298., 297., 238., 237., 180., 179.].map(|c| cabem(c, mem, cpu)), [
+            Some((true, true)), Some((true, true)), Some((false, true)), Some((false, true)), Some((false, false)), Some((false, false)), None,
+        ]);
+        assert_eq!([0., 0.126, 1.2].map(cento), ["0%", "13%", "100%"]);
+        let acento = rgb(0xffa02e);
+        assert_eq!(cor_do_uso(0.8, acento), acento);
+        assert!(cor_do_uso(0.85, acento) != acento && cor_do_uso(0.95, acento) == rgb(0xff4d45));
     }
 
     #[test]

@@ -5177,6 +5177,11 @@ unsafe fn run() -> windows::core::Result<()> {
                 }
                 barra_console::Acao::Fechar(alvo)=>alternar::fechar(alvo),
                 barra_console::Acao::Forcar(alvo)=>alternar::forcar(alvo),
+                acao@(barra_console::Acao::Iniciar|barra_console::Acao::MenuDoIniciar)=>{
+                    // A barra larga a frente antes: o menu fecha se quem a tinha a toma de volta.
+                    barra_console::soltar(true);
+                    mouse_controle::abrir_iniciar(acao==barra_console::Acao::MenuDoIniciar);
+                }
             }
             dirty=true;
         }};

@@ -7,7 +7,8 @@
 //! O QUE TEM: os apps fixados na barra do Windows (os mesmos atalhos, na mesma pasta que o
 //! Explorer usa) e os apps abertos, juntos por programa, como a barra do Windows faz. Um
 //! traço debaixo do ícone diz que o programa está aberto; laranja, que está na frente. À
-//! esquerda, o nome do que está na frente (ou em foco); à direita, o relógio.
+//! esquerda, o nome do que está na frente (ou em foco); à direita, a memória, o processador e o
+//! relógio. O primeiro ícone é o Iniciar do Windows (o botão direito abre o menu do Win+X).
 //!
 //! QUANDO APARECE: sempre no modo livre (o PC usado como PC, com o controle de mouse). Por
 //! cima do jogo, só quando chamada: um toque no botão Xbox/PS.
@@ -84,6 +85,10 @@ pub enum Acao {
     Fechar(usize),
     /// O segundo X: mata o programa.
     Forcar(usize),
+    /// O menu Iniciar.
+    Iniciar,
+    /// O menu do botão direito dele (Win+X).
+    MenuDoIniciar,
 }
 
 const ATALHO_FOCO: i32 = 0x5655;
@@ -118,6 +123,8 @@ pub struct Item {
     pub chama: bool,
     /// O nome do app para o Windows; vazio no programa comum.
     pub aumid: String,
+    /// O botão Iniciar, e não um programa.
+    pub iniciar: bool,
 }
 
 impl Item {
@@ -166,6 +173,10 @@ pub fn juntar(fixados: &[Fixado], janelas: &[crate::alternar::Janela]) -> Vec<It
 }
 
 impl Item {
+    fn botao_iniciar() -> Item {
+        Item { nome: "Iniciar".into(), iniciar: true, ..Default::default() }
+    }
+
     fn mais_recente(&self) -> Option<&(usize, String)> {
         self.janelas.iter().find(|j| j.0 == self.recente).or(self.janelas.first())
     }
@@ -197,6 +208,9 @@ fn assentar(itens: &mut Vec<Item>, antes: &[Item]) {
 /// O que o A faz num item. `frente`: a janela que está na frente agora. Um programa com
 /// várias janelas, já na frente, passa para a próxima dele.
 pub fn acao_de(item: &Item, frente: usize, tela: isize) -> Option<Acao> {
+    if item.iniciar {
+        return Some(Acao::Iniciar);
+    }
     match item.janelas.iter().position(|(h, _)| *h == frente) {
         Some(i) if item.janelas.len() > 1 => Some(Acao::Trazer(item.janelas[(i + 1) % item.janelas.len()].0)),
         _ => match item.mais_recente() {
@@ -382,6 +396,7 @@ impl Barra {
         let mut itens: Vec<crate::barra_vidro::Item> = Vec::with_capacity(self.itens.len());
         for i in &self.itens {
             let mut chave = match &i.atalho {
+                _ if i.iniciar => "iniciar".into(),
                 Some(a) => a.to_string_lossy().into_owned(),
                 None => format!("{}|{}|{}", i.aumid, i.exe, if i.exe.is_empty() { i.janelas.first().map_or(0, |j| j.0) } else { 0 }),
             };
@@ -396,6 +411,7 @@ impl Barra {
                 na_frente: i.janelas.iter().any(|(j, _)| *j == self.frente),
                 chama: i.chama,
                 tela: if self.varias_telas { i.tela } else { 0 },
+                iniciar: i.iniciar,
             });
         }
         let xbox = crate::temas::no_xbox();
@@ -409,6 +425,7 @@ impl Barra {
             foco: self.focada.then_some(self.foco),
             nome: self.nome_a_mostrar(),
             hora: format!("{:02}:{:02}", t / 60, t % 60),
+            uso: MEDIDOR.with(|m| m.borrow().uso()),
             dicas: self.dicas().into_iter().map(|(botao, cor, rotulo)| Dica { botao, rotulo, cor: tinta(cor), anel: xbox }).collect(),
         }
     }
@@ -511,13 +528,13 @@ impl Barra {
         let altura = self.faixa.bottom - self.faixa.top;
         if self.vidro.is_some() {
             // Um tamanho só: quem o faz crescer é o compositor.
-            for i in &self.itens {
+            for i in self.itens.iter().filter(|i| !i.iniciar) {
                 crate::barra_icones::pedir(&i.chave_icone(), &[crate::barra_vidro::lado_do_icone(altura)]);
             }
             return;
         }
         let lados = lados_do_icone(altura);
-        let chaves: Vec<String> = self.itens.iter().map(Item::chave_icone).collect();
+        let chaves: Vec<String> = self.itens.iter().filter(|i| !i.iniciar).map(Item::chave_icone).collect();
         for parte in [&lados[..1], &lados[1..]] {
             for c in &chaves {
                 crate::barra_icones::pedir(c, parte);
@@ -850,6 +867,7 @@ pub fn atualizar(console: HMONITOR, passiva: bool, outras: bool) {
             .filter_map(|j| telas.iter().position(|t| t.alca == j.tela).map(|i| (j.hwnd, i as u8 + 1)))
             .collect();
         let minuto = agora_minuto();
+        let mediu = MEDIDOR.with(|m| m.borrow_mut().ler(Instant::now()));
         BARRAS.with(|todas| {
             let mut todas = todas.borrow_mut();
             for b in todas.iter_mut() {
@@ -903,6 +921,7 @@ pub fn atualizar(console: HMONITOR, passiva: bool, outras: bool) {
                 };
                 assentar(&mut itens, &b.itens);
                 marcar_telas(&mut itens, numero, &onde);
+                itens.insert(0, Item::botao_iniciar());
                 for i in &mut itens {
                     i.chama = i.janelas.iter().any(|(h, _)| chamando.contains(h));
                 }
@@ -950,7 +969,7 @@ pub fn atualizar(console: HMONITOR, passiva: bool, outras: bool) {
                     mudou = true;
                 }
                 b.acertar_previa();
-                if mudou || minuto != b.minuto {
+                if mudou || minuto != b.minuto || mediu && b.vidro.is_some() {
                     b.minuto = minuto;
                     b.repintar();
                 }
@@ -1011,6 +1030,63 @@ fn fechando(h: usize, agora: Instant) -> Option<bool> {
     let (qual, quando) = FECHANDO.get()?;
     let passou = agora.duration_since(quando);
     (qual == h && passou < Duration::from_secs(15)).then_some(passou >= Duration::from_millis(800))
+}
+
+/// A memória e o processador do PC, lidos só com a barra à vista: a cada 2 s, como no Smooth.
+#[derive(Default)]
+struct Medidor {
+    lido: Option<Instant>,
+    /// (ocioso, total) da última leitura: o uso é a diferença entre duas.
+    tempos: (u64, u64),
+    processador: std::collections::VecDeque<f32>,
+    /// (em uso, total), em bytes.
+    memoria: (u64, u64),
+}
+
+/// Quantas leituras o gráfico mostra.
+const LEITURAS: usize = 30;
+
+impl Medidor {
+    /// Hora de ler de novo? Diz se há novidade.
+    fn ler(&mut self, agora: Instant) -> bool {
+        // As duas primeiras são logo, para o número não demorar.
+        let espera = Duration::from_millis(if self.processador.is_empty() { 250 } else { 2000 });
+        if self.lido.is_some_and(|t| agora.duration_since(t) < espera) {
+            return false;
+        }
+        self.lido = Some(agora);
+        let Some(tempos) = crate::processos::sistema() else { return false };
+        self.anotar(tempos, crate::processos::memoria_total())
+    }
+
+    fn anotar(&mut self, tempos: (u64, u64), memoria: (u64, u64)) -> bool {
+        self.memoria = memoria;
+        let antes = std::mem::replace(&mut self.tempos, tempos);
+        let (parado, total) = (tempos.0.saturating_sub(antes.0), tempos.1.saturating_sub(antes.1));
+        if antes.1 == 0 || total == 0 {
+            return false;
+        }
+        self.processador.push_back((1. - parado as f32 / total as f32).clamp(0., 1.));
+        if self.processador.len() > LEITURAS {
+            self.processador.pop_front();
+        }
+        true
+    }
+
+    fn uso(&self) -> Option<crate::barra_vidro::Uso> {
+        let (usada, total) = self.memoria;
+        if self.processador.is_empty() || total == 0 {
+            return None;
+        }
+        let gb = |b: u64| format!("{:.1} GB", b as f64 / (1u64 << 30) as f64).replace('.', ",");
+        let mut processador = vec![0.; LEITURAS - self.processador.len()];
+        processador.extend(&self.processador);
+        Some(crate::barra_vidro::Uso { memoria: usada as f32 / total as f32, usada: gb(usada), total: gb(total), processador })
+    }
+}
+
+thread_local! {
+    static MEDIDOR: RefCell<Medidor> = RefCell::default();
 }
 
 /// O mesmo programa na lista nova: pela janela, ou pelo atalho de um fixado.
@@ -1125,8 +1201,8 @@ pub fn focar(console: HMONITOR, outras: bool) {
         });
         atualizar(console, passiva, outras);
         com_foco(|b| {
-            // O foco começa no programa da frente, ou no primeiro.
-            b.foco = b.itens.iter().position(|i| i.janelas.iter().any(|(h, _)| *h == b.frente)).unwrap_or(0);
+            // O foco começa no programa da frente, ou no primeiro (depois do Iniciar).
+            b.foco = b.itens.iter().position(|i| i.janelas.iter().any(|(h, _)| *h == b.frente)).unwrap_or(1).min(b.itens.len().saturating_sub(1));
             b.repintar();
             tomar_frente(b.hwnd);
             b.previa_do_foco();
@@ -1153,7 +1229,7 @@ unsafe fn outra_barra(passo: i32) {
         b.pedido_em = Some(Instant::now());
         b.anterior = anterior;
         b.frente = frente;
-        b.foco = b.itens.iter().position(|i| i.janelas.iter().any(|(h, _)| *h == frente)).unwrap_or(0);
+        b.foco = b.itens.iter().position(|i| i.janelas.iter().any(|(h, _)| *h == frente)).unwrap_or(1).min(b.itens.len().saturating_sub(1));
         b.repintar();
         // A frente já é nossa (a outra barra): o pedido direto basta; senão, o atalho.
         if !SetForegroundWindow(b.hwnd).as_bool() {
@@ -1344,6 +1420,7 @@ pub fn pedir_acao(a: Acao) {
 fn acao_do_mouse(item: &Item, frente: usize, tela: isize, botao: u32) -> Option<Acao> {
     let janela = janela_a_arrumar(item, frente);
     match botao {
+        WM_RBUTTONUP if item.iniciar => Some(Acao::MenuDoIniciar),
         WM_RBUTTONUP => {
             if let Some(h) = janela {
                 crate::encaixe::adiante(h);
@@ -1473,7 +1550,7 @@ unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
             });
             if let Some(a) = acao {
                 // Quem abre ou vem para a frente dá um pulo; quem vai embora, não.
-                if matches!(a, Acao::Trazer(_) | Acao::Abrir { .. }) {
+                if matches!(a, Acao::Trazer(_) | Acao::Abrir { .. } | Acao::Iniciar) {
                     BARRAS.with(|b| {
                         let Ok(mut b) = b.try_borrow_mut() else { return };
                         let Some(b) = b.iter_mut().find(|b| b.hwnd == h) else { return };
@@ -1713,7 +1790,13 @@ unsafe fn pintar(dc: HDC, b: &mut Barra) {
         }
         let chave = item.chave_icone();
         let (ix, iy) = (x + (lado - lado_icone) / 2, (h - lado_icone) / 2 - h / 20);
-        if !desenhar_icone(mem, &chave, ix, iy, lado_icone) {
+        if item.iniciar {
+            // A marca do Windows: quatro ladrilhos.
+            let (vao, l) = ((lado_icone / 14).max(2), lado_icone * 3 / 7);
+            for (dx, dy) in [(0, 0), (l + vao, 0), (0, l + vao), (l + vao, l + vao)] {
+                caixa(mem, RECT { left: ix + dx, top: iy + dy, right: ix + dx + l, bottom: iy + dy + l }, l / 6, cor(71, 189, 251));
+            }
+        } else if !desenhar_icone(mem, &chave, ix, iy, lado_icone) {
             // Sem ícone (ou antes de ele chegar): a inicial do nome num quadrado.
             let r = RECT { left: ix, top: iy, right: ix + lado_icone, bottom: iy + lado_icone };
             caixa(mem, r, raio(lado_icone), tom(cor(70, 66, 62), cor(76, 76, 76)));
@@ -1825,6 +1908,35 @@ mod tests {
         let itens = juntar(&[fixo("ff.lnk", "ff.exe", "F")], &[loja(1, "ff.exe", "308046B0"), loja(2, "ff.exe", "")]);
         assert_eq!((itens.len(), itens[0].janelas.len()), (1, 2));
         assert_eq!(juntar(&[], &[janela(77, "", "Sem dono")])[0].chave_icone(), "janela:77");
+    }
+
+    #[test]
+    fn o_iniciar_nao_e_um_programa() {
+        let i = Item::botao_iniciar();
+        assert_eq!(acao_de(&i, 0, 7), Some(Acao::Iniciar));
+        assert_eq!([WM_LBUTTONUP, WM_RBUTTONUP, WM_MBUTTONUP].map(|b| acao_do_mouse(&i, 0, 7, b)), [Some(Acao::Iniciar), Some(Acao::MenuDoIniciar), None]);
+        assert_eq!(janela_a_arrumar(&i, 5), None);
+    }
+
+    #[test]
+    fn o_uso_sai_da_diferenca_entre_duas_leituras() {
+        let g = 1u64 << 30;
+        let mut m = Medidor::default();
+        assert!(!m.anotar((100, 1000), (8 * g, 32 * g)) && m.uso().is_none(), "uma leitura só não diz nada");
+        assert!(m.anotar((175, 1100), (8 * g + g / 2, 32 * g)));
+        let u = m.uso().unwrap();
+        assert_eq!((u.processador.len(), u.processador[LEITURAS - 1], u.usada.as_str(), u.total.as_str()), (LEITURAS, 0.25, "8,5 GB", "32,0 GB"));
+        assert!(!m.anotar((175, 1100), (0, 0)), "o relógio não andou");
+        for i in 0..100 {
+            m.anotar((175, 1200 + i), (g, 32 * g));
+        }
+        assert_eq!(m.uso().unwrap().processador, vec![1.; LEITURAS]);
+        // De verdade: a segunda leitura já traz o número, e antes da hora não lê.
+        let (mut m, t) = (Medidor::default(), Instant::now());
+        assert!(!m.ler(t) && !m.ler(t + Duration::from_millis(100)));
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(m.ler(t + Duration::from_millis(250)) && !m.ler(t + Duration::from_millis(2000)));
+        assert!(m.uso().is_some_and(|u| u.memoria > 0. && u.memoria < 1.));
     }
 
     #[test]
