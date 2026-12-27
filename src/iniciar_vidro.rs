@@ -254,6 +254,13 @@ impl Medidas {
         (de, (((s + self.grade.h) / self.linha).floor() as usize).saturating_sub(1).max(de))
     }
 
+    /// As fileiras que se veem, mesmo que só um pedaço.
+    fn fileiras_vistas(&self, l: &Lista) -> std::ops::Range<usize> {
+        let s = self.subiu(l);
+        let ate = (((s + self.grade.h) / self.linha).ceil() as usize).min(l.fileiras.len());
+        ((s / self.linha).floor() as usize).min(ate)..ate
+    }
+
     /// As fileiras que se veem, com uma de sobra de cada lado para a rolagem não mostrar um vazio.
     fn fileiras_a_vista(&self, l: &Lista) -> std::ops::Range<usize> {
         let s = self.subiu(l);
@@ -410,7 +417,10 @@ struct Casa {
     raiz: ContainerVisual,
     topo: Layer,
     titulos: Layer,
+    recentes: Layer,
     trilho: Layer,
+    /// A letra acesa, por cima da apagada.
+    acesa: Layer,
     rodape: Layer,
     /// A janela da lista, que corta o que passa dela, e a lista, que corre por dentro.
     corte: ContainerVisual,
@@ -431,12 +441,38 @@ impl Casa {
         corte.SetClip(&c.CreateInsetClip()?)?;
         corte.Children()?.InsertAtTop(&lista)?;
         raiz.Children()?.InsertAtTop(&corte)?;
-        let v = Casa { raiz, topo: gfx.layer()?, titulos: gfx.layer()?, trilho: gfx.layer()?, rodape: gfx.layer()?, corte, lista, subiu: 0., vivas: Vec::new(), livres: Default::default() };
-        for l in [&v.topo, &v.titulos, &v.trilho, &v.rodape] {
+        let v = Casa { raiz, topo: gfx.layer()?, titulos: gfx.layer()?, recentes: gfx.layer()?, trilho: gfx.layer()?, acesa: gfx.layer()?, rodape: gfx.layer()?, corte, lista, subiu: 0., vivas: Vec::new(), livres: Default::default() };
+        for l in [&v.topo, &v.titulos, &v.recentes, &v.trilho, &v.acesa, &v.rodape] {
             v.raiz.Children()?.InsertAtTop(&l.visual)?;
         }
         Ok(v)
     }
+}
+
+/// O que ficou para a mensagem seguinte (ver `Painel::falta`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Falta {
+    #[default]
+    Nada,
+    /// O painel já está se mexendo, e os apps ainda não foram desenhados.
+    Apps,
+    /// A letra digitada já está na busca, e o que ela achou vem a seguir.
+    Achados,
+    /// As fileiras de sobra, que ainda não se veem.
+    Sobra,
+}
+
+/// A casa de todos os apps, montada com o menu parado, antes de alguém pedir.
+struct Pronta {
+    cena: Cena,
+    casa: Casa,
+    passo: usize,
+}
+
+thread_local! {
+    /// Ficam de uma abertura para a outra: a primeira vez de cada letra de uma fonte nova custa dez
+    /// vezes as seguintes.
+    static FONTES: std::cell::Cell<Fontes> = Default::default();
 }
 
 pub struct Painel {
@@ -453,8 +489,8 @@ pub struct Painel {
     aceso: bool,
     fontes: Fontes,
     cena: Option<Cena>,
-    /// O painel já está crescendo, e os apps ainda não foram desenhados (ver `falta`).
-    falta: bool,
+    falta: Falta,
+    pronta: Option<Pronta>,
 }
 
 fn forma(m: &Medidas) -> Shape {
@@ -505,9 +541,9 @@ impl Painel {
         dentro.InsertAtTop(&anel.visual)?;
         let casa = Casa::nova(&gfx, m)?;
         dentro.InsertAtTop(&casa.raiz)?;
-        let mut fontes = Fontes::default();
+        let mut fontes = FONTES.take();
         unsafe { fontes.acertar((k * ALTURA).round() as i32) };
-        Ok(Painel { gfx, _alvo: alvo, vidro, luz, gota, anel, casa, saindo: Vec::new(), sobre: None, aceso: false, fontes, cena: None, falta: false })
+        Ok(Painel { gfx, _alvo: alvo, vidro, luz, gota, anel, casa, saindo: Vec::new(), sobre: None, aceso: false, fontes, cena: None, falta: Falta::Nada, pronta: None })
     }
 
     /// Um clarão que anda com o cursor, e a borda acesa perto dele: como na barra.
@@ -564,10 +600,11 @@ impl Painel {
         let refez = self.gfx.recover();
         if refez {
             self.cena = None;
+            self.pronta = None;
             self.casa.vivas.iter_mut().for_each(|v| v.celula.icone = -1);
         }
         self.recolher();
-        if self.cena.as_ref() == Some(&cena) && !self.falta {
+        if self.cena.as_ref() == Some(&cena) && self.falta == Falta::Nada {
             return;
         }
         if let Err(e) = self.refazer(&cena) {
@@ -576,10 +613,41 @@ impl Painel {
         self.cena = Some(cena);
     }
 
-    /// Mudar de tamanho começa na hora, só com o que está em volta da grade: desenhar os apps de uma
-    /// vez atrasaria o começo do movimento. Com `true`, `mostrar` tem de ser chamado de novo já.
+    /// O movimento começa na hora: abrir, mudar de tamanho e digitar, só com o que está em volta da
+    /// grade, e rolar, só com o que se vê. Com `true`, `mostrar` tem de ser chamado de novo já.
     pub fn falta(&self) -> bool {
-        self.falta
+        self.falta != Falta::Nada
+    }
+
+    /// Monta um pedaço da casa de todos os apps, para o botão só ter de mostrá-la. `true`: falta mais.
+    pub fn adiantar(&mut self, cena: impl FnOnce() -> Cena) -> bool {
+        let feito: Result<Pronta> = self.pronta.take().map_or_else(
+            || {
+                let cena = cena();
+                Ok(Pronta { casa: Casa::nova(&self.gfx, &cena.medidas)?, cena, passo: 0 })
+            },
+            Ok,
+        );
+        let Ok(mut p) = feito else { return false };
+        let mais = self.montar(&mut p);
+        self.pronta = mais.is_ok().then_some(p);
+        mais.unwrap_or(false)
+    }
+
+    fn montar(&mut self, p: &mut Pronta) -> Result<bool> {
+        std::mem::swap(&mut self.casa, &mut p.casa);
+        let feito = match p.passo {
+            0 => self.pintar_topo(&p.cena),
+            1 => self.pintar_titulos(&p.cena),
+            2 => self.pintar_trilho(&p.cena),
+            3 => self.acender_letra(&p.cena),
+            4 => self.pintar_rodape(&p.cena),
+            _ => Ok(()),
+        };
+        std::mem::swap(&mut self.casa, &mut p.casa);
+        feito?;
+        p.passo += 1;
+        Ok(p.passo < 5)
     }
 
     fn recolher(&mut self) {
@@ -599,10 +667,14 @@ impl Painel {
         let m = movimento();
         let mut antes = self.cena.take();
         let faltava = std::mem::take(&mut self.falta);
-        if antes.as_ref().is_some_and(|a| a.medidas.tudo != cena.medidas.tudo) {
-            antes = None;
-            self.mudar_de_casa(cena, &m)?;
-            self.falta = true;
+        let parada = antes.as_ref() == Some(cena);
+        if antes.is_none() {
+            self.falta = Falta::Apps;
+        } else if antes.as_ref().is_some_and(|a| a.medidas.tudo != cena.medidas.tudo) {
+            antes = self.mudar_de_casa(cena, &m)?;
+            self.falta = Falta::Apps;
+        } else if antes.as_ref().is_some_and(|a| a.busca != cena.busca) && faltava != Falta::Apps {
+            self.falta = Falta::Achados;
         }
         let mudou = |f: &dyn Fn(&Cena) -> bool| antes.as_ref().is_none_or(f);
         if mudou(&|a| (&a.busca, a.botao) != (&cena.busca, cena.botao)) {
@@ -611,19 +683,30 @@ impl Painel {
         if mudou(&|a| (&a.titulo, &a.abas, a.lista.aba, &a.medidas, a.vazio, a.recentes.is_empty(), a.grade.is_empty()) != (&cena.titulo, &cena.abas, cena.lista.aba, &cena.medidas, cena.vazio, cena.recentes.is_empty(), cena.grade.is_empty())) {
             self.pintar_titulos(cena)?;
         }
-        if mudou(&|a| (&a.lista.letras, a.letra) != (&cena.lista.letras, cena.letra)) {
+        if mudou(&|a| (&a.medidas, a.recentes.is_empty()) != (&cena.medidas, cena.recentes.is_empty())) {
+            self.pintar_recentes(cena)?;
+        }
+        let outras = mudou(&|a| a.lista.letras != cena.lista.letras);
+        if outras {
             self.pintar_trilho(cena)?;
+        }
+        if outras || mudou(&|a| a.letra != cena.letra) {
+            self.acender_letra(cena)?;
         }
         if mudou(&|a| (&a.armado, &a.dicas) != (&cena.armado, &cena.dicas)) {
             self.pintar_rodape(cena)?;
         }
-        if self.falta {
+        if self.falta != Falta::Nada {
             return Ok(());
         }
-        if faltava || mudou(&|a| (&a.grade, &a.recentes, &a.lista, &a.medidas) != (&cena.grade, &cena.recentes, &cena.lista, &cena.medidas)) {
-            self.celulas(cena, &m, faltava || antes.is_none())?;
+        let (dos_apps, da_sobra) = (faltava == Falta::Apps, faltava == Falta::Sobra);
+        let tudo = dos_apps || faltava == Falta::Achados;
+        if tudo || da_sobra && parada || mudou(&|a| (&a.grade, &a.recentes, &a.lista, &a.medidas) != (&cena.grade, &cena.recentes, &cena.lista, &cena.medidas)) {
+            self.celulas(cena, &m, dos_apps, da_sobra && parada)?;
+        } else if da_sobra {
+            self.falta = Falta::Sobra;
         }
-        if faltava || mudou(&|a| (a.foco, &a.lista, &a.medidas) != (cena.foco, &cena.lista, &cena.medidas)) {
+        if tudo || mudou(&|a| (a.foco, &a.lista, &a.medidas) != (cena.foco, &cena.lista, &cena.medidas)) {
             match cena.foco.and_then(|f| Some(self.destaque(cena, f, cena.medidas.lugar(f, &cena.lista)?))) {
                 Some(r) => self.anel.ir(r, &m)?,
                 None => self.anel.sumir(&m)?,
@@ -632,8 +715,15 @@ impl Painel {
         Ok(())
     }
 
-    fn mudar_de_casa(&mut self, cena: &Cena, m: &Motion) -> Result<()> {
-        let nova = Casa::nova(&self.gfx, &cena.medidas)?;
+    /// Devolve o que a casa nova já mostra, se ela estava pronta.
+    fn mudar_de_casa(&mut self, cena: &Cena, m: &Motion) -> Result<Option<Cena>> {
+        let (nova, mostra) = match self.pronta.take().filter(|p| (&p.cena.medidas, &p.cena.cores) == (&cena.medidas, &cena.cores)) {
+            Some(mut p) => {
+                while self.montar(&mut p)? {}
+                (p.casa, Some(p.cena))
+            }
+            None => (Casa::nova(&self.gfx, &cena.medidas)?, None),
+        };
         self.vidro.content.Children()?.InsertAtTop(&nova.raiz)?;
         let velha = std::mem::replace(&mut self.casa, nova);
         let t = m.content_out();
@@ -643,7 +733,8 @@ impl Painel {
         self.anel.sumir(m)?;
         self.sobre = None;
         fade(&self.casa.raiz, Some(0.), 1., m.content_in(), t / 2)?;
-        self.vidro.move_to(forma(&cena.medidas), if cena.medidas.tudo { m.panel() } else { m.retreat() })
+        self.vidro.move_to(forma(&cena.medidas), if cena.medidas.tudo { m.panel() } else { m.retreat() })?;
+        Ok(mostra)
     }
 
     /// O destaque em volta de `o`, já nos pontos da janela.
@@ -704,16 +795,30 @@ impl Painel {
             return self.pintar_abas(cena);
         }
         let titulo = escrever(f.pequena, &cena.titulo, m.titulo.w as i32, m.titulo.h as i32, fraco, false);
-        let recentes = (!cena.recentes.is_empty()).then(|| escrever(f.pequena, "Recentes", m.titulo_recentes.w as i32, m.titulo_recentes.h as i32, fraco, false)).flatten();
         let vazio = cena.grade.is_empty().then(|| escrever(f.normal, cena.vazio, m.grade.w as i32, m.grade.h as i32, fraco, true)).flatten();
-        self.casa.titulos.paint(m.w, m.rodape.y - topo, 1., |p: &mut Painter| {
-            for (t, r) in [(&titulo, m.titulo), (&recentes, m.titulo_recentes), (&vazio, m.grade)] {
+        self.casa.titulos.paint(m.w, if vazio.is_some() { m.grade.bottom() - topo } else { m.titulo.h }, 1., |p: &mut Painter| {
+            for (t, r) in [(&titulo, m.titulo), (&vazio, m.grade)] {
                 if let Some(t) = t {
                     p.image_at(t, r.x, r.y - topo);
                 }
             }
         })?;
         self.casa.titulos.visual.SetOffset(Vector3 { X: 0., Y: topo, Z: 0. })
+    }
+
+    fn pintar_recentes(&self, cena: &Cena) -> Result<()> {
+        let (r, folha) = (cena.medidas.titulo_recentes, &self.casa.recentes);
+        folha.visual.SetIsVisible(!cena.recentes.is_empty())?;
+        if cena.recentes.is_empty() {
+            return Ok(());
+        }
+        let t = escrever(self.fontes.pequena, "Recentes", r.w as i32, r.h as i32, cena.cores.texto.alpha(0.66), false);
+        folha.paint(r.w, r.h, 1., |p: &mut Painter| {
+            if let Some(t) = &t {
+                p.image_at(t, 0., 0.);
+            }
+        })?;
+        folha.visual.SetOffset(Vector3 { X: r.x, Y: r.y, Z: 0. })
     }
 
     /// As abas de todos os apps, cada uma com quantos há nela.
@@ -752,7 +857,7 @@ impl Painel {
         self.casa.titulos.visual.SetOffset(Vector3 { X: 0., Y: topo, Z: 0. })
     }
 
-    /// Todas as letras que há, à direita, com a de agora acesa.
+    /// Todas as letras que há, à direita. A de agora se acende por cima (`acender_letra`).
     fn pintar_trilho(&self, cena: &Cena) -> Result<()> {
         let (m, f, c) = (&cena.medidas, &self.fontes, &cena.cores);
         self.casa.trilho.visual.SetIsVisible(!cena.lista.letras.is_empty())?;
@@ -763,17 +868,28 @@ impl Painel {
         self.casa.trilho.paint(t.w, t.h, 1., |p: &mut Painter| {
             for (i, (l, _)) in cena.lista.letras.iter().enumerate() {
                 let Some(r) = m.lugar(Onde::Letra(i), &cena.lista) else { continue };
-                let r = rect(r.x - t.x, r.y - t.y, r.w, r.h);
-                let acesa = cena.letra == Some(i);
-                if acesa {
-                    p.fill(r, r.h / 2., c.acento);
-                }
-                if let Some(b) = escrever(f.pequena, &l.to_string(), r.w as i32, r.h as i32, if acesa { rgb(0x1a1208) } else { c.texto.alpha(0.6) }, true) {
-                    p.image_at(&b, r.x, r.y);
+                if let Some(b) = escrever(f.pequena, &l.to_string(), r.w as i32, r.h as i32, c.texto.alpha(0.6), true) {
+                    p.image_at(&b, r.x - t.x, r.y - t.y);
                 }
             }
         })?;
         self.casa.trilho.visual.SetOffset(Vector3 { X: t.x, Y: t.y, Z: 0. })
+    }
+
+    /// A pílula cheia cobre a letra apagada: mudar de letra desenha uma, e não o trilho todo.
+    fn acender_letra(&self, cena: &Cena) -> Result<()> {
+        let qual = cena.letra.and_then(|i| Some((cena.lista.letras.get(i)?.0, cena.medidas.lugar(Onde::Letra(i), &cena.lista)?)));
+        let folha = &self.casa.acesa;
+        folha.visual.SetIsVisible(qual.is_some())?;
+        let Some((letra, r)) = qual else { return Ok(()) };
+        let l = escrever(self.fontes.pequena, &letra.to_string(), r.w as i32, r.h as i32, rgb(0x1a1208), true);
+        folha.paint(r.w, r.h, 1., |p: &mut Painter| {
+            p.fill(rect(0., 0., r.w, r.h), r.h / 2., cena.cores.acento);
+            if let Some(l) = &l {
+                p.image_at(l, 0., 0.);
+            }
+        })?;
+        folha.visual.SetOffset(Vector3 { X: r.x, Y: r.y, Z: 0. })
     }
 
     fn pintar_rodape(&self, cena: &Cena) -> Result<()> {
@@ -837,7 +953,8 @@ impl Painel {
         self.casa.rodape.visual.SetOffset(Vector3 { X: 0., Y: topo, Z: 0. })
     }
 
-    fn celulas(&mut self, cena: &Cena, m: &Motion, primeira: bool) -> Result<()> {
+    /// `sobra`: desenha também as fileiras que ainda não se veem; sem isso, se faltar alguma, anota.
+    fn celulas(&mut self, cena: &Cena, m: &Motion, primeira: bool, sobra: bool) -> Result<()> {
         let (med, l) = (&cena.medidas, &cena.lista);
         let g = med.grade;
         // A janela da lista leva junto a margem das letras.
@@ -845,10 +962,15 @@ impl Painel {
         self.casa.corte.SetSize(Vector2 { X: g.w + med.calha, Y: g.h })?;
         self.rolar(med.subiu(l), med.linha, m, primeira)?;
 
-        let fileiras = med.fileiras_a_vista(l);
+        let (fileiras, vistas) = (med.fileiras_a_vista(l), med.fileiras_vistas(l));
+        let (mut antes_dela, mut nela) = (0, 0);
         let mut quero: Vec<(String, Option<Onde>, Celula, Rect)> = Vec::new();
         for f in fileiras {
             let (fileira, y) = (l.fileiras[f], f as f32 * med.linha);
+            // As vistas são seguidas: guarda onde começam e onde acabam.
+            if f == vistas.start {
+                antes_dela = quero.len();
+            }
             if let Some(letra) = fileira.letra {
                 let c = Celula { chave: String::new(), nome: letra.to_string(), icone: 0, guardado: false, fixado: false };
                 quero.push((format!("l{letra}"), None, c, rect(0., y, med.calha, med.linha)));
@@ -856,7 +978,11 @@ impl Painel {
             for (c, celula) in cena.grade.iter().skip(fileira.de).take(fileira.quantos).enumerate() {
                 quero.push((format!("g{}", celula.chave), Some(Onde::Grade(fileira.de + c)), celula.clone(), med.coluna(rect(med.calha, 0., g.w, 0.), c, y)));
             }
+            if vistas.contains(&f) {
+                nela = quero.len();
+            }
         }
+        let da_lista = quero.len();
         for (i, c) in cena.recentes.iter().enumerate() {
             if let Some(r) = med.lugar(Onde::Recente(i), l) {
                 quero.push((format!("r{}", c.chave), Some(Onde::Recente(i)), c.clone(), r));
@@ -872,6 +998,10 @@ impl Painel {
         let mut velhas: std::collections::HashMap<String, Viva> = velhas.into_iter().map(|v| (v.chave.clone(), v)).collect();
         for (n, (chave, o, celula, lugar)) in quero.into_iter().enumerate() {
             let achada = velhas.remove(&chave);
+            if achada.is_none() && !sobra && n < da_lista && !(antes_dela..nela).contains(&n) {
+                self.falta = Falta::Sobra;
+                continue;
+            }
             let nasceu = achada.is_none();
             let mut v = match achada {
                 Some(v) => v,
@@ -953,6 +1083,8 @@ impl Painel {
         };
         folha.paint(lugar.w, lugar.h, 1., |p: &mut Painter| {
             match &img {
+                // No tamanho certo, ponto por ponto.
+                Some(b) if (b.w as f32, b.h as f32) == (i, i) => p.image_at(b, icone.x, icone.y),
                 Some(b) => p.image_fit(b, icone, 1.),
                 None => {
                     p.fill(icone, i / 4., Color::WHITE.alpha(0.14));
@@ -1034,7 +1166,10 @@ impl Painel {
 
 impl Drop for Painel {
     fn drop(&mut self) {
-        unsafe { self.fontes.soltar() };
+        if FONTES.try_with(|f| f.set(std::mem::take(&mut self.fontes))).is_err() {
+            unsafe { self.fontes.soltar() };
+        }
+        crate::barra_vidro::soltar_rascunho();
         // As folhas já foram: a memória que o pincel guarda para a próxima também vai.
         self.gfx.trim();
     }

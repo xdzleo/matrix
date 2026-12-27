@@ -43,10 +43,14 @@ const SAIU: u32 = 0x02A3;
 /// De outra thread: a lista de apps foi lida, ou um ícone chegou.
 const CHEGOU_LISTA: u32 = WM_APP + 0x41;
 const CHEGOU_ICONE: u32 = WM_APP + 0x42;
-/// O painel mudou de tamanho e espera os apps.
+/// O painel já se mexe, e espera o resto do desenho.
 const FALTAM_OS_APPS: u32 = WM_APP + 0x43;
 /// Os ícones chegam em rajada: um desenho serve a vários.
 const RELOGIO_DOS_ICONES: usize = 0x5661;
+/// O menu está parado: hora de montar todos os apps, um pedaço por vez.
+const RELOGIO_ADIANTAR: usize = 0x5663;
+/// Depois do movimento de abrir.
+const PARADO: u32 = 400;
 /// O painel acabou de sumir: hora de soltar tudo.
 const RELOGIO_DO_FIM: usize = 0x5662;
 /// O menu recém-aberto ainda pode estar esperando a frente.
@@ -142,14 +146,79 @@ fn relogio() -> u64 {
 /* ---------------- abrir e fechar ---------------- */
 
 /// A cada volta da barra. Lê a lista de apps antes de alguém pedir, e a primeira abertura já nasce
-/// cheia; depois, só anota quem abriu.
-pub fn preparar() {
-    thread_local!(static JA: Cell<bool> = const { Cell::new(false) });
+/// cheia; depois, só anota quem abriu. `tela`: a da barra em que ele deve abrir.
+pub fn preparar(tela: isize) {
+    thread_local! {
+        static JA: Cell<bool> = const { Cell::new(false) };
+        static QUENTE: Cell<bool> = const { Cell::new(false) };
+    }
     if !JA.replace(true) {
         // Aberto antes de ela acabar, o menu fica sabendo.
         apps::reler(|| avisar(CHEGOU_LISTA));
     }
     anotar_abertos();
+    if !QUENTE.get() && !aberto() && !apps::retrato().apps.is_empty() {
+        if let Some(a) = crate::barra_console::ancora(tela) {
+            QUENTE.set(true);
+            aquecer(a);
+        }
+    }
+}
+
+/// Desenha o menu uma vez, sem mostrar: as letras, os ícones e o pincel ficam prontos para o
+/// primeiro clique, que custava o triplo dos outros.
+fn aquecer(ancora: Ancora) {
+    let Some(gfx) = crate::barra_vidro::compositor() else { return };
+    if !unsafe { nascer(&ancora) } {
+        return;
+    }
+    com(|m| {
+        m.ancora = ancora;
+        m.listar();
+        let cena = m.cena(true);
+        if let Ok(mut p) = Painel::novo(gfx, m.vitrine, &cena, None) {
+            p.mostrar(cena.clone());
+            p.mostrar(cena);
+        }
+        (m.grade, m.recentes) = (Vec::new(), Vec::new());
+    });
+}
+
+/// Cria as janelas e o menu, na primeira vez.
+unsafe fn nascer(ancora: &Ancora) -> bool {
+    if MENU.with(|m| m.borrow().is_some()) {
+        return true;
+    }
+    let Some((hwnd, vitrine)) = criar() else { return false };
+    MENU.with(|m| {
+        *m.borrow_mut() = Some(Menu {
+            hwnd,
+            vitrine,
+            na_tela: RECT::default(),
+            painel: None,
+            ancora: ancora.clone(),
+            volta: 0,
+            aberto_em: Instant::now(),
+            escolhas: Escolhas::ler(),
+            jogos: Vec::new(),
+            busca: String::new(),
+            todos: false,
+            direto: false,
+            aba: 0,
+            quantos: [0; 3],
+            grade: Vec::new(),
+            recentes: Vec::new(),
+            lista: Lista::default(),
+            letra: None,
+            foco: None,
+            sobre: None,
+            apertou: None,
+            armado: None,
+            controle: false,
+            ponto: None,
+        })
+    });
+    true
 }
 
 /// Abre o menu acima da barra, ou já em todos os apps; se estava aberto, fecha. `false`: sem o
@@ -161,36 +230,8 @@ pub fn abrir(ancora: Ancora, jogos: Vec<Jogo>, tudo: bool) -> bool {
     }
     let Some(gfx) = crate::barra_vidro::compositor() else { return false };
     unsafe {
-        if MENU.with(|m| m.borrow().is_none()) {
-            let Some((hwnd, vitrine)) = criar() else { return false };
-            MENU.with(|m| {
-                *m.borrow_mut() = Some(Menu {
-                    hwnd,
-                    vitrine,
-                    na_tela: RECT::default(),
-                    painel: None,
-                    ancora: ancora.clone(),
-                    volta: 0,
-                    aberto_em: Instant::now(),
-                    escolhas: Escolhas::ler(),
-                    jogos: Vec::new(),
-                    busca: String::new(),
-                    todos: false,
-                    direto: false,
-                    aba: 0,
-                    quantos: [0; 3],
-                    grade: Vec::new(),
-                    recentes: Vec::new(),
-                    lista: Lista::default(),
-                    letra: None,
-                    foco: None,
-                    sobre: None,
-                    apertou: None,
-                    armado: None,
-                    controle: false,
-                    ponto: None,
-                })
-            });
+        if !nascer(&ancora) {
+            return false;
         }
         let feito = com(|m| {
             let _ = KillTimer(m.hwnd, RELOGIO_DO_FIM);
@@ -206,7 +247,7 @@ pub fn abrir(ancora: Ancora, jogos: Vec<Jogo>, tudo: bool) -> bool {
             m.controle = crate::mouse_controle::controle_em_uso();
             m.listar();
             m.foco = m.controle.then_some(if m.grade.is_empty() { Onde::Busca } else { Onde::Grade(0) });
-            let cena = m.cena();
+            let cena = m.cena(true);
             let (r, janela, de) = m.lugar(&cena.medidas);
             m.na_tela = r;
             m.painel = match Painel::novo(gfx, m.vitrine, &cena, None) {
@@ -220,10 +261,13 @@ pub fn abrir(ancora: Ancora, jogos: Vec<Jogo>, tudo: bool) -> bool {
             m.aberto_em = Instant::now();
             ABERTO.store(m.hwnd.0 as usize, Ordering::Release);
             TECLADO.store(0, Ordering::Release);
+            // Logo atrás da barra: a sombra dele passa por trás dela.
+            let barra = HWND(m.ancora.barra as *mut _);
             for (h, r) in [(m.vitrine, janela), (m.hwnd, r)] {
-                let _ = SetWindowPos(h, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                let _ = SetWindowPos(h, if barra.is_invalid() { HWND_TOPMOST } else { barra }, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
             }
             m.painel.as_ref().unwrap().entrar(de);
+            SetTimer(m.hwnd, RELOGIO_ADIANTAR, PARADO, None);
             true
         });
         if feito != Some(true) {
@@ -231,14 +275,10 @@ pub fn abrir(ancora: Ancora, jogos: Vec<Jogo>, tudo: bool) -> bool {
         }
     }
     // Fora do empréstimo: o Windows responde a estes chamando a janela.
-    let (h, vitrine, barra) = com(|m| (m.hwnd, m.vitrine, m.ancora.barra)).unwrap_or_default();
+    let h = com(|m| m.hwnd).unwrap_or_default();
     unsafe {
         if !SetForegroundWindow(h).as_bool() || GetForegroundWindow() != h {
             crate::barra_console::tomar_frente(h);
-        }
-        // A sombra dele passa por trás da barra.
-        for h in [vitrine, h] {
-            let _ = SetWindowPos(h, HWND(barra as *mut _), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
     }
     crate::barra_console::repintar_todas();
@@ -293,6 +333,7 @@ fn sumir() -> Option<(HWND, usize)> {
 /// O fim do sumiço: a janela sai e solta o desenho.
 unsafe fn acabar(h: HWND) {
     let _ = KillTimer(h, RELOGIO_DO_FIM);
+    let _ = KillTimer(h, RELOGIO_ADIANTAR);
     if aberto() {
         return;
     }
@@ -524,7 +565,8 @@ impl Menu {
         self.relistar();
     }
 
-    fn cena(&self) -> Cena {
+    /// `pedir`: os ícones que faltam são pedidos.
+    fn cena(&self, pedir: bool) -> Cena {
         let medidas = self.medidas();
         let lado = medidas.icone();
         // Em todos os apps, quem já está fixado diz.
@@ -538,7 +580,7 @@ impl Menu {
         };
         // Só os que se veem têm o ícone pedido: rolar pede os seguintes.
         let vistos = medidas.a_vista(&self.lista);
-        for e in self.grade.iter().skip(vistos.start).take(vistos.len()).chain(&self.recentes) {
+        for e in self.grade.iter().skip(vistos.start).take(vistos.len()).chain(&self.recentes).filter(|_| pedir) {
             crate::barra_icones::pedir(&e.icone(), &[lado]);
         }
         let grade = self.grade.iter().enumerate().map(|(i, e)| if vistos.contains(&i) { celula(e) } else { Celula { chave: String::new(), nome: String::new(), icone: 0, guardado: false, fixado: false } }).collect();
@@ -585,8 +627,36 @@ impl Menu {
         }
     }
 
+    /// Um pedaço de todos os apps, com o menu parado nos fixados. `true`: falta mais.
+    fn adiantar(&mut self) -> bool {
+        if self.todos || self.buscando() || !aberto() {
+            return false;
+        }
+        let Some(mut p) = self.painel.take() else { return false };
+        let mais = p.adiantar(|| self.como_em_todos());
+        self.painel = Some(p);
+        mais
+    }
+
+    /// O que se veria apertando "Todos os apps" agora.
+    fn como_em_todos(&mut self) -> Cena {
+        let antes = (std::mem::take(&mut self.grade), std::mem::take(&mut self.recentes), std::mem::take(&mut self.lista), self.letra.take(), self.foco, self.armado.take());
+        self.todos = true;
+        self.listar();
+        self.foco = self.foco_do_comeco();
+        let cena = self.cena(false);
+        self.todos = false;
+        (self.grade, self.recentes, self.lista, self.letra, self.foco, self.armado) = antes;
+        cena
+    }
+
+    /// Digitando, o primeiro é o que o Enter abre.
+    fn foco_do_comeco(&self) -> Option<Onde> {
+        (self.controle || self.buscando()).then_some(if !self.grade.is_empty() { Onde::Grade(0) } else if self.nas_abas() { Onde::Aba(self.aba) } else { Onde::Busca })
+    }
+
     fn repintar(&mut self) {
-        let cena = self.cena();
+        let cena = self.cena(true);
         let r = self.lugar(&cena.medidas).0;
         if self.painel.is_some() && self.na_tela != r {
             // O painel cresceu ou encolheu: os pontos do cursor são outros.
@@ -594,6 +664,8 @@ impl Menu {
             (self.ponto, self.sobre, self.apertou) = (None, None, None);
             unsafe {
                 let _ = SetWindowPos(self.hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_NOZORDER);
+                // De volta aos fixados, o caminho para lá fica pronto outra vez.
+                SetTimer(self.hwnd, RELOGIO_ADIANTAR, PARADO, None);
             }
         }
         if let Some(p) = &mut self.painel {
@@ -612,8 +684,7 @@ impl Menu {
         self.lista.rolagem = 0;
         self.listar();
         (self.armado, self.sobre, self.letra) = (None, None, None);
-        // Digitando, o primeiro é o que o Enter abre.
-        self.foco = (self.controle || self.buscando()).then_some(if !self.grade.is_empty() { Onde::Grade(0) } else if self.nas_abas() { Onde::Aba(self.aba) } else { Onde::Busca });
+        self.foco = self.foco_do_comeco();
         self.repintar();
     }
 
@@ -1037,6 +1108,14 @@ unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
             }
             return LRESULT(0);
         }
+        WM_TIMER if wp.0 == RELOGIO_ADIANTAR => {
+            if com(Menu::adiantar) == Some(true) {
+                SetTimer(h, RELOGIO_ADIANTAR, 10, None);
+            } else {
+                let _ = KillTimer(h, RELOGIO_ADIANTAR);
+            }
+            return LRESULT(0);
+        }
         WM_TIMER if wp.0 == RELOGIO_DO_FIM => {
             acabar(h);
             return LRESULT(0);
@@ -1195,13 +1274,17 @@ mod tests {
             crate::covers::init_com();
             let tela = MonitorFromWindow(GetDesktopWindow(), MONITOR_DEFAULTTOPRIMARY);
             barra::atualizar(tela, true, false);
-            preparar();
+            preparar(tela.0 as isize);
             let ate = Instant::now() + Duration::from_secs(20);
             while apps::retrato().apps.is_empty() && Instant::now() < ate {
                 bombear(20);
             }
             bombear(500);
-            super::preparar();
+            let t = Instant::now();
+            super::preparar(tela.0 as isize);
+            eprintln!("aquecer, uma vez: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+            bombear(300);
+            assert!(!aberto() && com(|m| m.painel.is_none() && !IsWindowVisible(m.vitrine).as_bool()).unwrap(), "aquecer não mostra nada");
             // O clique no botão do Windows vira o pedido, e o pedido abre o menu.
             let a = barra::ancora(tela.0 as isize).expect("a barra é de vidro");
             let no_botao = LPARAM((a.botao - a.faixa.left) as isize | ((a.faixa.bottom - a.faixa.top) as isize / 2) << 16);
@@ -1211,17 +1294,29 @@ mod tests {
                 barra::cliques()
             };
             assert_eq!(clicar_na_barra(), [Acao::Iniciar(tela.0 as isize)]);
+            let h_do_menu = || com(|m| m.hwnd).unwrap();
             let abrir = || {
                 let t = Instant::now();
                 assert!(super::abrir(barra::ancora(tela.0 as isize).unwrap(), vec![guardado.clone()], false));
                 t.elapsed().as_secs_f64() * 1e3
             };
+            // O que ficou para as mensagens seguintes: quanto até estar tudo desenhado.
+            let resto = || {
+                let t = Instant::now();
+                while com(|m| m.painel.as_ref().is_some_and(Painel::falta)).unwrap() {
+                    let mut m = MSG::default();
+                    assert!(PeekMessageW(&mut m, h_do_menu(), FALTAM_OS_APPS, FALTAM_OS_APPS, PM_REMOVE).as_bool(), "faltando algo, há um recado");
+                    DispatchMessageW(&m);
+                }
+                t.elapsed().as_secs_f64() * 1e3
+            };
             let primeira = abrir();
+            let resto_da_primeira = resto();
             let h = com(|m| m.hwnd).unwrap();
             assert!(aberto() && IsWindowVisible(h).as_bool() && na_tela(tela.0 as isize));
             bombear(1200);
-            let (fixados, recentes, icones) = com(|m| (m.grade.len(), m.recentes.len(), m.cena().grade.iter().filter(|c| c.icone != 0).count())).unwrap();
-            eprintln!("primeira vez {primeira:.1} ms; {fixados} fixados ({icones} com ícone), {recentes} recentes");
+            let (fixados, recentes, icones) = com(|m| (m.grade.len(), m.recentes.len(), m.cena(true).grade.iter().filter(|c| c.icone != 0).count())).unwrap();
+            eprintln!("primeira vez {primeira:.1} ms + {resto_da_primeira:.1}; {fixados} fixados ({icones} com ícone), {recentes} recentes");
             assert!(fixados > 0 && recentes > 0 && icones == fixados);
             assert!(com(|m| m.recentes[0].nome() == "Jogo Guardado").unwrap(), "o do quick resume vem primeiro");
 
@@ -1248,29 +1343,33 @@ mod tests {
             let t = Instant::now();
             assert!(clicar(Onde::Botao).is_empty());
             let cresce = t.elapsed().as_secs_f64() * 1e3;
+            let resto_do_cresce = resto();
             let grande = onde(h);
             assert_eq!((onde(vitrine), grande.bottom), (janela, pequeno.bottom));
             assert!(grande.left < pequeno.left && grande.top < pequeno.top && grande.top > janela.top && grande.right < janela.right);
             assert!(IsWindowVisible(vitrine).as_bool() && GetWindowLongW(vitrine, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0 != 0);
             bombear(1500);
             let (abas, letras, vistos, icones) = com(|m| {
-                let c = m.cena();
+                let c = m.cena(true);
                 let v = m.medidas().a_vista(&m.lista);
                 (c.abas, m.lista.letras.len(), v.len(), c.grade[v].iter().filter(|c| c.icone != 0).count())
             }).unwrap();
-            eprintln!("todos os apps em {cresce:.1} ms: {abas:?}, {letras} letras, {icones} ícones de {vistos}");
+            eprintln!("todos os apps em {cresce:.1} ms + {resto_do_cresce:.1}: {abas:?}, {letras} letras, {icones} ícones de {vistos}");
             assert!(abas[0].1 > fixados && abas[1].1 == 1 && abas[2].1 > 0 && letras > 10 && icones * 10 >= vistos * 9);
 
             // A roda até o fim, uma letra do trilho, e o arrasto por ele.
-            let mut rolar = Vec::new();
+            let (mut rolar, mut sobra) = (Vec::new(), Vec::new());
             for _ in 0..com(|m| m.lista.fileiras.len()).unwrap() {
                 let t = Instant::now();
                 SendMessageW(h, WM_MOUSEWHEEL, WPARAM((-120i16 as u16 as usize) << 16), LPARAM(0));
                 rolar.push(t.elapsed().as_secs_f64() * 1e3);
+                sobra.push(resto());
                 bombear(10);
             }
             assert!(com(|m| m.lista.rolagem == m.medidas().fim(&m.lista) && m.lista.rolagem > 0).unwrap(), "a roda chega ao fim");
             rolar.sort_by(f64::total_cmp);
+            sobra.sort_by(f64::total_cmp);
+            eprintln!("a fileira seguinte, depois de já estar andando: mediana {:.2} ms, pior {:.2}", sobra[sobra.len() / 2], sobra[sobra.len() - 1]);
             eprintln!("uma linha da roda: mediana {:.2} ms, pior {:.2}", rolar[rolar.len() / 2], rolar[rolar.len() - 1]);
             let mut pulos = Vec::new();
             SendMessageW(h, WM_MOUSEMOVE, WPARAM(0), ponto(Onde::Letra(0)));
@@ -1280,7 +1379,7 @@ mod tests {
                 let t = Instant::now();
                 SendMessageW(h, WM_MOUSEMOVE, WPARAM(0), ponto(Onde::Letra(i)));
                 pulos.push(t.elapsed().as_secs_f64() * 1e3);
-                assert_eq!(com(|m| m.cena().letra).unwrap(), Some(i));
+                assert_eq!(com(|m| m.cena(true).letra).unwrap(), Some(i));
                 bombear(10);
             }
             SendMessageW(h, WM_LBUTTONUP, WPARAM(0), ponto(Onde::Letra(letras - 1)));
@@ -1304,7 +1403,7 @@ mod tests {
             for c in ["c", "o", "n"] {
                 let t = Instant::now();
                 escrever(c);
-                letras.push(t.elapsed().as_secs_f64() * 1e3);
+                letras.push((t.elapsed().as_secs_f64() * 1e3, resto()));
                 bombear(30);
             }
             eprintln!("cada letra: {letras:.2?} ms; {} resultados", com(|m| m.grade.len()).unwrap());
@@ -1317,8 +1416,10 @@ mod tests {
             assert!(!IsWindowVisible(h).as_bool() && com(|m| m.painel.is_none() && m.grade.is_empty()).unwrap(), "fechado, solta tudo");
 
             // Abrir e fechar muitas vezes, também no meio do sumiço.
+            let mut restos = Vec::new();
             let mut vezes: Vec<f64> = (0..30).map(|i| {
                 let t = abrir();
+                restos.push(resto());
                 bombear(if i % 3 == 0 { 20 } else { 120 });
                 fechar();
                 assert!(!aberto());
@@ -1326,6 +1427,8 @@ mod tests {
                 t
             }).collect();
             vezes.sort_by(f64::total_cmp);
+            restos.sort_by(f64::total_cmp);
+            eprintln!("os ícones, já com o painel subindo: mediana {:.1} ms, pior {:.1}", restos[15], restos[29]);
             eprintln!("abrir de novo: mediana {:.1} ms, pior {:.1}", vezes[15], vezes[29]);
 
             // Um app, o fixar do botão direito e os botões de energia, que aqui só viram pedidos.
@@ -1369,7 +1472,7 @@ mod tests {
             for k in [Kind::TabNext, Kind::TabNext, Kind::FilterNext, Kind::Pagina(true), Kind::FilterPrev] {
                 assert!(super::entrada(k).is_none());
             }
-            assert_eq!(com(|m| (m.aba, m.cena().letra)).unwrap(), (2, Some(1)));
+            assert_eq!(com(|m| (m.aba, m.cena(true).letra)).unwrap(), (2, Some(1)));
             assert!(super::entrada(Kind::Back).is_none() && !aberto());
 
             // A frente foi para outro lugar: fecha; e a barra sai com ele.

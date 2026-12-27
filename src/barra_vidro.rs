@@ -362,14 +362,88 @@ fn cabecalho(w: i32, h: i32) -> BITMAPINFO {
     }
 }
 
+thread_local! {
+    /// Para medir e ler imagens, sem criar um a cada vez.
+    static LAPIS: HDC = unsafe { CreateCompatibleDC(None) };
+    static RASCUNHO: std::cell::RefCell<Option<Rascunho>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A folha em que o Windows escreve antes de a letra virar imagem. Criar e soltar uma por texto
+/// custava quase tanto quanto escrever. Fica sempre em branco entre um uso e outro.
+struct Rascunho {
+    dc: HDC,
+    antes: HGDIOBJ,
+    b: HBITMAP,
+    bits: *mut u32,
+    w: i32,
+    h: i32,
+}
+
+impl Rascunho {
+    /// Maior que isto (em pontos), a folha é solta logo depois.
+    const GUARDA: i64 = 1 << 18;
+
+    unsafe fn novo(w: i32, h: i32) -> Option<Rascunho> {
+        let mut bits = std::ptr::null_mut();
+        let b = CreateDIBSection(None, &cabecalho(w, h), DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+        let dc = CreateCompatibleDC(None);
+        Some(Rascunho { dc, antes: SelectObject(dc, b), b, bits: bits as *mut u32, w, h })
+    }
+
+    unsafe fn escrever(&self, f: HFONT, s: &str, w: i32, h: i32, cor: Color, formato: DRAW_TEXT_FORMAT) -> Rc<Bitmap> {
+        let letra = SelectObject(self.dc, f);
+        SetBkMode(self.dc, TRANSPARENT);
+        SetTextColor(self.dc, COLORREF(0xffffff));
+        let mut r = RECT { left: 0, top: 0, right: w, bottom: h };
+        DrawTextW(self.dc, &mut s.encode_utf16().collect::<Vec<_>>(), &mut r, formato | DT_NOPREFIX | DT_END_ELLIPSIS);
+        let _ = GdiFlush();
+        SelectObject(self.dc, letra);
+        Bitmap::new(w as u32, h as u32, tingir(std::slice::from_raw_parts_mut(self.bits, (self.w * self.h) as usize), self.w as usize, (w as usize, h as usize), cor))
+    }
+}
+
+impl Drop for Rascunho {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.antes);
+            let _ = DeleteObject(self.b);
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
+/// Devolve a memória da folha de rascunho.
+pub fn soltar_rascunho() {
+    let _ = RASCUNHO.try_with(|r| r.take());
+}
+
+/// As letras brancas em fundo preto viram a cor pedida, já multiplicada pelo alfa, e a folha volta a
+/// ficar em branco. São só 256 respostas: a conta é feita uma vez para cada.
+fn tingir(folha: &mut [u32], passo: usize, (w, h): (usize, usize), cor: Color) -> Vec<u8> {
+    let canal = |c: f32, a: f32| (c * a * 255.).round() as u8;
+    let conta: [[u8; 4]; 256] = std::array::from_fn(|n| {
+        let a = n as f32 / 255. * cor.a;
+        [canal(cor.b, a), canal(cor.g, a), canal(cor.r, a), canal(1., a)]
+    });
+    let mut px = vec![0u8; w * h * 4];
+    for (para, de) in px.chunks_exact_mut(w * 4).zip(folha.chunks_exact_mut(passo)) {
+        for (d, p) in para.chunks_exact_mut(4).zip(de) {
+            if *p != 0 {
+                d.copy_from_slice(&conta[(*p >> 8 & 0xff) as usize]);
+                *p = 0;
+            }
+        }
+    }
+    px
+}
+
 pub fn largura(f: HFONT, s: &str) -> i32 {
     unsafe {
-        let dc = CreateCompatibleDC(None);
+        let dc = LAPIS.with(|d| *d);
         let antes = SelectObject(dc, f);
         let mut t = SIZE::default();
         let _ = GetTextExtentPoint32W(dc, &s.encode_utf16().collect::<Vec<_>>(), &mut t);
         SelectObject(dc, antes);
-        let _ = DeleteDC(dc);
         t.cx
     }
 }
@@ -384,29 +458,17 @@ pub fn escrever_assim(f: HFONT, s: &str, w: i32, h: i32, cor: Color, formato: DR
     if s.is_empty() || w <= 0 || h <= 0 {
         return None;
     }
-    unsafe {
-        let mut bits = std::ptr::null_mut();
-        let b = CreateDIBSection(None, &cabecalho(w, h), DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
-        let dc = CreateCompatibleDC(None);
-        let (antes, letra) = (SelectObject(dc, b), SelectObject(dc, f));
-        SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, COLORREF(0xffffff));
-        let mut r = RECT { left: 0, top: 0, right: w, bottom: h };
-        DrawTextW(dc, &mut s.encode_utf16().collect::<Vec<_>>(), &mut r, formato | DT_NOPREFIX | DT_END_ELLIPSIS);
-        let _ = GdiFlush();
-        // O quanto a letra cobre cada ponto vira a transparência dele.
-        let canal = |c: f32, a: f32| (c * a * 255.).round() as u8;
-        let mut px = Vec::with_capacity((w * h * 4) as usize);
-        for p in std::slice::from_raw_parts(bits as *const u32, (w * h) as usize) {
-            let a = (p >> 8 & 0xff) as f32 / 255. * cor.a;
-            px.extend_from_slice(&[canal(cor.b, a), canal(cor.g, a), canal(cor.r, a), canal(1., a)]);
+    RASCUNHO.with(|g| unsafe {
+        let mut g = g.borrow_mut();
+        let (maior_w, maior_h) = g.as_ref().map_or((w, h), |r| (r.w.max(w), r.h.max(h)));
+        if maior_w as i64 * maior_h as i64 > Rascunho::GUARDA {
+            return Some(Rascunho::novo(w, h)?.escrever(f, s, w, h, cor, formato));
         }
-        SelectObject(dc, letra);
-        SelectObject(dc, antes);
-        let _ = DeleteObject(b);
-        let _ = DeleteDC(dc);
-        Some(Bitmap::new(w as u32, h as u32, px))
-    }
+        if g.as_ref().is_none_or(|r| (r.w, r.h) != (maior_w, maior_h)) {
+            *g = Some(Rascunho::novo(maior_w, maior_h)?);
+        }
+        Some(g.as_ref()?.escrever(f, s, w, h, cor, formato))
+    })
 }
 
 /// Os pontos de um ícone já lido (ver `barra_icones`).
@@ -419,9 +481,7 @@ pub fn do_icone(h: isize) -> Option<Rc<Bitmap>> {
         }
         let (w, h) = (info.bmWidth, info.bmHeight.abs());
         let mut px = vec![0u8; (w * h * 4) as usize];
-        let dc = CreateCompatibleDC(None);
-        let n = GetDIBits(dc, origem, 0, h as u32, Some(px.as_mut_ptr() as *mut _), &mut cabecalho(w, h), DIB_RGB_COLORS);
-        let _ = DeleteDC(dc);
+        let n = GetDIBits(LAPIS.with(|d| *d), origem, 0, h as u32, Some(px.as_mut_ptr() as *mut _), &mut cabecalho(w, h), DIB_RGB_COLORS);
         multiplicar(&mut px);
         (n == h).then(|| Bitmap::new(w as u32, h as u32, px))
     }
@@ -1153,6 +1213,37 @@ impl Drop for Vidro {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn as_letras_saem_iguais_ponto_por_ponto() {
+        // Cada texto é comparado com a conta feita ponto a ponto, numa folha só dele.
+        let do_jeito_antigo = |f: HFONT, s: &str, w: i32, h: i32, cor: Color, formato: DRAW_TEXT_FORMAT| unsafe {
+            let folha = Rascunho::novo(w, h).unwrap();
+            let letra = SelectObject(folha.dc, f);
+            SetBkMode(folha.dc, TRANSPARENT);
+            SetTextColor(folha.dc, COLORREF(0xffffff));
+            let mut r = RECT { left: 0, top: 0, right: w, bottom: h };
+            DrawTextW(folha.dc, &mut s.encode_utf16().collect::<Vec<_>>(), &mut r, formato | DT_NOPREFIX | DT_END_ELLIPSIS);
+            let _ = GdiFlush();
+            SelectObject(folha.dc, letra);
+            let canal = |c: f32, a: f32| (c * a * 255.).round() as u8;
+            std::slice::from_raw_parts(folha.bits, (w * h) as usize).iter().flat_map(|p| {
+                let a = (p >> 8 & 0xff) as f32 / 255. * cor.a;
+                [canal(cor.b, a), canal(cor.g, a), canal(cor.r, a), canal(1., a)]
+            }).collect::<Vec<u8>>()
+        };
+        let mut f = Fontes::default();
+        unsafe { f.acertar(180) };
+        let duas = DT_CENTER | DT_WORDBREAK | DT_EDITCONTROL;
+        // Do grande para o pequeno e de volta: a folha é a mesma, e nada de um texto sobra no outro.
+        for (s, w, h, formato) in [("Visual Studio Installer com um nome comprido", 300, 120, duas), ("Q", 40, 40, DT_CENTER | DT_VCENTER | DT_SINGLELINE), ("Navegação privativa", 700, 60, DT_LEFT | DT_VCENTER | DT_SINGLELINE), ("Edge", 1600, 400, DT_CENTER | DT_VCENTER | DT_SINGLELINE), ("pequeno de novo", 90, 200, duas)] {
+            for cor in [rgb(0xf6f3ee).alpha(0.94), rgb(0x1a1208), Color::WHITE.alpha(0.13)] {
+                assert!(escrever_assim(f.pequena, s, w, h, cor, formato).unwrap().bgra == do_jeito_antigo(f.pequena, s, w, h, cor, formato), "{s}");
+            }
+        }
+        unsafe { f.soltar() };
+        soltar_rascunho();
+    }
 
     #[test]
     fn os_apps_cabem_e_ficam_no_meio() {

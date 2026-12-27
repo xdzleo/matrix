@@ -5374,7 +5374,7 @@ unsafe fn run() -> windows::core::Result<()> {
             let outras = ui.barras_todas && !dividida;
             iniciar::vigiar();
             if ui.esconder_barra && livre && !background_test && !console_test {
-                iniciar::preparar();
+                iniciar::preparar(tela_console.0 as isize);
                 // Uma vez por segundo, ou assim que um jogo abre, fecha ou vai para o quick resume.
                 let aberto = active_game.as_ref().map(|g| g.target.clone()).unwrap_or_default();
                 if barra_jogos_em.as_ref().is_none_or(|(t, a, n)| t.elapsed() >= std::time::Duration::from_secs(1) || *a != aberto || *n != retomar::quantos()) {
