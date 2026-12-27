@@ -29,6 +29,11 @@
 - O segundo toque no botão Xbox/PS, na área de trabalho, só sai da barra: não abre mais o Matrix.
 - O Smooth, se estiver aberto, se esconde enquanto a barra do Matrix está à vista.
 
+## O Matrix no celular
+
+- **Com o Matrix escondido e parado, a página do celular não respondia**: abria sem jogos nem o estado do PC, e cada
+  pedido esperava até 8 segundos. Agora a resposta sai na hora.
+
 ## O que saber
 
 - "Já na tela ao ligar o PC" foi testado numa área de trabalho à parte, e não num PC sendo ligado. A barra do Windows

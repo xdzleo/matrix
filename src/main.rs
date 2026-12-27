@@ -7532,6 +7532,7 @@ unsafe fn run() -> windows::core::Result<()> {
         }
         if ui.media_demora != palco.demora(Instant::now()) { dirty = true; }
         if medir_ajustes.as_ref().is_some_and(medida_ajustes::Medida::chegou_a_hora) { dirty = true; }
+        if celular::tem_pedido() { dirty = true; }
         if !dirty {
             descartados = 0;
             // Workers publish before signaling an auto-reset event. Check all

@@ -119,7 +119,9 @@ impl Servidor {
 
     /// O próximo pedido do celular, se houver. A tela chama a cada volta do laço.
     pub fn proximo(&self) -> Option<(Pedido, mpsc::Sender<serde_json::Value>)> {
-        self.pedidos.try_recv().ok()
+        let pedido = self.pedidos.try_recv().ok()?;
+        NA_FILA.fetch_sub(1, Ordering::AcqRel);
+        Some(pedido)
     }
 }
 
@@ -132,6 +134,14 @@ fn abrir(portas: &Mutex<Vec<u16>>, parar: &Arc<AtomicBool>, ouvinte: TcpListener
     let _ = std::thread::Builder::new().name("matrix-celular".into()).spawn(move || celular_base::servir(ouvinte, parar, Arc::new(casa)));
 }
 
+/// Quantos pedidos esperam o laço da tela.
+static NA_FILA: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Há pedido do celular esperando? O laço pergunta ANTES DE DORMIR: com o Matrix escondido e nada
+/// mudando na tela, ele acordava com o aviso, não via o que desenhar e dormia de novo, e o site
+/// ficava os oito segundos inteiros esperando.
+pub fn tem_pedido() -> bool { NA_FILA.load(Ordering::Acquire) != 0 }
+
 /// Quem responde é o laço da tela, com a biblioteca de verdade.
 fn pela_tela(envia: Envio) -> Matrix {
     Box::new(move |req| {
@@ -140,7 +150,9 @@ fn pela_tela(envia: Envio) -> Matrix {
         if req.e("POST", "/api/encerrar") { return crate::celular_pc::encerrar_aqui(&req.json()).0; }
         let pedido = match pedido_de(req) { Ok(p) => p, Err(r) => return r };
         let (resposta, recebe) = mpsc::channel();
-        if envia.send((pedido, resposta)).is_err() { return Resposta::erro("503 Service Unavailable", "O Matrix está fechando"); }
+        // Contado antes de entrar na fila: quem tira nunca acha um pedido ainda por contar.
+        NA_FILA.fetch_add(1, Ordering::AcqRel);
+        if envia.send((pedido, resposta)).is_err() { NA_FILA.fetch_sub(1, Ordering::AcqRel); return Resposta::erro("503 Service Unavailable", "O Matrix está fechando"); }
         crate::wake::notify();
         match recebe.recv_timeout(Duration::from_secs(8)) {
             Ok(v) => Resposta::json(v),
