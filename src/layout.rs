@@ -1872,6 +1872,8 @@ pub struct UiState {
     pub source_remove_armed: String,
     /// As três proteções do Windows, lidas em segundo plano.
     pub seguranca: crate::seguranca::Estado,
+    /// As linhas da tela de bloqueio e da energia, prontas.
+    pub tranca: crate::bloqueio::no_matrix::Painel,
     /// A linha de Segurança com a mudança armada (primeiro A), se houver.
     pub seguranca_armada: Option<usize>,
     /// A página de conquistas do menu rápido está esperando a lista.
@@ -2188,6 +2190,7 @@ impl Default for UiState {
             sources_protected: 0,
             source_remove_armed: String::new(),
             seguranca: Default::default(),
+            tranca: Default::default(),
             seguranca_armada: None,
             conquistas_lendo: false,
             conquistas_aviso: String::new(),
@@ -4380,12 +4383,16 @@ pub enum SettingsSection {
     Tela,
     /// VBS, assinatura de drivers e Secure Boot.
     Seguranca,
+    /// A tela de bloqueio e a entrada no login (ver `bloqueio`).
+    Bloqueio,
+    /// Suspender, hibernar, a tampa e os botões do PC.
+    Energia,
     /// Qual dash o Tungsten usa (ver `temas.rs`).
     Temas,
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 15] = [
+    pub const ALL: [SettingsSection; 17] = [
         SettingsSection::Fontes,
         SettingsSection::Debrid,
         SettingsSection::Downloads,
@@ -4399,6 +4406,8 @@ impl SettingsSection {
         SettingsSection::Sistema,
         SettingsSection::Emulators,
         SettingsSection::Tela,
+        SettingsSection::Bloqueio,
+        SettingsSection::Energia,
         SettingsSection::Seguranca,
         SettingsSection::Temas,
     ];
@@ -4419,6 +4428,8 @@ impl SettingsSection {
             SettingsSection::Emulators => "Clássicos",
             SettingsSection::Tela => "Tela",
             SettingsSection::Seguranca => "Segurança",
+            SettingsSection::Bloqueio => "Tela de bloqueio",
+            SettingsSection::Energia => "Energia",
             SettingsSection::Temas => "Temas",
         }
     }
@@ -4441,6 +4452,8 @@ impl SettingsSection {
             SettingsSection::Emulators => "Emuladores e jogos instalados",
             SettingsSection::Tela => "Onde o console e os jogos aparecem",
             SettingsSection::Seguranca => "VBS, drivers sem assinatura e Secure Boot",
+            SettingsSection::Bloqueio => "PIN, relógio e a entrada no Windows",
+            SettingsSection::Energia => "Suspender, hibernar e os botões do PC",
             SettingsSection::Temas => "A dash inteira com outra cara",
         }
     }
@@ -4474,6 +4487,8 @@ impl SettingsSection {
             SettingsSection::Tela => 1,
             // VBS, assinatura, Secure Boot, preparar o crack e reiniciar.
             SettingsSection::Seguranca => 5,
+            // As que servem neste PC: ver `settings_screen::action_count`.
+            SettingsSection::Bloqueio | SettingsSection::Energia => 1,
         }
     }
 }

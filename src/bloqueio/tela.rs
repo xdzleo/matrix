@@ -7,7 +7,7 @@ use super::dados::{self, Dados};
 use super::energia::{self, Acao};
 use super::imagem::{self, Papel};
 use super::maquina::{passo, Estado, Fato, Ordem};
-use super::rosto::{numero, vizinho, Cena, Medidas, Modo, Onde, Rosto, APAGAR, PRONTO};
+use super::rosto::{numero, vizinho, Cena, Folha, Medidas, Modo, Onde, Rosto, APAGAR, PRONTO};
 use super::senha::{self, DoWindows, Resposta};
 use crate::input::{self, Direction, Kind};
 use std::cell::RefCell;
@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION};
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId, SetEvent, WaitForSingleObject};
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId, GetCurrentThreadId, SetEvent, WaitForSingleObject};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -263,6 +263,8 @@ struct Tela {
     botoes: Vec<(Acao, &'static str)>,
     confirma: Option<(Acao, Instant)>,
     criar: Option<Criar>,
+    /// A senha se escreve no teclado da tela: a pessoa veio pelo controle, ou tocou no campo.
+    com_teclas: bool,
     /// O último toque, para recolher o painel.
     toque: Instant,
     fim: Option<(Instant, i32)>,
@@ -318,7 +320,7 @@ impl Tela {
                 std::thread::spawn(move || {
                     carteiro.levar(Noticia::Conferida(match modo {
                         Modo::Pin => Conferida::Pin(senha::conferir(&s)),
-                        Modo::Senha => Conferida::Windows(senha::conferir_no_windows(&s)),
+                        _ => Conferida::Windows(senha::conferir_no_windows(&s)),
                     }))
                 });
             }
@@ -355,6 +357,26 @@ impl Tela {
         }
     }
 
+    /// O teclado da tela aparece para quem o está usando, e só com a senha.
+    fn ajeitar_teclas(&mut self) {
+        let quer = match self.cena.modo {
+            Modo::Senha if self.com_teclas => Modo::Teclas(Folha::default()),
+            Modo::Teclas(_) if !self.com_teclas => Modo::Senha,
+            _ => return,
+        };
+        self.cena.modo = quer;
+        // O botão de entrar existe nos dois; o resto das teclas não.
+        if self.cena.foco.is_some_and(|f| !matches!(f, Onde::Entrar | Onde::Trocar | Onde::Musica(_) | Onde::Energia(_))) {
+            self.cena.foco = Some(if self.com_teclas { Onde::Letra(24) } else { Onde::Entrar });
+        }
+    }
+
+    fn folha(&mut self, f: impl FnOnce(&mut Folha)) {
+        if let Modo::Teclas(x) = &mut self.cena.modo {
+            f(x);
+        }
+    }
+
     fn limpar(&mut self) {
         self.digitado = Default::default();
         self.cena.digitados = 0;
@@ -363,7 +385,7 @@ impl Tela {
     fn escrever(&mut self, c: char) {
         let (cabe, serve) = match self.cena.modo {
             Modo::Pin => (senha::MAXIMO, c.is_ascii_digit()),
-            Modo::Senha => (127, !c.is_control()),
+            _ => (127, !c.is_control()),
         };
         if self.estado == Estado::Pedindo && serve && self.cena.digitados < cabe {
             self.digitado.push(c);
@@ -503,6 +525,20 @@ impl Tela {
             Onde::Tecla(APAGAR) => self.apagar(),
             Onde::Tecla(PRONTO) | Onde::Entrar => self.enviar()?,
             Onde::Tecla(t) => numero(t).map_or((), |n| self.escrever(n)),
+            Onde::Letra(i) => {
+                if let Modo::Teclas(f) = self.cena.modo {
+                    if let Some(c) = f.letra(i) {
+                        self.escrever(c);
+                    }
+                    // A maiúscula vale para uma letra só, como no celular.
+                    self.folha(|f| f.maiuscula = false);
+                }
+            }
+            Onde::Espaco => self.escrever(' '),
+            Onde::Apagar => self.apagar(),
+            Onde::Maiuscula => self.folha(|f| f.maiuscula = !f.maiuscula),
+            Onde::Sinais => self.folha(|f| f.sinais = !f.sinais),
+            Onde::Campo => self.com_teclas = true,
             Onde::Trocar if self.estado == Estado::Pedindo && self.cena.trocar == DO_WINDOWS => {
                 dizer("windows");
                 self.terminar(DESISTIU);
@@ -542,6 +578,11 @@ impl Tela {
     }
 
     fn controle(&mut self, k: Kind) -> Result<()> {
+        // Um analógico tremendo não é uma mão.
+        if !matches!(k, Kind::Axis { .. } | Kind::ControllerChanged(_)) {
+            self.com_teclas = true;
+            self.ajeitar_teclas();
+        }
         match k {
             Kind::Move(Direction::Up) => self.mover((0, -1)),
             Kind::Move(Direction::Down) => self.mover((0, 1)),
@@ -551,7 +592,7 @@ impl Tela {
             Kind::Accept if self.cena.foco.is_some() => self.acionar(self.cena.foco.unwrap(), None),
             Kind::Accept | Kind::Menu | Kind::Guide => {
                 if self.tocou()? {
-                    self.cena.foco = self.cena.pedindo.then_some(if self.cena.modo == Modo::Pin { Onde::Tecla(4) } else { Onde::Entrar });
+                    self.cena.foco = self.cena.pedindo.then_some(if self.cena.modo == Modo::Pin { Onde::Tecla(4) } else { Onde::Letra(24) });
                 } else if k == Kind::Menu {
                     self.enviar()?;
                 }
@@ -566,6 +607,9 @@ impl Tela {
             Kind::Alternate => {
                 self.apagar();
                 Ok(())
+            }
+            Kind::Search | Kind::Analogico | Kind::TabPrev | Kind::TabNext if self.cena.pedindo && self.cena.modo != Modo::Pin => {
+                self.acionar(match k { Kind::Search => Onde::Espaco, Kind::Analogico => Onde::Maiuscula, _ => Onde::Sinais }, None)
             }
             _ => Ok(()),
         }
@@ -586,6 +630,8 @@ impl Tela {
                 // O número que acordou a tela já conta; o espaço só acorda.
                 let acordou = self.tocou()?;
                 self.cena.foco = None;
+                // Há um teclado de verdade: o da tela sai da frente.
+                self.com_teclas = false;
                 if !(acordou && c == ' ') {
                     self.escrever(c);
                 }
@@ -731,7 +777,7 @@ unsafe fn laco(a: Ajustes, p: Pedido) -> Result<i32> {
         Modo::Senha if login => DO_WINDOWS,
         _ if !tem_pin || na_entrada => "",
         Modo::Pin => COM_SENHA,
-        Modo::Senha => COM_PIN,
+        _ => COM_PIN,
     };
     let (hora, data, vira) = agora();
     let botoes = if criar.is_some() { Vec::new() } else { botoes(&a) };
@@ -746,6 +792,7 @@ unsafe fn laco(a: Ajustes, p: Pedido) -> Result<i32> {
         carteiro: carteiro.clone(),
         entrada,
         criar,
+        com_teclas: false,
         botoes,
         musica,
         provada: Default::default(),
@@ -775,6 +822,8 @@ unsafe fn laco(a: Ajustes, p: Pedido) -> Result<i32> {
             carteiro.levar(Noticia::Dispensada);
         });
     }
+    // Por cima da área de trabalho ou do login, diz ao Matrix que o controle agora é daqui.
+    let _cobrindo = (login || t.criar.is_some()).then(|| CreateMutexW(None, false, super::chamar::TELA));
     let fila = input::EventQueue::new();
     let _controle = input::spawn(fila.clone(), input::Stats::new());
     if let Some(h) = t.p.pronto {
@@ -787,6 +836,10 @@ unsafe fn laco(a: Ajustes, p: Pedido) -> Result<i32> {
     // Sem a ordem do guarda não há por que existir.
     if t.p.vai.is_some_and(|h| WaitForSingleObject(h, 10_000) != WAIT_OBJECT_0) {
         return Ok(1);
+    }
+    if t.p.vai.is_some() {
+        let teste = t.p.teste.is_some();
+        std::thread::spawn(move || super::area::sem_guarda(teste));
     }
     t.aparecer(true);
     if t.criar.is_some() {
@@ -849,6 +902,7 @@ unsafe fn laco(a: Ajustes, p: Pedido) -> Result<i32> {
             t.toque = ja;
             t.conferida(Conferida::Windows(DoWindows::Recusou(0)))?;
         }
+        t.ajeitar_teclas();
         t.cena.dica = t.dica();
         // Com o painel aberto a dica não se vê: a confirmação vai no aviso dele.
         if confirmava != t.confirma.is_some() || t.confirma.is_some_and(|_| t.cena.aviso != t.cena.dica) {

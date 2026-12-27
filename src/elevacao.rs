@@ -317,6 +317,7 @@ pub fn remover() {
         let _ = schtasks(&["/Delete".as_ref(), "/TN".as_ref(), nome.as_ref(), "/F".as_ref()]);
     }
     fechar_celular();
+    crate::bloqueio::chamar::tirar_do_ar();
 }
 
 /// O serviço do celular aberto prende o próprio arquivo, e a pasta sobraria na desinstalação.

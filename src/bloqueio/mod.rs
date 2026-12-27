@@ -12,7 +12,13 @@
 //! dizendo o código de quem entrou certo; qualquer outro fim (travou, foi morta) chama o bloqueio
 //! do Windows (`area::seguro`).
 //!
-//! `ajustes`, `energia` e `senha` são também do Matrix; o resto é só do `matrix_bloqueio.exe`.
+//! `ajustes`, `chamar`, `energia` e `senha` são também do Matrix; `no_matrix` são as Configurações
+//! dele, e o resto é só do `matrix_bloqueio.exe`.
+#[allow(dead_code)]
 pub mod ajustes;
+#[allow(dead_code)]
+pub mod chamar;
 pub mod energia;
+pub mod no_matrix;
+#[allow(dead_code)]
 pub mod senha;

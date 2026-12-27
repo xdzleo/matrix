@@ -1,7 +1,8 @@
 //! O que fica no ar com o bloqueio ligado: tranca quando ninguém mexe, quando o PC vai dormir, quando
 //! a tampa fecha e no atalho (Ctrl+Alt+L). Sem janela à vista; entre uma olhada e outra, dorme.
 use super::ajustes::{arquivo, Ajustes};
-use super::area;
+use super::chamar::{Depois, CLASSE, TRANCAR};
+use super::{area, energia, entrada};
 use std::time::{Duration, SystemTime};
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -15,10 +16,6 @@ use windows::Win32::UI::Input::XboxController::{XInputGetState, XINPUT_STATE};
 use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-/// Pela classe, o Matrix acha e fecha este programa.
-pub const CLASSE: PCWSTR = w!("Matrix.Bloqueio.Residente");
-/// O Matrix pede para trancar já.
-pub const TRANCAR: u32 = WM_APP + 1;
 const OLHADA: u32 = 5000;
 
 /// Trancar por ninguém mexer? `parado` em segundos.
@@ -53,7 +50,8 @@ fn controles() -> [u32; 4] {
 unsafe extern "system" fn janela(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match m {
         // O laço de `rodar` é quem tranca: aqui dentro, o Windows ficaria esperando a pessoa entrar.
-        TRANCAR | WM_HOTKEY => pedir(Porque::Pedido),
+        TRANCAR => pedir(Porque::Pedido(Depois::de(w.0))),
+        WM_HOTKEY => pedir(Porque::Pedido(Depois::Nada)),
         WM_POWERBROADCAST if w.0 as u32 == PBT_APMSUSPEND => pedir(Porque::Dormir),
         WM_POWERBROADCAST if w.0 as u32 == PBT_POWERSETTINGCHANGE => {
             let s = &*(l.0 as *const POWERBROADCAST_SETTING);
@@ -69,7 +67,7 @@ unsafe extern "system" fn janela(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESU
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Porque {
-    Pedido,
+    Pedido(Depois),
     Dormir,
     Tampa,
 }
@@ -94,8 +92,9 @@ pub fn rodar(shell: Option<std::path::PathBuf>) -> Result<()> {
         }
         let i = GetModuleHandleW(None)?;
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(janela), hInstance: i.into(), lpszClassName: CLASSE, ..Default::default() });
+        // O título é a versão: a de um Matrix atualizado troca esta.
         // Uma janela de verdade, escondida: as de só mensagem não recebem os avisos de energia.
-        let h = CreateWindowExW(WS_EX_TOOLWINDOW, CLASSE, w!("Bloqueio do Matrix"), WS_POPUP, 0, 0, 0, 0, None, None, i, None)?;
+        let h = CreateWindowExW(WS_EX_TOOLWINDOW, CLASSE, &HSTRING::from(env!("CARGO_PKG_VERSION")), WS_POPUP, 0, 0, 0, 0, None, None, i, None)?;
         let _ = RegisterHotKey(h, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_L.0 as u32);
         let _ = RegisterPowerSettingNotification(HANDLE(h.0), &GUID_LIDSWITCH_STATE_CHANGE, DEVICE_NOTIFY_WINDOW_HANDLE);
         let (mut a, mut lido) = (Ajustes::ler(), quando());
@@ -119,14 +118,16 @@ pub fn rodar(shell: Option<std::path::PathBuf>) -> Result<()> {
                 }
             }
             let sem_controle = GetTickCount().wrapping_sub(mexeu) as u64 / 1000;
-            let tranca = match PEDIDO.take() {
-                Some(Porque::Pedido) => true,
+            let pedido = PEDIDO.take();
+            let tranca = match pedido {
+                Some(Porque::Pedido(_)) => true,
                 Some(Porque::Dormir) => a.ao_dormir,
                 Some(Porque::Tampa) => a.na_tampa,
                 None => olhada && a.minutos > 0 && hora_de_trancar(a.minutos, parado().min(sem_controle), ocupado()),
             };
             if tranca {
-                let entrou = area::trancar(None, || ()) == area::Fim::Entrou;
+                let depois = if let Some(Porque::Pedido(d)) = pedido { d } else { Depois::Nada };
+                let entrou = trancar(depois);
                 if entrou && a.abrir_matrix {
                     abrir_o_matrix(shell.as_deref());
                 }
@@ -137,6 +138,29 @@ pub fn rodar(shell: Option<std::path::PathBuf>) -> Result<()> {
         }
         Ok(())
     }
+}
+
+/// Com a nossa entrada no login do Windows, quem tranca é o Windows, e a tela dele é a nossa: é a
+/// tranca de verdade do sistema. `true` se a pessoa já entrou, na nossa área.
+pub fn trancar(depois: Depois) -> bool {
+    let seguir = move || {
+        let a = match depois {
+            Depois::Nada => return,
+            Depois::Suspender => energia::Acao::Suspender,
+            Depois::Hibernar => energia::Acao::Hibernar,
+        };
+        std::thread::spawn(move || {
+            std::thread::sleep(ASSENTAR);
+            energia::fazer(a, false)
+        });
+    };
+    if entrada::instalada() {
+        if area::seguro().is_ok() {
+            seguir();
+        }
+        return false;
+    }
+    area::trancar(None, seguir) == area::Fim::Entrou
 }
 
 pub fn abrir_o_matrix(shell: Option<&std::path::Path>) {

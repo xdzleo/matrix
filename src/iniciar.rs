@@ -26,7 +26,7 @@
 use crate::barra_console::{Acao, Ancora, Jogo};
 use crate::console_model::PowerAction;
 use crate::iniciar_apps::{self as apps, Entrada, Escolhas};
-use crate::iniciar_vidro::{Celula, Cena, Lista, Medidas, Modo, Onde, Painel, COLUNAS};
+use crate::iniciar_vidro::{BLOQUEAR, Celula, Cena, Lista, Medidas, Modo, Onde, Painel, COLUNAS};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -811,6 +811,7 @@ impl Menu {
                 self.ir_para_letra(i);
                 Feito::Nada
             }
+            Onde::Energia(BLOQUEAR) => Feito::Fecha(Acao::Bloquear),
             Onde::Energia(i) if i > 0 && self.armado != Some(i) => {
                 self.armado = Some(i);
                 self.repintar();
@@ -1199,6 +1200,7 @@ mod tests {
         assert!(matches!(m.usar(Onde::Energia(1)), Feito::Fecha(Acao::Energia(PowerAction::Restart))));
         assert!(matches!(m.usar(Onde::Energia(2)), Feito::Nada), "armar um não confirma o outro");
         assert!(!m.voltar() && m.armado.is_none());
+        assert!(matches!(m.usar(Onde::Energia(BLOQUEAR)), Feito::Fecha(Acao::Bloquear)));
     }
 
     #[test]

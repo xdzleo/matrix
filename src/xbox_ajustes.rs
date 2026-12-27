@@ -101,6 +101,8 @@ const CATEGORIAS: [(&str, &[Bloco]); 6] = [
         ("Segurança do Windows", icon::KEY, Vai::Secao(Secao::Seguranca)),
         ("Volume e saída de áudio", icon::VOLUME, Vai::Secao(Secao::Som)),
         ("Opções de energia", ENERGIA, Vai::Sistema(Pagina::Boot)),
+        ("Suspensão e botões", icon::POWER, Vai::Secao(Secao::Energia)),
+        ("Tela de bloqueio", icon::CLOCK, Vai::Secao(Secao::Bloqueio)),
     ]),
     ("Conta", &[
         ("Entrada e contas", icon::ACCOUNT, Vai::Secao(Secao::Xbox)),
@@ -283,6 +285,8 @@ fn grupos(v: Vai, ui: &UiState) -> Colunas {
             Secao::Sistema => vec![("", vec![0]), ("", vec![3, L_VERSAO, L_ENERGIA, 2])],
             Secao::Emulators => vec![("Emuladores", (0..n).collect())],
             Secao::Tela => vec![("Tela", (0..telas).chain([L_RESOLUCAO]).collect()), ("Jogos", vec![telas, telas + 1]), ("Avançado", (telas + 2..n).collect())],
+            Secao::Bloqueio => vec![("", (0..n).collect())],
+            Secao::Energia => vec![("", (0..n).collect())],
             Secao::Seguranca => vec![("Proteções", vec![0, 1, 2]), ("Hypervisor", vec![3, 4])],
             Secao::Temas => vec![("Tema", (0..t).collect()), ("Fundo do Início", vec![t, t + 1]), ("Abertura e sons", (t + 2..n).collect())],
         },

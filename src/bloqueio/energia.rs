@@ -190,6 +190,12 @@ fn arquivo() -> PathBuf {
     super::ajustes::pasta().join("energia-originais.json")
 }
 
+/// O nome de um plano no arquivo. O `GUID::from` do `windows` cai com um texto torto.
+fn guid(s: &str) -> Option<GUID> {
+    let certo = s.len() == 36 && s.bytes().enumerate().all(|(i, b)| if [8, 13, 18, 23].contains(&i) { b == b'-' } else { b.is_ascii_hexdigit() });
+    certo.then(|| GUID::from(s))
+}
+
 /// `None` se o arquivo existe e não se lê: aí não se mexe em nada, para não perder o que valia.
 fn originais() -> Option<Originais> {
     match std::fs::read(arquivo()) {
@@ -236,7 +242,7 @@ pub fn restaurar() -> std::result::Result<(), String> {
     let mut falhas = Vec::new();
     let mut o = originais().ok_or("Não deu para ler a cópia dos valores de antes")?;
     o.retain(|p, regras| {
-        let Ok(g) = GUID::try_from(p.as_str()) else { return false };
+        let Some(g) = guid(p) else { return false };
         regras.retain(|&r, &mut v| match escrever_no(&g, r, v) {
             Ok(()) => false,
             // O plano foi apagado: não há onde devolver.
@@ -428,7 +434,8 @@ mod tests {
             assert!(r.serve(v.tomada) || matches!(r, Regra::ApagarTela | Regra::Dormir), "{r:?} {v:?}");
         }
         let g = plano().unwrap();
-        assert_eq!(GUID::try_from(format!("{g:?}").as_str()).unwrap(), g, "o plano vai e volta do arquivo");
+        assert_eq!(guid(&format!("{g:?}")), Some(g), "o plano vai e volta do arquivo");
+        assert!(guid("").is_none() && guid(&"-".repeat(36)).is_none());
     }
 
     #[test]

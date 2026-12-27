@@ -5,7 +5,9 @@
 //!
 //! * saiu com `ENTROU`: volta para a área de trabalho;
 //! * saiu com qualquer outra coisa, ou morreu: tranca pelo Windows ANTES de voltar (`seguro`);
+//! * o guarda morreu: a tela percebe na hora e faz o papel dele (`sem_guarda`);
 //! * alguém trocou de área com ela no ar (o Ctrl+Alt+Del cancelado, por exemplo): volta para a nossa.
+use super::chamar::{area_na_frente as na_frente, PADRAO};
 use super::tela::ENTROU;
 use std::time::{Duration, Instant};
 use windows::core::*;
@@ -15,9 +17,10 @@ use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::StationsAndDesktops::*;
 use windows::Win32::System::Threading::*;
 
-const PADRAO: &str = "Default";
 /// Quanto a tela tem para ficar pronta. Passou, tranca pelo Windows.
 const PRAZO: Duration = Duration::from_secs(8);
+/// De quem está trancando, do começo ao fim.
+const GUARDA: PCWSTR = w!("Local\\Matrix.Bloqueio");
 
 struct Dono(HANDLE);
 impl Drop for Dono {
@@ -45,17 +48,6 @@ impl Drop for Area {
     }
 }
 
-/// A área que recebe o teclado agora. `None`: é a do Windows (bloqueio, Ctrl+Alt+Del, administrador),
-/// que ninguém de fora abre.
-pub fn na_frente() -> Option<String> {
-    unsafe {
-        let a = Area(OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS).ok()?);
-        let (mut nome, mut n) = ([0u16; 128], 0);
-        GetUserObjectInformationW(HANDLE(a.0 .0), UOI_NAME, Some(nome.as_mut_ptr() as _), std::mem::size_of_val(&nome) as u32, Some(&mut n)).ok()?;
-        Some(String::from_utf16_lossy(&nome[..(n as usize / 2).saturating_sub(1).min(127)]))
-    }
-}
-
 fn padrao() -> Result<Area> {
     unsafe { OpenDesktopW(w!("Default"), DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_SWITCHDESKTOP.0).map(Area) }
 }
@@ -79,15 +71,46 @@ fn voltar() {
     }
 }
 
-/// O bloqueio do Windows no lugar do nosso.
-fn seguro() -> Result<()> {
+/// O bloqueio do Windows: no lugar do nosso, ou com a nossa tela dentro dele (`native/entrada`).
+pub fn seguro() -> Result<()> {
     unsafe { LockWorkStation()? };
     // A ordem é só um pedido: espera a área dele tomar a frente antes de largar a nossa.
     let fim = Instant::now() + Duration::from_secs(5);
     while na_frente().is_some() && Instant::now() < fim {
         std::thread::sleep(Duration::from_millis(20));
     }
-    Ok(())
+    if na_frente().is_some() { Err(E_FAIL.into()) } else { Ok(()) }
+}
+
+/// A nossa não serve mais: entrega ao Windows. Se ele não trancou daqui, tranca da área de trabalho.
+/// O teste ao vivo só volta: ele promete abrir sozinho, dê no que der.
+fn largar(teste: bool) {
+    if teste {
+        return voltar();
+    }
+    let trancou = seguro().is_ok();
+    voltar();
+    if !trancou {
+        let _ = seguro();
+    }
+}
+
+/// Na tela: espera o guarda morrer. O Windows larga a trava de quem morre, e sem ele ninguém traria a
+/// pessoa de volta depois do PIN.
+pub fn sem_guarda(teste: bool) {
+    unsafe {
+        let Ok(h) = OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, GUARDA).map(Dono) else { return };
+        if !morreu(&h) {
+            return;
+        }
+    }
+    largar(teste);
+    std::process::exit(1)
+}
+
+/// Só volta quando o dono da trava se vai. `false`: não deu para esperar.
+unsafe fn morreu(trava: &Dono) -> bool {
+    [WAIT_ABANDONED, WAIT_OBJECT_0].contains(&WaitForSingleObject(trava.0, INFINITE))
 }
 
 /// Como acabou.
@@ -104,7 +127,7 @@ pub enum Fim {
 /// `teste`: a tela se abre sozinha depois desse tempo.
 pub fn trancar(teste: Option<Duration>, trancou: impl FnOnce()) -> Fim {
     unsafe {
-        let Ok(unica) = CreateMutexW(None, true, w!("Local\\Matrix.Bloqueio")).map(Dono) else { return Fim::JaEstava };
+        let Ok(unica) = CreateMutexW(None, true, GUARDA).map(Dono) else { return Fim::JaEstava };
         if GetLastError() == ERROR_ALREADY_EXISTS || na_frente().as_deref() != Some(PADRAO) {
             return Fim::JaEstava;
         }
@@ -114,9 +137,8 @@ pub fn trancar(teste: Option<Duration>, trancou: impl FnOnce()) -> Fim {
             Ok(true) => Fim::Entrou,
             Ok(false) => Fim::PeloWindows,
             Err(e) => {
-                eprintln!("bloqueio: {e}; tranca pelo Windows");
-                let _ = seguro();
-                voltar();
+                eprintln!("bloqueio: {e}");
+                largar(teste.is_some());
                 Fim::PeloWindows
             }
         }
@@ -153,10 +175,7 @@ unsafe fn tentar(teste: Option<Duration>, trancou: impl FnOnce()) -> Result<bool
         }
     }
     let entrou = filho.codigo() == Some(ENTROU);
-    if !entrou {
-        seguro()?;
-    }
-    voltar();
+    if entrou { voltar() } else { largar(teste.is_some()) }
     Ok(entrou)
 }
 
@@ -195,5 +214,25 @@ mod tests {
     #[test]
     fn sabe_qual_area_esta_na_frente() {
         assert!(super::na_frente().is_none_or(|n| !n.is_empty()));
+    }
+
+    #[test]
+    fn a_tela_percebe_o_guarda_que_morre() {
+        use super::*;
+        let nome = HSTRING::from(format!("Local\\Matrix.Teste.Guarda.{}", std::process::id()));
+        let (n, (tem, veja), (morre, ordem)) = (nome.clone(), std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+        let guarda = std::thread::spawn(move || {
+            let h = unsafe { CreateMutexW(None, true, &n) }.unwrap();
+            tem.send(()).unwrap();
+            let _ = ordem.recv();
+            // Vai embora sem soltar a trava, como quem é morto.
+            let _ = h;
+        });
+        veja.recv().unwrap();
+        let h = Dono(unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, &nome) }.unwrap());
+        assert_eq!(unsafe { WaitForSingleObject(h.0, 50) }, WAIT_TIMEOUT, "com ele vivo, espera");
+        morre.send(()).unwrap();
+        guarda.join().unwrap();
+        assert!(unsafe { morreu(&h) });
     }
 }

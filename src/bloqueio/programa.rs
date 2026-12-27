@@ -3,6 +3,8 @@
 pub mod ajustes;
 #[path = "area.rs"]
 pub mod area;
+#[path = "chamar.rs"]
+pub mod chamar;
 #[path = "cofre.rs"]
 pub mod cofre;
 #[path = "dados.rs"]

@@ -98,6 +98,8 @@ pub enum Acao {
     AbrirApp { id: String, nome: String, exe: String, tela: isize },
     /// Suspender, reiniciar ou desligar, já confirmado.
     Energia(crate::console_model::PowerAction),
+    /// Trancar o PC.
+    Bloquear,
 }
 
 /// Onde e com que cara o menu Iniciar abre.

@@ -39,6 +39,25 @@ pub enum Modo {
     #[default]
     Pin,
     Senha,
+    /// A senha com um teclado embaixo, para quem só tem o controle, o mouse ou o dedo.
+    Teclas(Folha),
+}
+
+/// O que está nas teclas do teclado da tela.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Folha {
+    pub maiuscula: bool,
+    pub sinais: bool,
+}
+
+const LETRAS: &str = "1234567890qwertyuiopasdfghjklçzxcvbnm,.-";
+const SINAIS: &str = "!@#$%&*()_+=/\\|?:;<>[]{}\"'`~^úáàâãéêíóôõ";
+
+impl Folha {
+    pub fn letra(self, i: usize) -> Option<char> {
+        let c = if self.sinais { SINAIS } else { LETRAS }.chars().nth(i)?;
+        if self.maiuscula { c.to_uppercase().next() } else { Some(c) }
+    }
 }
 
 /// O que se pode apontar, focar ou apertar.
@@ -46,6 +65,14 @@ pub enum Modo {
 pub enum Onde {
     /// 1 a 9 são 0 a 8; depois `APAGAR`, o zero e `PRONTO`.
     Tecla(usize),
+    /// Uma letra do teclado da tela, contada da esquerda para a direita e de cima para baixo.
+    Letra(usize),
+    Maiuscula,
+    Sinais,
+    Espaco,
+    Apagar,
+    /// O campo da senha: abre o teclado da tela.
+    Campo,
     /// O botão da senha escrita.
     Entrar,
     /// Trocar o PIN pela senha, e de volta.
@@ -71,6 +98,9 @@ const RAIO: f32 = 30.;
 const PAINEL: f32 = 400.;
 const TECLA: (f32, f32, f32) = (96., 64., 12.);
 const DIGITOS: f32 = 210.;
+/// O teclado da tela: dez colunas, e embaixo a fileira com as larguras do resto.
+const LETRA: (f32, f32, f32) = (67., 50., 8.);
+const EMBAIXO: [(Onde, f32); 5] = [(Onde::Maiuscula, 102.), (Onde::Sinais, 102.), (Onde::Espaco, 256.), (Onde::Apagar, 102.), (Onde::Entrar, 148.)];
 
 impl Medidas {
     pub fn nova(w: i32, h: i32) -> Self {
@@ -84,8 +114,14 @@ impl Medidas {
     }
 
     pub fn painel(&self, modo: Modo) -> Rect {
-        let (w, h) = (self.un(PAINEL), self.un(if modo == Modo::Pin { 622. } else { 386. }));
-        rect(((self.w - w) / 2.).round(), (self.h * 0.575 - h / 2.).round().max(0.), w, h)
+        let (w, h, meio) = match modo {
+            Modo::Pin => (PAINEL, 622., 0.575),
+            Modo::Senha => (PAINEL, 386., 0.575),
+            // Um pouco mais alto: largo assim, ele encostaria na música.
+            Modo::Teclas(_) => (800., 614., 0.545),
+        };
+        let (w, h) = (self.un(w), self.un(h));
+        rect(((self.w - w) / 2.).round(), (self.h * meio - h / 2.).round().max(0.), w, h)
     }
 
     /// Um pedaço do painel, com `y` contado do topo dele e no meio da largura.
@@ -98,6 +134,28 @@ impl Medidas {
         let (w, h, vao) = TECLA;
         let r = self.no_painel(Modo::Pin, 250., w * 3. + vao * 2., h);
         rect(r.x + (i % 3) as f32 * self.un(w + vao), r.y + (i / 3) as f32 * self.un(h + vao), self.un(w), self.un(h))
+    }
+
+    fn letra(&self, modo: Modo, i: usize) -> Rect {
+        let (w, h, vao) = LETRA;
+        let r = self.no_painel(modo, 262., w * 10. + vao * 9., h);
+        rect(r.x + (i % 10) as f32 * self.un(w + vao), r.y + (i / 10) as f32 * self.un(h + vao), self.un(w), self.un(h))
+    }
+
+    /// As teclas do teclado da tela, as letras primeiro.
+    fn teclado(&self, modo: Modo) -> Vec<(Onde, Rect)> {
+        let mut v: Vec<_> = (0..40).map(|i| (Onde::Letra(i), self.letra(modo, i))).collect();
+        let (de, y) = (v[0].1.x, self.letra(modo, 39).bottom() + self.un(LETRA.2));
+        // A última acaba onde acabam as letras, seja qual for o arredondamento.
+        let fim = v[9].1.right();
+        let mut x = 0.;
+        for (o, w) in EMBAIXO {
+            let a = de + self.un(x);
+            let b = if o == Onde::Entrar { fim } else { de + self.un(x + w) };
+            v.push((o, rect(a, y, b - a, self.un(LETRA.1))));
+            x += w + LETRA.2;
+        }
+        v
     }
 
     fn musica(&self) -> Rect {
@@ -125,7 +183,8 @@ impl Medidas {
         if c.pedindo {
             match c.modo {
                 Modo::Pin => v.extend((0..12).map(|i| (Onde::Tecla(i), self.tecla(i)))),
-                Modo::Senha => v.push((Onde::Entrar, self.no_painel(Modo::Senha, 262., 312., 50.))),
+                Modo::Senha => v.extend([(Onde::Campo, self.no_painel(c.modo, 166., 312., 50.)), (Onde::Entrar, self.no_painel(c.modo, 262., 312., 50.))]),
+                Modo::Teclas(_) => v.extend(self.teclado(c.modo)),
             }
             if !c.trocar.is_empty() {
                 v.push((Onde::Trocar, self.trocar(c.modo)));
@@ -139,7 +198,7 @@ impl Medidas {
     }
 
     fn trocar(&self, modo: Modo) -> Rect {
-        self.no_painel(modo, if modo == Modo::Pin { 564. } else { 326. }, 260., 42.)
+        self.no_painel(modo, match modo { Modo::Pin => 564., Modo::Senha => 326., Modo::Teclas(_) => 560. }, 260., 42.)
     }
 }
 
@@ -147,7 +206,7 @@ impl Medidas {
 pub fn vizinho(alvos: &[(Onde, Rect)], de: Option<Onde>, (dx, dy): (i32, i32)) -> Option<Onde> {
     let Some(r) = de.and_then(|d| alvos.iter().find(|a| a.0 == d)).map(|a| a.1) else {
         // Sem foco: o 5 do teclado, que é o meio, ou o primeiro que houver.
-        return alvos.iter().find(|a| a.0 == Onde::Tecla(4)).or(alvos.first()).map(|a| a.0);
+        return alvos.iter().find(|a| matches!(a.0, Onde::Tecla(4) | Onde::Letra(24))).or(alvos.first()).map(|a| a.0);
     };
     let conta = |q: &Rect| {
         let (x, y) = (q.cx() - r.cx(), q.cy() - r.cy());
@@ -671,12 +730,28 @@ impl Rosto {
                     }
                 }
             } else {
-                let q = dentro(m.no_painel(Modo::Senha, 166., 312., 50.));
+                let q = dentro(m.no_painel(c.modo, 166., 312., 50.));
                 p.fill(q, m.un(16.), fundo);
                 p.stroke(q, m.un(16.), m.un(1.5).max(1.), cor.texto.alpha(0.22));
-                let q = dentro(m.no_painel(Modo::Senha, 262., 312., 50.));
-                p.fill(q, m.un(16.), cor.acento);
-                por(p, l.texto, "Entrar", q, rgb(0x201508), true);
+                let raio = m.un(if c.modo == Modo::Senha { 16. } else { 12. });
+                let folha = if let Modo::Teclas(f) = c.modo { f } else { Folha::default() };
+                for (o, q) in m.alvos(&Cena { pedindo: true, modo: c.modo, ..Default::default() }) {
+                    let q = dentro(q);
+                    let acesa = o == Onde::Entrar || (o == Onde::Maiuscula && folha.maiuscula);
+                    let tinta = if acesa { rgb(0x201508) } else { cor.texto };
+                    if o != Onde::Campo {
+                        p.fill(q, raio, if acesa { cor.acento } else { fundo });
+                    }
+                    match o {
+                        Onde::Letra(i) => folha.letra(i).map_or((), |n| por(p, l.nome, n.encode_utf8(&mut [0; 4]), q, tinta, true)),
+                        Onde::Maiuscula => por(p, l.sinal_maior, "\u{E752}", q, tinta, true),
+                        Onde::Apagar => por(p, l.sinal_maior, "\u{E750}", q, tinta, true),
+                        Onde::Sinais => por(p, l.texto, if folha.sinais { "abc" } else { "!#ã" }, q, tinta, true),
+                        Onde::Espaco => por(p, l.pequena, "espaço", q, cor.fraco, true),
+                        Onde::Entrar => por(p, l.texto, "Entrar", q, tinta, true),
+                        _ => {}
+                    }
+                }
             }
         })?;
         let t = m.trocar(c.modo);
@@ -697,7 +772,7 @@ impl Rosto {
         let (m, raio) = (self.m, self.m.un(7.));
         let (total, cheios) = match c.modo {
             Modo::Pin => (c.digitados.max(4), c.digitados),
-            Modo::Senha => (c.digitados.min(NO_CAMPO), c.digitados.min(NO_CAMPO)),
+            _ => (c.digitados.min(NO_CAMPO), c.digitados.min(NO_CAMPO)),
         };
         let filhos = self.painel.content.Children()?;
         while self.pontos.len() < total {
@@ -796,7 +871,9 @@ impl Rosto {
     fn raio_de(&self, o: Onde) -> f32 {
         self.m.un(match o {
             Onde::Tecla(_) => 20.,
-            Onde::Entrar => 16.,
+            Onde::Entrar if self.cena.modo == Modo::Senha => 16.,
+            Onde::Campo => 16.,
+            Onde::Letra(_) | Onde::Maiuscula | Onde::Sinais | Onde::Espaco | Onde::Apagar | Onde::Entrar => 12.,
             _ => 25.,
         })
     }
@@ -915,9 +992,9 @@ impl Rosto {
 
 fn grupo(o: Onde) -> u8 {
     match o {
-        Onde::Tecla(_) | Onde::Entrar | Onde::Trocar => 0,
         Onde::Musica(_) => 1,
         Onde::Energia(_) => 2,
+        _ => 0,
     }
 }
 
@@ -948,7 +1025,7 @@ mod tests {
     fn nada_se_encosta_nem_sai_da_tela() {
         for (w, h) in [(3840, 2160), (1920, 1080), (1366, 768), (1280, 800), (3440, 1440), (1080, 1920)] {
             let m = Medidas::nova(w, h);
-            for modo in [Modo::Pin, Modo::Senha] {
+            for modo in [Modo::Pin, Modo::Senha, Modo::Teclas(Folha::default())] {
                 let v = m.alvos(&cena(modo));
                 for (i, (o, r)) in v.iter().enumerate() {
                     assert!(r.x >= 0. && r.y >= 0. && r.right() <= m.w && r.bottom() <= m.h, "{w}x{h} {o:?} {r:?}");
@@ -957,6 +1034,8 @@ mod tests {
                     }
                 }
                 let p = m.painel(modo);
+                let q = m.musica();
+                assert!(p.x >= q.right() || p.bottom() <= q.y || (w as f32 / h as f32) < 1.5, "{w}x{h} {modo:?} em cima da música");
                 for (o, r) in v.iter().filter(|a| grupo(a.0) == 0) {
                     assert!(r.x >= p.x && r.right() <= p.right() && r.bottom() <= p.bottom(), "{o:?} fora do painel");
                 }
@@ -967,7 +1046,7 @@ mod tests {
     #[test]
     fn o_direcional_chega_em_tudo_e_volta() {
         let m = Medidas::nova(1920, 1080);
-        for modo in [Modo::Pin, Modo::Senha] {
+        for modo in [Modo::Pin, Modo::Senha, Modo::Teclas(Folha::default())] {
             let v = m.alvos(&cena(modo));
             let mut visto = vec![vizinho(&v, None, (0, 1)).unwrap()];
             let mut i = 0;
@@ -986,6 +1065,21 @@ mod tests {
         assert_eq!(vizinho(&v, None, (1, 0)), Some(Onde::Tecla(4)));
         assert_eq!(vizinho(&v, Some(Onde::Tecla(4)), (1, 0)), Some(Onde::Tecla(5)));
         assert_eq!(vizinho(&v, Some(Onde::Tecla(7)), (0, 1)), Some(Onde::Tecla(ZERO)));
+    }
+
+    #[test]
+    fn o_teclado_da_tela_escreve_qualquer_senha_comum() {
+        let folha = |maiuscula, sinais| (0..41).filter_map(|i| Folha { maiuscula, sinais }.letra(i)).collect::<String>();
+        let todas = [folha(false, false), folha(true, false), folha(false, true), folha(true, true)];
+        assert!(todas.iter().all(|f| f.chars().count() == 40), "{todas:?}");
+        let tudo = todas.concat();
+        // O teclado comum inteiro, e os acentos do português.
+        for c in (0x21u8..0x7f).map(char::from).chain("áàâãéêíóôõúçÁÀÂÃÉÊÍÓÔÕÚÇ".chars()) {
+            assert!(tudo.contains(c), "falta {c}");
+        }
+        for f in [&todas[0], &todas[2]] {
+            assert!(f.chars().enumerate().all(|(i, c)| f.chars().skip(i + 1).all(|d| d != c)), "repetida em {f}");
+        }
     }
 
     #[test]

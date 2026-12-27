@@ -36,7 +36,8 @@ fn icone_da(secao: SettingsSection) -> char {
         S::Sistema => ic::ENGRENAGEM,
         S::Emulators => ic::FLIPER,
         S::Tela => ic::TELA,
-        S::Seguranca => ic::ESCUDO,
+        S::Seguranca | S::Bloqueio => ic::ESCUDO,
+        S::Energia => ic::ENERGIA,
     }
 }
 

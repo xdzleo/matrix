@@ -162,8 +162,12 @@ pub struct Medidas {
     pub titulo_recentes: Rect,
     pub recentes: Rect,
     pub rodape: Rect,
-    pub energia: [Rect; 3],
+    /// Suspender, reiniciar, desligar e, à esquerda deles e só com o sinal, `BLOQUEAR`.
+    pub energia: [Rect; 4],
 }
+
+/// O botão que tranca o PC, entre os de energia.
+pub const BLOQUEAR: usize = 3;
 
 impl Medidas {
     /// `altura`: a da barra, que dá o tamanho de tudo. `cabe`: a largura da tela e o que há da barra
@@ -183,7 +187,9 @@ impl Medidas {
         let botao = u(136.);
         let rodape = rect(borda, h - u(62.), dentro, u(52.));
         let (bw, bh, vao) = (u(90.), u(36.), u(6.));
-        let energia = [0., 1., 2.].map(|i| rect(rodape.right() - bw - (bw + vao) * (2. - i), rodape.y + ((rodape.h - bh) / 2.).round(), bw, bh));
+        let topo = rodape.y + ((rodape.h - bh) / 2.).round();
+        let [a, b, c] = [2., 1., 0.].map(|i| rect(rodape.right() - bw - (bw + vao) * i, topo, bw, bh));
+        let energia = [a, b, c, rect(a.x - vao - bh, topo, bh, bh)];
         let recentes = rect(borda, rodape.y - u(6.) - u(LINHA), dentro, u(LINHA));
         let calha = if tudo { u(CALHA) } else { 0. };
         let grade = match modo {
@@ -309,7 +315,7 @@ impl Medidas {
         [Onde::Busca, Onde::Botao]
             .into_iter()
             .chain((0..l.abas).map(Onde::Aba))
-            .chain((0..3).map(Onde::Energia))
+            .chain((0..4).map(Onde::Energia))
             .chain(da_grade.map(Onde::Grade))
             .chain((0..l.recentes).map(Onde::Recente))
             .chain((0..l.letras.len()).map(Onde::Letra))
@@ -357,6 +363,9 @@ impl Medidas {
             (Onde::Recente(i), 1, _) => Onde::Recente((i + 1).min(l.recentes.saturating_sub(1))),
             (Onde::Recente(i), _, -1) => ultima(i).unwrap_or(Onde::Busca),
             (Onde::Recente(i), _, 1) => da_energia(i),
+            (Onde::Energia(0 | BLOQUEAR), -1, _) => Onde::Energia(BLOQUEAR),
+            (Onde::Energia(BLOQUEAR), 1, _) => Onde::Energia(0),
+            (Onde::Energia(BLOQUEAR), _, -1) => self.vizinho(Onde::Energia(0), 0, -1, l),
             (Onde::Energia(i), -1, _) => Onde::Energia(i.saturating_sub(1)),
             (Onde::Energia(i), 1, _) => Onde::Energia((i + 1).min(2)),
             (Onde::Energia(i), _, -1) => dos_recentes(sobre_a_energia(i)).or(ultima(sobre_a_energia(i))).unwrap_or(if l.abas > 0 { Onde::Aba(l.aba) } else { Onde::Busca }),
@@ -897,8 +906,8 @@ impl Painel {
         let u = |v: f32| (v * k).round();
         let r = m.rodape;
         let topo = r.y - u(4.);
-        // Os três à direita; à esquerda, o aviso do que espera o segundo aperto ou os botões do controle.
-        let cabe = m.energia[0].x - r.x - u(10.);
+        // Os quatro à direita; à esquerda, o aviso do que espera o segundo aperto ou os botões do controle.
+        let cabe = m.energia[BLOQUEAR].x - r.x - u(10.);
         let aviso = cena.armado.as_ref().and_then(|(_, t)| em_linhas(f, t, cabe as i32, r.h as i32, c.texto));
         self.casa.rodape.paint(m.w, m.h - topo, 1., |p: &mut Painter| {
             p.fill(rect(r.x, 0., r.w, 1.), 0., Color::WHITE.alpha(0.13));
@@ -930,7 +939,7 @@ impl Painel {
                     x += larga + perto + w + longe;
                 }
             }
-            for (i, (sinal, nome)) in [("\u{E708}", "Suspender"), ("\u{E777}", "Reiniciar"), ("\u{E7E8}", "Desligar")].into_iter().enumerate() {
+            for (i, (sinal, nome)) in [("\u{E708}", "Suspender"), ("\u{E777}", "Reiniciar"), ("\u{E7E8}", "Desligar"), ("\u{E72E}", "")].into_iter().enumerate() {
                 let e = m.energia[i];
                 let e = rect(e.x, e.y - topo, e.w, e.h);
                 let espera = cena.armado.as_ref().is_some_and(|a| a.0 == i);
@@ -940,7 +949,14 @@ impl Painel {
                     p.fill(e, u(16.), Color::WHITE.alpha(0.06));
                 }
                 let nome = if espera { "Confirmar" } else { nome };
-                let (ws, wn) = (u(16.), largura(f.pequena, nome) as f32 + 1.);
+                let ws = u(16.);
+                if nome.is_empty() {
+                    if let Some(t) = escrever(f.sinal, sinal, e.w as i32, e.h as i32, c.texto.alpha(0.9), true) {
+                        p.image_at(&t, e.x, e.y);
+                    }
+                    continue;
+                }
+                let wn = largura(f.pequena, nome) as f32 + 1.;
                 let x = e.x + ((e.w - ws - u(3.) - wn) / 2.).round();
                 if let Some(t) = escrever(f.sinal, sinal, ws as i32, e.h as i32, c.texto.alpha(0.9), true) {
                     p.image_at(&t, x, e.y);
@@ -1217,7 +1233,7 @@ mod tests {
                         assert!(a.right() <= b.x || b.right() <= a.x || a.bottom() <= b.y || b.bottom() <= a.y, "{altura} {modo:?}: {a:?} e {b:?}");
                     }
                 }
-                assert!(m.energia.windows(2).all(|e| e[0].right() < e[1].x) && m.energia[2].right() <= m.w);
+                assert!(m.energia[..3].windows(2).all(|e| e[0].right() < e[1].x) && m.energia[2].right() <= m.w && m.energia[BLOQUEAR].right() < m.energia[0].x);
                 assert_eq!(m.janela, Medidas::novas(altura, cabe, Modo::Fixados).janela, "a janela do desenho não muda");
                 assert!(m.canto.0 >= 0. && m.canto.1 >= 0. && m.canto.0 + m.w <= m.janela.0);
                 assert_eq!(m.janela.1 - m.canto.1 - m.h, (MARGEM * m.k).round(), "o pé não sai do lugar");
@@ -1267,7 +1283,7 @@ mod tests {
     fn o_clique_acha_o_que_se_ve() {
         let m = Medidas::novas(180, (3840., 1980.), Modo::Fixados);
         let l = Lista { recentes: 6, ..Lista::corrida(12, 6) };
-        for o in [Onde::Busca, Onde::Botao, Onde::Grade(0), Onde::Grade(11), Onde::Recente(5), Onde::Energia(0), Onde::Energia(2)] {
+        for o in [Onde::Busca, Onde::Botao, Onde::Grade(0), Onde::Grade(11), Onde::Recente(5), Onde::Energia(0), Onde::Energia(2), Onde::Energia(BLOQUEAR)] {
             let r = m.lugar(o, &l).unwrap();
             assert_eq!(m.em(r.cx(), r.cy(), &l), Some(o));
         }
@@ -1304,6 +1320,7 @@ mod tests {
         assert_eq!(anda(Onde::Grade(7), 0, 1, 8, 6), Onde::Recente(1));
         assert_eq!(anda(Onde::Recente(5), 0, 1, 8, 6), Onde::Energia(2));
         assert_eq!(anda(Onde::Energia(0), 0, -1, 8, 2), Onde::Recente(1));
+        assert_eq!([(Onde::Energia(0), -1, 0), (Onde::Energia(BLOQUEAR), 1, 0), (Onde::Energia(BLOQUEAR), 0, -1)].map(|(o, x, y)| anda(o, x, y, 8, 2)), [Onde::Energia(BLOQUEAR), Onde::Energia(0), Onde::Recente(1)]);
         // Sem nada na busca, sobra o que há.
         assert_eq!(anda(Onde::Busca, 0, 1, 0, 0), Onde::Energia(0));
         assert_eq!(anda(Onde::Energia(1), 0, -1, 0, 0), Onde::Busca);
@@ -1317,7 +1334,7 @@ mod tests {
         let das_corridas = [0, 1, 6, 7, 12, 40].into_iter().flat_map(|i| [0, 1, 6].map(|recentes| (&m, Lista { recentes, ..Lista::corrida(i, 6) })));
         let das_letras = [vec![], vec![1], vec![2, 20, 1], vec![9, 9, 30]].into_iter().map(|v| (&tudo, letras(&v, tudo.colunas)));
         for (m, l) in das_corridas.chain(das_letras) {
-            let todos: Vec<Onde> = [Onde::Busca, Onde::Botao].into_iter().chain((0..l.abas).map(Onde::Aba)).chain((0..3).map(Onde::Energia)).chain((0..l.itens()).map(Onde::Grade)).chain((0..l.recentes).map(Onde::Recente)).collect();
+            let todos: Vec<Onde> = [Onde::Busca, Onde::Botao].into_iter().chain((0..l.abas).map(Onde::Aba)).chain((0..4).map(Onde::Energia)).chain((0..l.itens()).map(Onde::Grade)).chain((0..l.recentes).map(Onde::Recente)).collect();
             // Da busca se chega a todos só com o direcional, sem cair fora, e de todos se volta a ela.
             for de in &todos {
                 let mut vistos = vec![*de];

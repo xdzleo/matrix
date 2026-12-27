@@ -228,7 +228,9 @@ mod tests {
     fn relogio_mexido_nao_tranca_para_sempre() {
         let p = arquivo_de_teste("relogio");
         definir_em(&p, "2580", 1000).unwrap();
-        (0..5).for_each(|_| drop(conferir_em(&p, "1111", 1_000_000)));
+        for _ in 0..5 {
+            conferir_em(&p, "1111", 1_000_000);
+        }
         assert_eq!(conferir_em(&p, "2580", 10), Resposta::Espere(30), "nunca mais que o castigo");
         let _ = std::fs::remove_file(&p);
     }

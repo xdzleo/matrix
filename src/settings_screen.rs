@@ -206,12 +206,14 @@ fn section_icon(section: Section) -> char {
         Section::Emulators => icon::LIBRARY,
         Section::Tela => icon::MONITOR,
         Section::Seguranca => icon::KEY,
+        Section::Bloqueio => icon::CLOCK,
+        Section::Energia => icon::POWER,
         Section::Temas => icon::APPS,
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum End {
+#[derive(Clone, Copy, Debug)]
+pub enum End {
     Arrow,
     /// A linha só informa.
     Nada,
@@ -220,13 +222,17 @@ pub(crate) enum End {
     Exit,
 }
 struct Action<'a> {
-    label: &'static str,
+    label: &'a str,
     detail: &'a str,
     glyph: char,
     end: End,
 }
 fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
+    if let Some(l) = da_tranca(section, ui).and_then(|v| v.get(index)) {
+        return Action { label: &l.titulo, detail: &l.detalhe, glyph: l.glifo, end: l.fim };
+    }
     let (label, detail, glyph, end) = match (section, index) {
+        (Section::Bloqueio | Section::Energia, _) => ("", "", icon::POWER, End::Nada),
         (Section::Fontes, 0) => (
             "Adicionar fonte",
             "Copie o endereço e aperte A: o campo abre preenchido. Ou digite com o controle.",
@@ -693,8 +699,8 @@ pub fn switch_state(ui: &UiState, section: usize, index: usize) -> f32 {
 
 /// O passo entre as categorias do trilho. 64 cabia nove; com a décima (Tela)
 /// a última saía do painel de 604 px.
-// 15 categorias cabem no painel de 630: 15 × 42 = 630.
-const RAIL_PITCH: f32 = 42.0;
+// 17 categorias cabem no painel de 630: 17 × 37 = 629.
+const RAIL_PITCH: f32 = 37.0;
 
 /// Quantas linhas de opção cabem sem rolar.
 pub const VISIBLE_ROWS: usize = 5;
@@ -820,6 +826,25 @@ pub fn trocar_aparelhos(ui: &mut UiState, novos: Vec<crate::aparelhos::Aparelho>
     ui.settings_action = (CONTROLE_FIXAS + linha).min(action_count(Section::Controle, ui) - 1);
 }
 
+/// As linhas da tela de bloqueio e da energia, que mudam com o PC (ver `bloqueio::no_matrix`).
+pub fn da_tranca(section: Section, ui: &UiState) -> Option<&[crate::bloqueio::no_matrix::Linha]> {
+    match section {
+        Section::Bloqueio => Some(&ui.tranca.bloqueio),
+        Section::Energia => Some(&ui.tranca.energia),
+        _ => None,
+    }
+}
+
+/// Chegou o estado novo: o foco fica na mesma linha, mesmo que outra tenha entrado antes dela.
+pub fn trocar_tranca(ui: &mut UiState, novo: crate::bloqueio::no_matrix::Painel) {
+    let secao = Section::ALL[ui.settings_section.min(Section::ALL.len() - 1)];
+    let foco = da_tranca(secao, ui).map(|v| v.get(ui.settings_action).map(|l| l.faz));
+    ui.tranca = novo;
+    if let (Some(faz), Some(v)) = (foco, da_tranca(secao, ui)) {
+        ui.settings_action = v.iter().position(|l| Some(l.faz) == faz).unwrap_or(ui.settings_action.min(v.len().saturating_sub(1)));
+    }
+}
+
 /// O recado de uma tela que o Windows não enxerga agora (o A e o X sobre ela).
 pub fn recado_da_ausente(nome: &str) -> String {
     format!("O Windows não está vendo {nome} agora: ligue a tela no botão dela ou confira o cabo e a entrada")
@@ -830,6 +855,8 @@ pub fn action_count(section: Section, ui: &UiState) -> usize {
         Section::Fontes => FONTES_ACTIONS + ui.sources.len(),
         Section::Xbox => XBOX_ACTIONS + ui.loja_contas.len() + ui.xbox_contas.len(),
         Section::Tela => screen_choices(ui).len() + 5,
+        Section::Bloqueio => ui.tranca.bloqueio.len(),
+        Section::Energia => ui.tranca.energia.len(),
         Section::Controle => section.actions() + ui.aparelhos.len() + crate::baterias::sem_linha(&ui.aparelhos, &ui.baterias).count(),
         _ => section.actions(),
     }
@@ -1082,6 +1109,10 @@ fn estado_da_secao<'a>(section: Section, ui: &'a UiState, in_actions: bool, valu
             }
             None => ("Nenhum monitor encontrado", "Ligue um monitor para escolher a tela do console."),
         },
+        Section::Bloqueio | Section::Energia => {
+            let e = &ui.tranca.estados[(section == Section::Energia) as usize];
+            (e.0.as_str(), e.1.as_str())
+        }
         Section::Seguranca => {
             let s = &ui.seguranca;
             let n = s.desligadas();
@@ -1302,6 +1333,7 @@ pub(crate) fn recado(section: Section, ui: &UiState) -> &str {
         Section::Nuvem => ui.nuvem.recado.as_str(),
         Section::Sistema | Section::Som | Section::Tela | Section::Celular => ui.catalogue_status.as_str(),
         Section::Seguranca => ui.seguranca.mensagem.as_str(),
+        Section::Bloqueio | Section::Energia => ui.tranca.recado.as_str(),
         _ => "",
     }
 }

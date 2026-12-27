@@ -27,7 +27,7 @@ const PROTEGIDOS: &[&str] = &[
     "wininit.exe", "winlogon.exe", "services.exe", "lsass.exe", "lsaiso.exe", "svchost.exe",
     "fontdrvhost.exe", "dwm.exe", "sihost.exe", "ctfmon.exe", "msmpeng.exe", "audiodg.exe",
     "vitrine.exe", "vitrine_shell.exe", "vitrine_sensor.exe", "ui_bridge.exe", "steam_achievements.exe",
-    "torrent_host.exe", "xodus-service.exe", "matrix_celular.exe", "matrix_retomar_host.exe",
+    "torrent_host.exe", "xodus-service.exe", "matrix_celular.exe", "matrix_retomar_host.exe", "matrix_bloqueio.exe",
 ];
 
 pub fn protegido(nome: &str) -> bool {

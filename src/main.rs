@@ -3897,6 +3897,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut cartuchos_enviados: Option<(Vec<cartuchos_preparo::Jogo>, bool)> = None;
     let mut cartuchos_confirma: Option<std::time::Instant> = None;
     let mut cartuchos_visto = false;
+    let mut tranca_lida = false;
     let mut cartuchos_at = std::time::Instant::now() - std::time::Duration::from_secs(20);
     frases_dos_cartuchos(&mut ui, false);
     let mut ventoinhas = fans::Fans::new(if background_test { fans::Choice::default() } else { fans::load() });
@@ -3994,6 +3995,10 @@ unsafe fn run() -> windows::core::Result<()> {
     boot_mark("servicos: xbox e celular");
     // VBS, assinatura de drivers e Secure Boot: lidos em segundo plano.
     let mut protecoes = seguranca::Seguranca::new();
+    // O bloqueio e a energia. Com a tela dele na frente, o controle não mexe no que está atrás.
+    let _ = input::COBERTO.set(bloqueio::chamar::coberto);
+    let mut tranca = bloqueio::no_matrix::Servico::new(console_test || background_test || shot.is_some() || sample_library);
+    if frame_limit.is_none() && bench_entrada == 0 { tranca.comecar(); }
     // A entrada do Run (1.19.8) vira a tarefa de login, em segundo plano: a abertura não espera o schtasks.
     std::thread::spawn(inicio::migrar);
     ui.inicia_com_windows = inicio::ligado() || std::env::args().any(|a| a == "--minimizado");
@@ -5249,6 +5254,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     foco_trava::liberar();
                     let _=std::thread::Builder::new().name("matrix-abrir".into()).spawn(move||launch::abrir_sem_admin(&format!(r"shell:AppsFolder\{id}")));
                 }
+                barra_console::Acao::Bloquear=>if background_test||console_test{eprintln!("bloquear, SÓ TESTE");}else{bloqueio::chamar::bloquear();}
                 barra_console::Acao::Energia(acao)=>{
                     if background_test||console_test{eprintln!("energia, SÓ TESTE: {acao:?}");}
                     else{
@@ -10111,6 +10117,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 }
             }
             if let Some(e) = protecoes.tomar() { ui.seguranca = e; dirty = true; }
+            if let Some(p) = tranca.tomar() { settings_screen::trocar_tranca(&mut ui, p); dirty = true; }
             let secao_antes = ui.settings_section;
             let escolhida = settings_screen::navigate(&mut ui, pending.up, pending.down,
                 pending.left, pending.right, pending.accept, pending.favorite, pending.tab_prev, pending.tab_next);
@@ -10127,6 +10134,7 @@ unsafe fn run() -> windows::core::Result<()> {
             let secao = layout::SettingsSection::ALL[ui.settings_section];
             // Entrar em Segurança lê de novo: o estado pode ter mudado por fora.
             if secao == layout::SettingsSection::Seguranca && secao_antes != ui.settings_section { protecoes.atualizar(); }
+            if settings_screen::da_tranca(secao, &ui).is_some() && (secao_antes != ui.settings_section || !tranca_lida) { tranca_lida = true; tranca.atualizar(); }
             // O mesmo para a Steam e o plugin: a pessoa pode ter instalado algo agora há pouco.
             if secao == layout::SettingsSection::Aplicativos && (secao_antes != ui.settings_section || !cartuchos_visto) {
                 cartuchos_visto = true;
@@ -10158,7 +10166,11 @@ unsafe fn run() -> windows::core::Result<()> {
                                 _ => seguranca::Mudanca::Reiniciar,
                             });
                         }
-                    }                    (layout::SettingsSection::Emulators, _) => {
+                    }
+                    (layout::SettingsSection::Bloqueio | layout::SettingsSection::Energia, linha) => {
+                        if let Some(l) = settings_screen::da_tranca(secao, &ui).and_then(|v| v.get(linha)) { tranca.apertar(l.faz); }
+                    }
+                    (layout::SettingsSection::Emulators, _) => {
                         ui.system.page=system_panel::Page::Emulators;ui.system.selected=0;ui.screen=layout::Screen::SystemPanel;
                         ui.system.busy=system_panel.send(system_panel::Command::Emulator(emulators::Work::Home));
                     }

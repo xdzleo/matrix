@@ -21,7 +21,7 @@
 #[path = "../secrets.rs"] mod secrets;
 #[path = "../smooth/mod.rs"] mod smooth;
 #[path = "../update_store.rs"] mod update_store;
-mod controller_glyphs { pub use crate::controller_family::{Family, Preference}; }
+mod controller_glyphs { pub use crate::controller_family::Family; }
 mod motion {
     /// Os "efeitos de animação" do Windows estão desligados?
     pub fn system_prefers_reduced() -> bool {
@@ -31,7 +31,7 @@ mod motion {
     }
 }
 
-use bloqueio::{ajustes::Ajustes, area, energia, entrada, residente, tela};
+use bloqueio::{ajustes::Ajustes, area, chamar::Depois, entrada, residente, tela};
 use std::time::Duration;
 use windows::Win32::Foundation::HANDLE;
 
@@ -66,24 +66,18 @@ fn main() {
         dizer(entrada::atualizar(&Ajustes::ler()))
     } else if tem("--residente") {
         residente::rodar(valor("--shell").map(Into::into)).map_or(1, |()| 0)
-    } else if tem("--bloquear") || teste.is_some() {
+    } else if teste.is_some() {
+        area::trancar(teste, || ()) as i32
+    } else if tem("--bloquear") {
         let depois = match valor("--depois") {
-            Some("suspender") => Some(energia::Acao::Suspender),
-            Some("hibernar") => Some(energia::Acao::Hibernar),
-            _ => None,
+            Some("suspender") => Depois::Suspender,
+            Some("hibernar") => Depois::Hibernar,
+            _ => Depois::Nada,
         };
-        let fim = area::trancar(teste, || {
-            if let Some(a) = depois {
-                std::thread::spawn(move || {
-                    std::thread::sleep(residente::ASSENTAR);
-                    energia::fazer(a, false)
-                });
-            }
-        });
-        if fim == area::Fim::Entrou && Ajustes::ler().abrir_matrix {
+        if residente::trancar(depois) && Ajustes::ler().abrir_matrix {
             residente::abrir_o_matrix(valor("--shell").map(std::path::Path::new));
         }
-        fim as i32
+        0
     } else {
         2
     };

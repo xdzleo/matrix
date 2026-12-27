@@ -274,6 +274,9 @@ impl EventQueue {
     /// velho não interessa mais do que manter a leitura em dia. Esperar aqui
     /// seria trocar a garantia de latência por completude que ninguém pediu.
     pub fn push(&self, event: InputEvent) -> bool {
+        if !passa_coberto(&event.kind) && calado() {
+            return true;
+        }
         while self.produzindo.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
             std::hint::spin_loop();
         }
@@ -480,7 +483,43 @@ pub fn bruto() -> Bruto {
 }
 /// Quem quer ver os botões de cada leitura sem ficar perguntando (o mouse do controle, que dorme).
 pub static AO_LER: std::sync::OnceLock<fn(u32)> = std::sync::OnceLock::new();
+/// Diz se uma tela de fora (a de bloqueio) está com a pessoa: aí os botões são dela, e não daqui.
+/// Quem não pergunta, como a própria tela de bloqueio, não define.
+pub static COBERTO: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock::new();
+/// O instante (QPC) da última olhada, com a resposta no bit de baixo.
+static CALADO: AtomicU64 = AtomicU64::new(0);
+
+fn calado() -> bool {
+    let Some(coberto) = COBERTO.get() else { return false };
+    let (agora, antes) = (qpc(), CALADO.load(Ordering::Acquire));
+    // Dez vezes por segundo, e só com o controle falando: parado, ninguém pergunta nada.
+    if antes != 0 && agora.saturating_sub(antes) < qpc_frequency() / 10 {
+        return antes & 1 != 0;
+    }
+    let c = coberto();
+    CALADO.store(agora & !1 | u64::from(c), Ordering::Release);
+    c
+}
+
+/// O que passa com a tela coberta: só o que não é a mão da pessoa.
+fn passa_coberto(k: &Kind) -> bool {
+    match k {
+        Kind::ControllerChanged(_) => true,
+        // Soltar o analógico passa: a lista que rolava com ele para.
+        Kind::Axis { x, y } => x.hypot(*y) < STICK_RELEASE,
+        _ => false,
+    }
+}
+
 pub(crate) fn publicar(b: Bruto) {
+    // O botão que abriu a tela de bloqueio pode chegar ainda apertado: só vale depois de solto.
+    static SOLTAR: AtomicBool = AtomicBool::new(false);
+    if calado() {
+        SOLTAR.store(true, Ordering::Relaxed);
+    } else if b.botoes == 0 {
+        SOLTAR.store(false, Ordering::Relaxed);
+    }
+    let b = if SOLTAR.load(Ordering::Relaxed) { Bruto { ligado: b.ligado, ..Bruto::default() } } else { b };
     *BRUTO.lock().unwrap_or_else(|e| e.into_inner()) = b;
     if let Some(avisar) = AO_LER.get() {
         avisar(b.botoes);
