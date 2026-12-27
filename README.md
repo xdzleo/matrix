@@ -50,6 +50,7 @@ de momentos diferentes; as capas são com o cache do Windows quente (a frio, 131
 | 💬 **Social** | Xbox, Discord, WhatsApp, Steam e Ubisoft na mesma tela |
 | 🧩 **Mods com um botão** | DLSS 5, RenoDX e Nexus Mods, direto da ficha |
 | ☁️ **Saves na nuvem** | Os do Xbox, baixados e enviados pela ficha |
+| 🔒 **Do login ao jogo** | Tela de bloqueio, menu Iniciar e barra próprios, e o Matrix já na tela ao ligar o PC |
 | 👥 **Duas pessoas, um PC** | Uma joga na TV, a outra usa o monitor |
 
 <table>
@@ -190,7 +191,7 @@ Xbox, PlayStation e Switch Pro. Os ícones na tela acompanham o seu.
 
 ## 📖 Saiba mais
 
-🆕 [Novidades da 3.2.3](docs/RELEASE-3.2.3.md) · 🛟 [Recuperação](docs/RECUPERACAO.md) ·
+🆕 [Novidades da 3.2.4](docs/RELEASE-3.2.4.md) · 🛟 [Recuperação](docs/RECUPERACAO.md) ·
 📥 [Downloads e clássicos](docs/DOWNLOADS-CLASSICOS.md) · 📦 [Extração e repacks](docs/HATCHZIP-E-REPACKS.md) ·
 👥 [Duas telas](docs/DUAS-TELAS.md) · 🎨 [O visual](DESIGN.md) · 🔧 [Compilar e medir](docs/DESENVOLVIMENTO.md)
 
