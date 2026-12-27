@@ -2,6 +2,7 @@
 //!
 //! Dela para cá: `vivo`, `pin 2580`, `livre`, `senha …`, `windows` (a pessoa quer a entrada do Windows).
 //! Daqui para lá: `errada N`, `espere S`, `sempin`, `recusou N`, `abriu`.
+use crate::cortina::Cortina;
 use crate::{cofre, senha};
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
@@ -44,25 +45,33 @@ fn mudar_quedas(f: impl FnOnce(u32) -> u32) {
     let _ = std::fs::write(cofre::arquivo_das_quedas(), f(quedas()).to_string());
 }
 
-/// `matrix_bloqueio.exe`, na mesma pasta desta DLL, que daqui em diante não sai mais da memória: o
-/// Windows pode soltá-la com as threads desta tela ainda no meio do código dela.
-fn programa() -> Option<PathBuf> {
-    use windows::core::PCWSTR;
+/// Esta DLL, que daqui em diante não sai mais da memória: o Windows pode soltá-la com as threads
+/// desta tela ainda no meio do código dela.
+pub fn prender() -> Option<windows::Win32::Foundation::HMODULE> {
     use windows::Win32::System::LibraryLoader::*;
+    let mut m = Default::default();
+    unsafe { GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, windows::core::PCWSTR(prender as *const u16), &mut m) }.ok()?;
+    Some(m)
+}
+
+/// `matrix_bloqueio.exe`, na mesma pasta desta DLL.
+fn programa() -> Option<PathBuf> {
     let mut b = [0u16; 1024];
-    let n = unsafe {
-        let mut m = Default::default();
-        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, PCWSTR(programa as *const u16), &mut m).ok()?;
-        GetModuleFileNameW(m, &mut b) as usize
-    };
+    let n = unsafe { windows::Win32::System::LibraryLoader::GetModuleFileNameW(prender()?, &mut b) } as usize;
     let ao_lado = PathBuf::from(String::from_utf16_lossy(&b[..n])).parent()?.join("matrix_bloqueio.exe");
     ao_lado.is_file().then_some(ao_lado)
 }
 
+/// A nossa tela vai tentar abrir, ou já caiu demais?
+pub fn vale_tentar() -> bool {
+    quedas() < QUEDAS
+}
+
 impl Fio {
     /// Abre a tela. `None`: é a vez da entrada do Windows.
-    pub fn abrir(pediu: impl Fn(Pedido) + Send + 'static) -> Option<Arc<Fio>> {
-        if quedas() >= QUEDAS {
+    /// `cortina`: o preto que já cobre a do Windows, e que dura o mesmo que a nossa.
+    pub fn abrir(cortina: Option<Cortina>, pediu: impl Fn(Pedido) + Send + 'static) -> Option<Arc<Fio>> {
+        if !vale_tentar() {
             return None;
         }
         let mut filho = Command::new(programa()?).arg("--login").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(0x0800_0000).spawn().ok()?;
@@ -79,7 +88,10 @@ impl Fio {
             }
         });
         let fraco = Arc::downgrade(&fio);
-        std::thread::spawn(move || cuidar(filho, recebe, fraco, &conta, pediu));
+        if let Some(c) = &cortina {
+            c.firmar();
+        }
+        std::thread::spawn(move || cuidar(cortina, filho, recebe, fraco, &conta, pediu));
         Some(fio)
     }
 
@@ -106,7 +118,7 @@ fn zerar(conta: &AtomicBool) {
     mudar_quedas(|_| 0);
 }
 
-fn cuidar(mut filho: Child, recebe: std::sync::mpsc::Receiver<Zeroizing<String>>, fio: Weak<Fio>, conta: &AtomicBool, pediu: impl Fn(Pedido)) {
+fn cuidar(cortina: Option<Cortina>, mut filho: Child, recebe: std::sync::mpsc::Receiver<Zeroizing<String>>, fio: Weak<Fio>, conta: &AtomicBool, pediu: impl Fn(Pedido)) {
     let mut calada = 0;
     loop {
         match recebe.recv_timeout(OLHADA) {
@@ -140,6 +152,8 @@ fn cuidar(mut filho: Child, recebe: std::sync::mpsc::Receiver<Zeroizing<String>>
             }
         }
     }
+    // Nada nosso por cima da entrada do Windows sem a nossa tela viva.
+    drop(cortina);
     // Foi o Windows que dispensou a tela (dormiu, trocou de usuário): não é queda.
     if fio.strong_count() == 0 && conta.swap(false, Ordering::SeqCst) {
         mudar_quedas(|n| n.saturating_sub(1));

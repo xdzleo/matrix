@@ -12,6 +12,7 @@
 //! * a tela trava (5 s sem dar sinal) ou cai; na terceira queda seguida ela nem tenta mais;
 //! * alguém segura o Shift;
 //! * o PC liga no modo seguro, em que o Windows não carrega peças de fora.
+mod cortina;
 mod fio;
 mod pacote;
 mod provedor;

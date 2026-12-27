@@ -3,7 +3,8 @@
 //! A credencial só existe no instante em que há o que entregar: o PIN bateu, o provedor avisa o
 //! Windows, ele pergunta quantas há, ouve "uma, e pode usar", e a leva. No resto do tempo a resposta é
 //! zero, e a lista de entradas do Windows fica como era.
-use crate::fio::{Fio, Pedido};
+use crate::cortina::Cortina;
+use crate::fio::{vale_tentar, Fio, Pedido};
 use crate::pacote::{montar, negociador, Conta};
 use crate::{cofre, seguro, VIVAS};
 use std::sync::atomic::Ordering;
@@ -36,6 +37,8 @@ struct Miolo {
     dono: cofre::Dono,
     ouvinte: Option<Ouvinte>,
     fio: Option<Arc<Fio>>,
+    /// Cobre a do Windows desde já; passa para `fio` quando a nossa tela abre.
+    cortina: Option<Cortina>,
     /// A senha à espera de o Windows vir buscar. Sai uma vez só: uma senha recusada que ficasse aqui
     /// seria tentada de novo até a conta ser bloqueada.
     pronta: Option<Zeroizing<String>>,
@@ -101,6 +104,7 @@ impl ICredentialProvider_Impl for Provedor_Impl {
             let remoto = unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0;
             let shift = unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) } < 0;
             m.serve = !m.dono.usuario.is_empty() && deste && !remoto && !shift;
+            m.cortina = if m.serve && vale_tentar() { Cortina::nova() } else { None };
             Ok(())
         })
     }
@@ -115,7 +119,8 @@ impl ICredentialProvider_Impl for Provedor_Impl {
             m.ouvinte = e.map(|e| Ouvinte(e.clone(), contexto));
             if m.serve && m.fio.is_none() {
                 let fraco = Arc::downgrade(&self.0);
-                m.fio = Fio::abrir(move |p| {
+                let cortina = m.cortina.take();
+                m.fio = Fio::abrir(cortina, move |p| {
                     let Some(m) = fraco.upgrade() else { return };
                     let ouvinte = {
                         let mut m = pegar(&m);
