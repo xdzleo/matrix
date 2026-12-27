@@ -10,6 +10,9 @@
 //! esquerda, o nome do que está na frente (ou em foco); à direita, a memória, o processador e o
 //! relógio. O primeiro ícone é o Iniciar do Windows (o botão direito abre o menu do Win+X).
 //!
+//! OS JOGOS ficam numa ilha ao lado, com a capa por ícone: o aberto, os do quick resume (com a
+//! seta que volta por cima) e os jogados por último. O A abre ou volta de onde parou.
+//!
 //! QUANDO APARECE: sempre no modo livre (o PC usado como PC, com o controle de mouse). Por
 //! cima do jogo, só quando chamada: um toque no botão Xbox/PS.
 //!
@@ -85,6 +88,8 @@ pub enum Acao {
     Fechar(usize),
     /// O segundo X: mata o programa.
     Forcar(usize),
+    /// Abrir este jogo, ou voltar a ele no quick resume.
+    Jogar(String),
     /// O menu Iniciar.
     Iniciar,
     /// O menu do botão direito dele (Win+X).
@@ -104,6 +109,49 @@ const CHEGOU_ICONE: u32 = WM_APP + 0x31;
 const ACENDER: f32 = 0.11;
 /// Quanto tempo a barra espera a frente chegar pela tecla de atalho antes de desistir.
 const FOLGA_FOCO: Duration = Duration::from_millis(1200);
+
+/// Um jogo na barra. Quem sabe deles é o laço (`jogos`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Jogo {
+    pub alvo: String,
+    pub nome: String,
+    /// A chave da capa no cache; vazia sem capa.
+    pub capa: String,
+    /// A janela do que está aberto; 0 nos outros.
+    pub janela: usize,
+    /// No quick resume.
+    pub guardado: bool,
+}
+
+/// Quantos jogos cabem na ilha deles.
+const JOGOS: usize = 6;
+/// Os jogados por último só completam até aqui.
+const JOGOS_RECENTES: usize = 3;
+
+/// A lista da ilha: o aberto, os guardados e, faltando, os jogados por último. O mesmo jogo uma
+/// vez só.
+pub fn escolher_jogos(aberto: Option<Jogo>, guardados: Vec<Jogo>, recentes: impl Iterator<Item = Jogo>) -> Vec<Jogo> {
+    let mut v: Vec<Jogo> = Vec::new();
+    for j in aberto.into_iter().chain(guardados) {
+        if v.len() < JOGOS && !v.iter().any(|i| i.alvo.eq_ignore_ascii_case(&j.alvo)) {
+            v.push(j);
+        }
+    }
+    for j in recentes {
+        if v.len() >= JOGOS_RECENTES {
+            break;
+        }
+        if !v.iter().any(|i| i.alvo.eq_ignore_ascii_case(&j.alvo) || i.nome == j.nome) {
+            v.push(j);
+        }
+    }
+    v
+}
+
+/// Os jogos de agora. Valem na próxima volta.
+pub fn jogos(v: Vec<Jogo>) {
+    LISTA_DE_JOGOS.set(v);
+}
 
 /// Um programa na barra: fixado, aberto, ou os dois.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -125,12 +173,16 @@ pub struct Item {
     pub aumid: String,
     /// O botão Iniciar, e não um programa.
     pub iniciar: bool,
+    pub jogo: Option<Jogo>,
 }
 
 impl Item {
     /// De onde sai o ícone: o atalho (o que a pessoa vê na barra do Windows), o app da Loja (o
     /// executável dele quase nunca tem o ícone certo), o executável ou, sem nenhum, a janela.
     fn chave_icone(&self) -> String {
+        if let Some(j) = self.jogo.as_ref().filter(|j| !j.capa.is_empty()) {
+            return crate::barra_icones::da_capa(&j.capa);
+        }
         if let Some(a) = &self.atalho {
             return a.to_string_lossy().into_owned();
         }
@@ -173,6 +225,14 @@ pub fn juntar(fixados: &[Fixado], janelas: &[crate::alternar::Janela]) -> Vec<It
 }
 
 impl Item {
+    /// O jogo aberto leva a janela dele, tirada das dos apps.
+    fn do_jogo(j: Jogo, janela: Option<&crate::alternar::Janela>) -> Item {
+        let exe = janela.and_then(|j| j.icone.strip_prefix("app-icone:")).unwrap_or("").to_string();
+        let janelas: Vec<_> = janela.iter().map(|j| (j.hwnd, j.titulo.clone())).collect();
+        let nome = if j.guardado { format!("{} · Quick resume", j.nome) } else { j.nome.clone() };
+        Item { nome, exe, recente: janelas.first().map_or(0, |j| j.0), janelas, jogo: Some(j), ..Default::default() }
+    }
+
     fn botao_iniciar() -> Item {
         Item { nome: "Iniciar".into(), iniciar: true, ..Default::default() }
     }
@@ -210,6 +270,9 @@ fn assentar(itens: &mut Vec<Item>, antes: &[Item]) {
 pub fn acao_de(item: &Item, frente: usize, tela: isize) -> Option<Acao> {
     if item.iniciar {
         return Some(Acao::Iniciar);
+    }
+    if let Some(j) = item.jogo.as_ref().filter(|_| item.janelas.is_empty()) {
+        return Some(Acao::Jogar(j.alvo.clone()));
     }
     match item.janelas.iter().position(|(h, _)| *h == frente) {
         Some(i) if item.janelas.len() > 1 => Some(Acao::Trazer(item.janelas[(i + 1) % item.janelas.len()].0)),
@@ -397,6 +460,7 @@ impl Barra {
         for i in &self.itens {
             let mut chave = match &i.atalho {
                 _ if i.iniciar => "iniciar".into(),
+                _ if i.jogo.is_some() => format!("jogo|{}", i.jogo.as_ref().map_or("", |j| &j.alvo)),
                 Some(a) => a.to_string_lossy().into_owned(),
                 None => format!("{}|{}|{}", i.aumid, i.exe, if i.exe.is_empty() { i.janelas.first().map_or(0, |j| j.0) } else { 0 }),
             };
@@ -412,6 +476,8 @@ impl Barra {
                 chama: i.chama,
                 tela: if self.varias_telas { i.tela } else { 0 },
                 iniciar: i.iniciar,
+                jogo: i.jogo.is_some(),
+                guardado: i.jogo.as_ref().is_some_and(|j| j.guardado),
             });
         }
         let xbox = crate::temas::no_xbox();
@@ -455,7 +521,12 @@ impl Barra {
         let mut dicas = if self.arrumando.is_some() {
             vec![("B", vermelho, "Desfazer"), ("A", verde, "Pronto"), ("X", azul, "Dividir"), ("+", cinza, "Encaixar")]
         } else {
-            vec![("B", vermelho, "Voltar"), ("X", azul, if forcar { "Forçar" } else { "Fechar" }), ("A", verde, "Abrir"), ("Y", amarelo, "Arrumar")]
+            let abrir = match self.itens.get(self.foco).filter(|i| i.janelas.is_empty()).and_then(|i| i.jogo.as_ref()) {
+                Some(j) if j.guardado => "Retomar",
+                Some(_) => "Jogar",
+                None => "Abrir",
+            };
+            vec![("B", vermelho, "Voltar"), ("X", azul, if forcar { "Forçar" } else { "Fechar" }), ("A", verde, abrir), ("Y", amarelo, "Arrumar")]
         };
         if self.arrumando.is_none() && self.itens.get(self.foco).is_some_and(|i| i.janelas.len() > 1) {
             dicas.push(("+", cinza, "Escolher"));
@@ -482,7 +553,7 @@ impl Barra {
     /// O pedido da prévia do ícone `i`.
     fn previa_de(&self, i: usize) -> Option<crate::barra_previa::Pedido> {
         let (item, r) = (self.itens.get(i)?, self.faixa);
-        let (x, lado) = *posicoes(self.itens.len(), r.right - r.left, r.bottom - r.top).get(i)?;
+        let (x, lado) = *posicoes(quantos_jogos(&self.itens), self.itens.len(), r.right - r.left, r.bottom - r.top).get(i)?;
         let tela = crate::monitors::rect_of_id(self.tela).unwrap_or(r);
         Some(crate::barra_previa::Pedido {
             barra: self.hwnd.0 as usize,
@@ -866,6 +937,11 @@ pub fn atualizar(console: HMONITOR, passiva: bool, outras: bool) {
             .iter()
             .filter_map(|j| telas.iter().position(|t| t.alca == j.tela).map(|i| (j.hwnd, i as u8 + 1)))
             .collect();
+        // A janela de um jogo no quick resume está parada: trazê-la prenderia a frente.
+        let guardadas: Vec<usize> = if crate::retomar::quantos() == 0 { Vec::new() } else {
+            let dele = |h: usize| { let mut pid = 0; GetWindowThreadProcessId(HWND(h as *mut _), Some(&mut pid)); crate::retomar::e_guardado(pid) };
+            janelas.iter().map(|j| j.hwnd).filter(|h| dele(*h)).collect()
+        };
         let minuto = agora_minuto();
         let mediu = MEDIDOR.with(|m| m.borrow_mut().ler(Instant::now()));
         BARRAS.with(|todas| {
@@ -913,15 +989,19 @@ pub fn atualizar(console: HMONITOR, passiva: bool, outras: bool) {
                     b.frente = frente.0 as usize;
                     mudou = true;
                 }
+                // Os jogos são só da barra do console, e o aberto sai do meio dos apps.
+                let jogos = if b.principal { LISTA_DE_JOGOS.with(|j| j.borrow().clone()) } else { Vec::new() };
+                let fica = |j: &&crate::alternar::Janela| !guardadas.contains(&j.hwnd) && !jogos.iter().any(|g| g.janela == j.hwnd);
                 let mut itens = if b.principal {
-                    juntar(&retrato.fixados, janelas)
+                    juntar(&retrato.fixados, &janelas.iter().filter(fica).cloned().collect::<Vec<_>>())
                 } else {
-                    let dela: Vec<_> = janelas.iter().filter(|j| onde.get(&j.hwnd) == Some(&numero)).cloned().collect();
+                    let dela: Vec<_> = janelas.iter().filter(fica).filter(|j| onde.get(&j.hwnd) == Some(&numero)).cloned().collect();
                     juntar(&[], &dela)
                 };
                 assentar(&mut itens, &b.itens);
-                marcar_telas(&mut itens, numero, &onde);
                 itens.insert(0, Item::botao_iniciar());
+                itens.splice(0..0, jogos.into_iter().map(|j| { let janela = janelas.iter().find(|w| w.hwnd == j.janela); Item::do_jogo(j, janela) }));
+                marcar_telas(&mut itens, numero, &onde);
                 for i in &mut itens {
                     i.chama = i.janelas.iter().any(|(h, _)| chamando.contains(h));
                 }
@@ -1087,13 +1167,17 @@ impl Medidor {
 
 thread_local! {
     static MEDIDOR: RefCell<Medidor> = RefCell::default();
+    static LISTA_DE_JOGOS: RefCell<Vec<Jogo>> = RefCell::default();
 }
 
 /// O mesmo programa na lista nova: pela janela, ou pelo atalho de um fixado.
 fn mesmo_item(velho: &Item, novos: &[Item]) -> Option<usize> {
     novos
         .iter()
-        .position(|n| velho.atalho.is_some() && n.atalho == velho.atalho)
+        .position(|n| match (&velho.jogo, &n.jogo) {
+            (Some(a), Some(b)) => a.alvo == b.alvo,
+            _ => velho.iniciar && n.iniciar || velho.atalho.is_some() && n.atalho == velho.atalho,
+        })
         .or_else(|| novos.iter().position(|n| n.janelas.iter().any(|(h, _)| velho.janelas.iter().any(|(v, _)| v == h))))
 }
 
@@ -1202,7 +1286,7 @@ pub fn focar(console: HMONITOR, outras: bool) {
         atualizar(console, passiva, outras);
         com_foco(|b| {
             // O foco começa no programa da frente, ou no primeiro (depois do Iniciar).
-            b.foco = b.itens.iter().position(|i| i.janelas.iter().any(|(h, _)| *h == b.frente)).unwrap_or(1).min(b.itens.len().saturating_sub(1));
+            b.foco = b.itens.iter().position(|i| i.janelas.iter().any(|(h, _)| *h == b.frente)).unwrap_or_else(|| primeiro_app(&b.itens));
             b.repintar();
             tomar_frente(b.hwnd);
             b.previa_do_foco();
@@ -1229,7 +1313,7 @@ unsafe fn outra_barra(passo: i32) {
         b.pedido_em = Some(Instant::now());
         b.anterior = anterior;
         b.frente = frente;
-        b.foco = b.itens.iter().position(|i| i.janelas.iter().any(|(h, _)| *h == frente)).unwrap_or(1).min(b.itens.len().saturating_sub(1));
+        b.foco = b.itens.iter().position(|i| i.janelas.iter().any(|(h, _)| *h == frente)).unwrap_or_else(|| primeiro_app(&b.itens));
         b.repintar();
         // A frente já é nossa (a outra barra): o pedido direto basta; senão, o atalho.
         if !SetForegroundWindow(b.hwnd).as_bool() {
@@ -1451,10 +1535,20 @@ pub fn destruir() {
     crate::encaixe::esperar(Duration::from_millis(800));
 }
 
+/// Quantos dos primeiros são da ilha dos jogos.
+fn quantos_jogos(itens: &[Item]) -> usize {
+    itens.iter().take_while(|i| i.jogo.is_some()).count()
+}
+
+/// O primeiro depois dos jogos e do Iniciar.
+fn primeiro_app(itens: &[Item]) -> usize {
+    itens.iter().position(|i| !i.iniciar && i.jogo.is_none()).unwrap_or(0)
+}
+
 /// Em que ícone cai este `x` da barra.
 fn icone_em(b: &Barra, x: i32) -> Option<usize> {
     let r = b.faixa;
-    posicoes(b.itens.len(), r.right - r.left, r.bottom - r.top).iter().position(|(px, lado)| x >= *px && x < px + lado)
+    posicoes(quantos_jogos(&b.itens), b.itens.len(), r.right - r.left, r.bottom - r.top).iter().position(|(px, lado)| x >= *px && x < px + lado)
 }
 
 unsafe fn icone_no_cursor(b: &Barra) -> Option<usize> {
@@ -1550,7 +1644,7 @@ unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
             });
             if let Some(a) = acao {
                 // Quem abre ou vem para a frente dá um pulo; quem vai embora, não.
-                if matches!(a, Acao::Trazer(_) | Acao::Abrir { .. } | Acao::Iniciar) {
+                if matches!(a, Acao::Trazer(_) | Acao::Abrir { .. } | Acao::Iniciar | Acao::Jogar(_)) {
                     BARRAS.with(|b| {
                         let Ok(mut b) = b.try_borrow_mut() else { return };
                         let Some(b) = b.iter_mut().find(|b| b.hwnd == h) else { return };
@@ -1766,7 +1860,7 @@ unsafe fn pintar(dc: HDC, b: &mut Barra) {
     let lado_parado = lado_parado(h);
 
     /* ---- os ícones ---- */
-    let pos = posicoes(b.itens.len(), w, h);
+    let pos = posicoes(quantos_jogos(&b.itens), b.itens.len(), w, h);
     for (i, item) in b.itens.iter().enumerate() {
         let (x, lado) = pos[i];
         let em_foco = b.focada && i == b.foco;
@@ -1812,8 +1906,16 @@ unsafe fn pintar(dc: HDC, b: &mut Barra) {
             caixa(mem, RECT { left: x + (lado - largura) / 2, top: y, right: x + (lado + largura) / 2, bottom: y + alto }, alto, c);
         }
     }
-    /* ---- o número da tela, no canto de quem está em outra ---- */
+    /* ---- o quick resume: a seta que volta, no canto do jogo ---- */
     SelectObject(mem, b.fonte_peq);
+    for (i, _) in b.itens.iter().enumerate().filter(|(_, i)| i.jogo.as_ref().is_some_and(|j| j.guardado)) {
+        let (x, lado) = pos[i];
+        let d = (h as f32 * 0.36) as i32;
+        let r = RECT { left: x + lado - d - h / 16, top: h / 16, right: x + lado - h / 16, bottom: h / 16 + d };
+        caixa(mem, r, d, laranja);
+        texto(mem, "\u{21BB}", r, cor(26, 18, 8), DT_CENTER);
+    }
+    /* ---- o número da tela, no canto de quem está em outra ---- */
     for (i, item) in b.itens.iter().enumerate().filter(|(_, i)| b.varias_telas && i.tela > 0) {
         let (x, lado) = pos[i];
         let d = (h as f32 * 0.36) as i32;
@@ -1916,6 +2018,28 @@ mod tests {
         assert_eq!(acao_de(&i, 0, 7), Some(Acao::Iniciar));
         assert_eq!([WM_LBUTTONUP, WM_RBUTTONUP, WM_MBUTTONUP].map(|b| acao_do_mouse(&i, 0, 7, b)), [Some(Acao::Iniciar), Some(Acao::MenuDoIniciar), None]);
         assert_eq!(janela_a_arrumar(&i, 5), None);
+    }
+
+    #[test]
+    fn os_jogos_ficam_ao_lado_e_uma_vez_so() {
+        let j = |alvo: &str, janela: usize, guardado: bool| Jogo { alvo: alvo.into(), nome: alvo.to_uppercase(), capa: format!("{alvo}.jpg"), janela, guardado };
+        let alvos = |v: &[Jogo]| v.iter().map(|j| j.alvo.clone()).collect::<Vec<_>>();
+        let recentes = || ["b", "a", "c", "d", "e"].into_iter().map(|a| j(a, 0, false));
+        assert_eq!(alvos(&escolher_jogos(None, vec![], recentes())), ["b", "a", "c"]);
+        let v = escolher_jogos(Some(j("a", 9, false)), vec![j("B", 0, true)], recentes());
+        assert_eq!(alvos(&v), ["a", "B", "c"], "o guardado vence o recente");
+        let muitos = (0..9).map(|n| j(&format!("g{n}"), 0, true)).collect();
+        assert_eq!(escolher_jogos(None, muitos, recentes()).len(), JOGOS);
+        // O aberto traz a janela; o guardado volta; o resto abre.
+        let w = janela(9, r"c:\a\a.exe", "A - DX12");
+        let itens: Vec<Item> = v.into_iter().map(|g| { let w = (g.janela == 9).then_some(&w); Item::do_jogo(g, w) }).chain([Item::botao_iniciar(), Item::default()]).collect();
+        assert_eq!(acao_de(&itens[0], 1, 7), Some(Acao::Trazer(9)));
+        assert_eq!((acao_de(&itens[1], 1, 7), itens[1].nome.as_str()), (Some(Acao::Jogar("B".into())), "B · Quick resume"));
+        assert_eq!(acao_de(&itens[2], 1, 7), Some(Acao::Jogar("c".into())));
+        assert_eq!((quantos_jogos(&itens), primeiro_app(&itens), itens[1].chave_icone()), (3, 4, "capa:B.jpg".into()));
+        assert_eq!((mesmo_item(&itens[1], &itens[1..]), mesmo_item(&itens[3], &itens)), (Some(0), Some(3)), "o foco segue o jogo e o Iniciar");
+        // Sem capa, o ícone do executável.
+        assert_eq!(Item::do_jogo(Jogo { janela: 9, ..Default::default() }, Some(&w)).chave_icone(), r"c:\a\a.exe");
     }
 
     #[test]
@@ -2093,7 +2217,7 @@ mod tests {
                 let b = b.borrow();
                 let b = &b[0];
                 let i = b.itens.iter().position(|i| !i.janelas.is_empty()).unwrap();
-                let (x, lado) = posicoes(b.itens.len(), b.faixa.right - b.faixa.left, b.faixa.bottom - b.faixa.top)[i];
+                let (x, lado) = posicoes(quantos_jogos(&b.itens), b.itens.len(), b.faixa.right - b.faixa.left, b.faixa.bottom - b.faixa.top)[i];
                 (b.hwnd, b.faixa, x + lado / 2)
             });
             assert!(IsWindowVisible(h).as_bool() && r.right > r.left);

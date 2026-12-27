@@ -1,4 +1,4 @@
-//! A BARRA DE VIDRO: ilhas soltas acima da borda (o nome; o Iniciar e os apps; a memória, o
+//! A BARRA DE VIDRO: ilhas soltas acima da borda (o nome; os jogos; o Iniciar e os apps; a memória, o
 //! processador e o relógio), com o que está atrás borrado ao vivo, e tudo reagindo ao cursor: o ícone cresce, uma gota escorre de
 //! um para o outro, a borda acende onde ele passa, o clique espalha luz e o app aberto pula.
 //!
@@ -38,6 +38,8 @@ const SOBRA: f32 = 40.;
 const LADO: f32 = 48.;
 const PONTA: f32 = 7.;
 const ICONE: f32 = 30.;
+/// O vão entre a ilha dos jogos e a dos apps.
+const ENTRE: f32 = 10.;
 /// Quanto cresce o ícone bem debaixo do cursor, e até onde a lente alcança.
 const CRESCE: f32 = 1.38;
 const ALCANCE: f32 = 92.;
@@ -68,6 +70,10 @@ pub struct Item {
     pub tela: u8,
     /// O botão Iniciar do Windows: a marca é pintada aqui.
     pub iniciar: bool,
+    /// Um jogo: fica na ilha ao lado. Todos vêm antes dos apps.
+    pub jogo: bool,
+    /// No quick resume.
+    pub guardado: bool,
 }
 
 /// O uso do PC agora: a memória e o processador, de 0 a 1.
@@ -108,16 +114,30 @@ pub struct Cena {
     pub dicas: Vec<Dica>,
 }
 
-/// Onde fica cada ícone na faixa: (x, lado do lugar dele), no meio da tela. Com muitos apps os
-/// lugares se apertam, em vez de sair da tela.
-pub fn posicoes(n: usize, largura: i32, altura: i32) -> Vec<(i32, i32)> {
+impl Cena {
+    fn jogos(&self) -> usize {
+        self.itens.iter().take_while(|i| i.jogo).count()
+    }
+    fn posicoes(&self) -> Vec<(i32, i32)> {
+        posicoes(self.jogos(), self.itens.len(), self.largura, self.altura)
+    }
+}
+
+/// Onde fica cada ícone na faixa: (x, lado do lugar dele). Os apps no meio da tela e, antes
+/// deles, os `jogos` primeiros, na ilha ao lado. Com muitos os lugares se apertam, em vez de
+/// sair da tela.
+pub fn posicoes(jogos: usize, n: usize, largura: i32, altura: i32) -> Vec<(i32, i32)> {
     if n == 0 {
         return Vec::new();
     }
     let k = altura as f32 / ALTURA;
-    let lado = ((LADO * k) as i32).min(((largura as f32 - 4. * PONTA * k) / n as f32) as i32).max(1);
-    let x0 = (largura - lado * n as i32) / 2;
-    (0..n as i32).map(|i| (x0 + lado * i, lado)).collect()
+    let jogos = if jogos < n { jogos as i32 } else { 0 };
+    let entre = if jogos > 0 { ((PONTA * 2. + ENTRE) * k) as i32 } else { 0 };
+    let lado = ((LADO * k) as i32).min(((largura as f32 - 4. * PONTA * k - entre as f32) / n as f32) as i32).max(1);
+    let x0 = (largura - lado * (n as i32 - jogos)) / 2;
+    // Os jogos não passam da borda: sem lugar, tudo anda para a direita.
+    let x0 = x0.max((2. * PONTA * k) as i32 + lado * jogos + entre);
+    (0..n as i32).map(|i| (x0 + lado * (i - jogos) - if i < jogos { entre } else { 0 }, lado)).collect()
 }
 
 /// O lado em que o ícone é pedido: o maior que ele chega a ter.
@@ -230,6 +250,7 @@ pub struct Vidro {
     lente_anda: bool,
     cena: Option<Cena>,
     apps: Option<Glass>,
+    jogos: Option<Glass>,
     placa: Option<Gota>,
     gota: Option<Gota>,
     anel: Option<Gota>,
@@ -281,6 +302,8 @@ unsafe fn fonte(altura: i32) -> HFONT {
 
 const MEMORIA: &str = "\u{EEA0}";
 const PROCESSADOR: &str = "\u{E950}";
+/// A seta em volta: o quick resume, como nos menus.
+const VOLTA: &str = "\u{E72C}";
 
 /// A fonte de sinais do Windows 11 ou, sem ela, a do 10: os dois sinais são os mesmos nas duas.
 unsafe fn fonte_de_sinais(altura: i32) -> HFONT {
@@ -488,6 +511,7 @@ impl Vidro {
                 lente_anda: false,
                 cena: None,
                 apps: None,
+                jogos: None,
                 placa: None,
                 gota: None,
                 anel: None,
@@ -574,16 +598,18 @@ impl Vidro {
         }
         let antes = self.cena.take().filter(|_| !do_zero);
         let mudou = |f: &dyn Fn(&Cena) -> bool| antes.as_ref().is_none_or(f);
+        let lugares = |c: &Cena| (c.jogos(), c.itens.len());
+        let andaram = mudou(&|a| lugares(a) != lugares(cena));
         if mudou(&|a| a.itens != cena.itens) {
             self.itens(cena, k, &m, do_zero)?;
         }
-        if mudou(&|a| a.itens.len() != cena.itens.len() || a.nome != cena.nome) {
+        if andaram || mudou(&|a| a.nome != cena.nome) {
             self.dizer_nome(cena, k, &m, do_zero)?;
         }
-        if mudou(&|a| a.itens.len() != cena.itens.len() || a.hora != cena.hora || a.dicas != cena.dicas) {
+        if andaram || mudou(&|a| a.hora != cena.hora || a.dicas != cena.dicas) {
             self.dizer_hora(cena, k, &m, do_zero)?;
         }
-        if mudou(&|a| a.itens.len() != cena.itens.len() || a.hora != cena.hora || a.dicas != cena.dicas || a.uso != cena.uso) {
+        if andaram || mudou(&|a| a.hora != cena.hora || a.dicas != cena.dicas || a.uso != cena.uso) {
             self.dizer_uso(cena, k, &m, do_zero)?;
         }
         if mudou(&|a| a.itens != cena.itens || a.foco != cena.foco) {
@@ -626,7 +652,8 @@ impl Vidro {
             self.luz_do_cursor(&g, area, k)?;
             Ok(g)
         };
-        let (nome, relogio, memoria, processador, apps) = (ilha(0.)?, ilha(1.)?, ilha(1.)?, ilha(1.)?, ilha(0.5)?);
+        let (nome, relogio, memoria, processador, jogos, apps) = (ilha(0.)?, ilha(1.)?, ilha(1.)?, ilha(1.)?, ilha(0.5)?, ilha(0.5)?);
+        self.jogos = Some(jogos);
         let letreiro = |vidro: Glass| -> Result<Letreiro> {
             let folha = self.gfx.layer()?;
             vidro.content.Children()?.InsertAtTop(&folha.visual)?;
@@ -640,8 +667,9 @@ impl Vidro {
         let gota = Gota::nova(&self.gfx, area, raio, branco.alpha(0.12), branco.alpha(0.34), 1.)?;
         let a = cena.cores.acento;
         let anel = Gota::nova(&self.gfx, area, raio, a.alpha(0.26), a, (2. * k).round().max(1.))?;
-        for g in [&placa, &gota, &anel] {
-            apps.content.Children()?.InsertAtTop(&g.visual)?;
+        // Acima do vidro e debaixo dos ícones: elas passam de uma ilha para a outra.
+        for g in [&anel, &gota, &placa] {
+            apps.above.Children()?.InsertAtBottom(&g.visual)?;
         }
         (self.nome, self.relogio, self.apps) = (Some(nome), Some(relogio), Some(apps));
         (self.placa, self.gota, self.anel) = (Some(placa), Some(gota), Some(anel));
@@ -684,14 +712,26 @@ impl Vidro {
 
     fn itens(&mut self, cena: &Cena, k: f32, m: &Motion, primeira: bool) -> Result<()> {
         let mut velhos = std::mem::take(&mut self.vivos);
-        let pos = posicoes(cena.itens.len(), cena.largura, cena.altura);
-        let Some(apps) = &self.apps else { return Ok(()) };
-        let (Some(a), Some(z)) = (pos.first(), pos.last()) else {
+        let pos = cena.posicoes();
+        let (Some(apps), Some(ilha_dos_jogos)) = (&self.apps, &self.jogos) else { return Ok(()) };
+        let (dos_jogos, dos_apps) = pos.split_at(cena.jogos().min(pos.len()));
+        let (Some(a), Some(z)) = (dos_apps.first(), dos_apps.last()) else {
+            ilha_dos_jogos.hide()?;
             apps.hide()?;
             return velhos.into_iter().try_for_each(|v| self.despedir(v, m));
         };
         let (sobra, ponta) = ((SOBRA * k).round(), (PONTA * k).round());
-        let ilha = rect(a.0 as f32 - ponta, sobra + (5. * k).round(), (z.0 + z.1 - a.0) as f32 + ponta * 2., (50. * k).round());
+        let em_volta = |a: &(i32, i32), z: &(i32, i32)| rect(a.0 as f32 - ponta, sobra + (5. * k).round(), (z.0 + z.1 - a.0) as f32 + ponta * 2., (50. * k).round());
+        let ilha = em_volta(a, z);
+        match (dos_jogos.first(), dos_jogos.last()) {
+            (Some(a), Some(z)) => {
+                let r = em_volta(a, z);
+                let mola = m.panel().filter(|_| !primeira && ilha_dos_jogos.visible());
+                ilha_dos_jogos.show()?;
+                ilha_dos_jogos.move_to(Shape { rect: r, radius: r.h / 2. }, mola)?;
+            }
+            _ => ilha_dos_jogos.hide()?,
+        }
         if !apps.visible() {
             apps.show()?;
         }
@@ -772,17 +812,23 @@ impl Vidro {
                 v.ponto.go(r, h / 2., m.follow().filter(|_| !primeira), m.content_in())?;
             }
 
-            /* ---- em que tela ela está ---- */
-            if item.tela != v.item.tela || (nasceu && item.tela > 0) {
+            /* ---- em que tela ela está, ou se o jogo está no quick resume ---- */
+            let selo = |i: &Item| (i.tela, i.guardado);
+            if selo(item) != selo(&v.item) || (nasceu && selo(item) != (0, false)) {
                 if let Some(s) = v.selo.take() {
                     v.fora.Children()?.Remove(&s.visual)?;
                 }
-                if item.tela > 0 {
+                if item.tela > 0 || item.guardado {
                     let d = (17. * k).round();
                     let s = self.gfx.layer()?;
-                    let n = escrever(self.fontes.pequena, &item.tela.to_string(), d as i32, d as i32, cena.cores.texto, true);
+                    // O do quick resume é a seta que volta, na cor do tema.
+                    let (n, fundo) = if item.guardado {
+                        (escrever(self.fontes.sinal, VOLTA, d as i32, d as i32, rgb(0x1a1208), true), cena.cores.acento)
+                    } else {
+                        (escrever(self.fontes.pequena, &item.tela.to_string(), d as i32, d as i32, cena.cores.texto, true), cena.cores.vidro.solid)
+                    };
                     s.paint(d, d, 1., |p| {
-                        p.fill(p.area(), d / 2., cena.cores.vidro.solid);
+                        p.fill(p.area(), d / 2., fundo);
                         p.stroke(p.area(), d / 2., 1., Color::WHITE.alpha(0.3));
                         if let Some(n) = &n {
                             p.image_at(n, 0., 0.);
@@ -832,7 +878,7 @@ impl Vidro {
     /// As medidas de uma ilha de texto: (onde começa a dos apps, onde acaba, y, altura).
     fn vaga(cena: &Cena, k: f32) -> (f32, f32, f32, f32) {
         let u = |v: f32| (v * k).round();
-        let pos = posicoes(cena.itens.len(), cena.largura, cena.altura);
+        let pos = cena.posicoes();
         let meio = cena.largura as f32 / 2.;
         let alto = u(42.);
         (
@@ -1052,15 +1098,16 @@ impl Vidro {
 
     fn afundar(&mut self, i: usize, x: f32, y: f32) -> Result<()> {
         let (m, k) = (movimento(), self.k());
-        let (Some(v), Some(apps), false) = (self.vivos.get(i), &self.apps, m.reduced) else { return Ok(()) };
+        let (Some(v), Some(apps), Some(jogos), false) = (self.vivos.get(i), &self.apps, &self.jogos, m.reduced) else { return Ok(()) };
+        let ilha = if v.item.jogo { jogos } else { apps };
         scale(&v.foto.visual, None, 0.8, m.feedback(), Duration::ZERO)?;
         if let Some(g) = &self.gota {
             g.espremer(2. * k, m.feedback())?;
         }
         let t = m.bloom();
         let luz = bloom(&self.gfx, quadro(v.lugar, k), 14. * k, (x, y + (SOBRA * k).round()), Color::WHITE.alpha(0.4), t)?;
-        apps.content.Children()?.InsertAtTop(&luz)?;
-        self.saindo.push((apps.content.clone(), luz.cast()?, Instant::now() + t));
+        ilha.content.Children()?.InsertAtTop(&luz)?;
+        self.saindo.push((ilha.content.clone(), luz.cast()?, Instant::now() + t));
         Ok(())
     }
 
@@ -1104,12 +1151,22 @@ mod tests {
 
     #[test]
     fn os_apps_cabem_e_ficam_no_meio() {
-        assert_eq!(posicoes(3, 1000, 60), [(428, 48), (476, 48), (524, 48)]);
-        assert!(posicoes(0, 1000, 60).is_empty());
+        assert_eq!(posicoes(0, 3, 1000, 60), [(428, 48), (476, 48), (524, 48)]);
+        assert!(posicoes(0, 0, 1000, 60).is_empty());
+        // Os jogos na ilha ao lado: os apps não saem do meio.
+        assert_eq!(posicoes(2, 5, 1000, 60), [(308, 48), (356, 48), (428, 48), (476, 48), (524, 48)]);
+        // Sem lugar à esquerda, tudo anda, e nada sai da tela.
+        for (jogos, n) in [(6, 7), (6, 20), (6, 66), (3, 3)] {
+            for w in [600, 1280, 1920] {
+                let p = posicoes(jogos, n, w, 60);
+                assert!(p.len() == n && p[0].0 >= 14 && p[n - 1].0 + p[n - 1].1 <= w - 7, "{jogos} de {n} em {w}: {p:?}");
+                assert!(p.windows(2).all(|v| v[1].0 >= v[0].0 + v[0].1));
+            }
+        }
         // Sessenta apps numa tela de 1080p: apertados, mas todos nela.
-        let p = posicoes(60, 1920, 60);
+        let p = posicoes(0, 60, 1920, 60);
         assert!(p[0].0 > 0 && p[59].0 + p[59].1 < 1920 && p[0].1 == 31, "{:?}", p[0]);
-        assert_eq!(posicoes(2, 3840, 120), [(1824, 96), (1920, 96)]);
+        assert_eq!(posicoes(0, 2, 3840, 120), [(1824, 96), (1920, 96)]);
     }
 
     #[test]

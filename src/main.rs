@@ -464,6 +464,19 @@ fn tela_do_jogo(lib: &library::Library, nomes: &std::collections::HashMap<String
     Some(tela_abrindo::Abrindo::nova(nome, appid, lib.cover[i]))
 }
 
+/// Os jogos da barra do console: o aberto, os do quick resume e os instalados jogados por último.
+fn jogos_da_barra(lib: &library::Library, aberto: Option<&game_session::Game>, janela: usize) -> Vec<barra_console::Jogo> {
+    let capa = |alvo: &str, nome: &str| {
+        let meu = |i: &usize| lib.source[*i] != library::Source::Catalogue;
+        (0..lib.len()).filter(meu).find(|&i| lib.target(i).eq_ignore_ascii_case(alvo)).or_else(|| (0..lib.len()).filter(meu).find(|&i| lib.title(i) == nome)).map(|i| lib.cover_key(i).to_string()).unwrap_or_default()
+    };
+    let aberto = aberto.map(|g| barra_console::Jogo { alvo: g.target.clone(), nome: g.name.clone(), capa: capa(&g.target, &g.name), janela, guardado: false });
+    let guardados = retomar::lista().into_iter().map(|g| barra_console::Jogo { capa: capa(&g.jogo.target, &g.jogo.name), alvo: g.jogo.target, nome: g.jogo.name, janela: 0, guardado: true }).collect();
+    let mut recentes: Vec<usize> = (0..lib.len()).filter(|&i| lib.last_played[i] > 0 && lib.instalado(i)).collect();
+    recentes.sort_by_key(|&i| std::cmp::Reverse(lib.last_played[i]));
+    barra_console::escolher_jogos(aberto, guardados, recentes.into_iter().map(|i| barra_console::Jogo { alvo: lib.target(i).into(), nome: lib.title(i).into(), capa: lib.cover_key(i).into(), janela: 0, guardado: false }))
+}
+
 /// O aperto que pulou a abertura não chega à tela inicial.
 fn engolir_entrada(p: &mut Pending) {
     p.left = 0; p.right = 0; p.up = 0; p.down = 0; p.backspace = 0;
@@ -5051,6 +5064,9 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut barras_frente = HWND::default();
     let mut lembrar_em = Instant::now();
     let mut barra_acoes:Vec<barra_console::Acao>=Vec::new();
+    // O jogo escolhido na barra (abre pela porta da ficha), e quando a lista dela foi refeita.
+    let mut jogo_da_barra:Option<String>=None;
+    let mut barra_jogos_em:Option<(Instant,String,usize)>=None;
     // Desde quando a frente do Windows é uma janela encoberta (ver `monitors::encoberta`).
     let mut encoberta_desde:Option<Instant>=None;
     // Desde quando a janela apresentada não está à vista, e o último "espere" à sessão.
@@ -5177,6 +5193,17 @@ unsafe fn run() -> windows::core::Result<()> {
                 }
                 barra_console::Acao::Fechar(alvo)=>alternar::fechar(alvo),
                 barra_console::Acao::Forcar(alvo)=>alternar::forcar(alvo),
+                barra_console::Acao::Jogar(alvo)=>{
+                    barra_console::soltar(false);
+                    if active_game.as_ref().is_some_and(|g|g.target.eq_ignore_ascii_case(&alvo)) {
+                        resume_auto=false;resume_de_novo=None;DASHBOARD_REQUESTED.with(|v|v.set(false));FOCUS_RETURN.with(|v|v.set(None));
+                        sessions.send(game_session::Command::Resume);
+                    } else {
+                        // A abertura aparece na tela do Matrix, como quando se joga pela biblioteca.
+                        focus_dashboard(hwnd);
+                        jogo_da_barra=Some(alvo);
+                    }
+                }
                 acao@(barra_console::Acao::Iniciar|barra_console::Acao::MenuDoIniciar)=>{
                     // A barra larga a frente antes: o menu fecha se quem a tinha a toma de volta.
                     barra_console::soltar(true);
@@ -5300,6 +5327,14 @@ unsafe fn run() -> windows::core::Result<()> {
             /* NAS OUTRAS TELAS TAMBÉM, menos com um jogo aberto e o "jogo da TV sem foco"
              * ligado (`dividida`): só ali há outra pessoa no monitor, e a barra dela fica. */
             let outras = ui.barras_todas && !dividida;
+            if ui.esconder_barra && livre && !background_test && !console_test {
+                // Uma vez por segundo, ou assim que um jogo abre, fecha ou vai para o quick resume.
+                let aberto = active_game.as_ref().map(|g| g.target.clone()).unwrap_or_default();
+                if barra_jogos_em.as_ref().is_none_or(|(t, a, n)| t.elapsed() >= std::time::Duration::from_secs(1) || *a != aberto || *n != retomar::quantos()) {
+                    barra_console::jogos(jogos_da_barra(&lib, active_game.as_ref(), game_window.as_ref().map_or(0, |g| g.hwnd as usize)));
+                    barra_jogos_em = Some((Instant::now(), aberto, retomar::quantos()));
+                }
+            }
             barra_console::atualizar(tela_console, ui.esconder_barra && livre && !background_test && !console_test, outras);
             if !background_test && !console_test {
                 vizinho_smooth::acompanhar(&barra_console::telas_a_vista(), Instant::now(), barra_console::tela_cheia_em);
@@ -9002,6 +9037,24 @@ unsafe fn run() -> windows::core::Result<()> {
          * como a ação da ficha, para o jogo que ele escolheu, e pausar/cancelar como a
          * ação da tela de Downloads. A lista e a fila que ele vê são estas mesmas. */
         let mut jogo_do_celular: Option<usize> = None;
+        // O da barra entra pela mesma porta; o do quick resume volta dali também.
+        if let Some(alvo) = jogo_da_barra.take() {
+            let guardado = retomar::lista().into_iter().find(|g| g.jogo.target.eq_ignore_ascii_case(&alvo));
+            let i = (0..lib.len()).find(|&i| lib.target(i).eq_ignore_ascii_case(&alvo) && lib.instalado(i));
+            if let Some(i) = i {
+                detail_action = Some(layout::DetailAction::Play);
+                jogo_do_celular = Some(i);
+            } else if let Some(g) = guardado {
+                // O da loja do Xbox abre por outro endereço que o da Biblioteca.
+                let game = game_session::Game { inicio: None, emulador: None, target: g.jogo.target.clone(), name: g.jogo.name.clone(), steam_id: g.jogo.steam_id, xbox_id: g.jogo.xbox_id, xbox_account: service.account_id() };
+                abrindo = Some(tela_abrindo::Abrindo::nova(game.name.clone(), game.steam_id, -1));
+                ui.status = format!("Voltando para {}…", game.name);
+                last_game = Some(game.clone());
+                separar_save(&mut saves_de_fora, &mut save_jogando, active_game.as_ref(), &game.target);
+                save_jogando = None; save_pendente = None;
+                sessions.send(game_session::Command::Launch(game));
+            }
+        }
         /* O ATALHO DA STEAM ENTRA PELA MESMA PORTA. O número só acha jogo que já está na
          * biblioteca; o que não aparecer em dois minutos é recusado, e a Steam para de esperar. */
         let id_aberto = active_game.as_ref().map(|g| cartuchos_abrir::id_do_alvo(&g.target));

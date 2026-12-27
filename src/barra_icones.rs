@@ -13,6 +13,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// O começo da chave de um ícone que é o da própria janela.
 const DA_JANELA: &str = "janela:";
+/// E o de um que é a capa de um jogo, do cache delas.
+const DA_CAPA: &str = "capa:";
 
 #[derive(Default)]
 struct Guardados {
@@ -29,6 +31,10 @@ fn com<T>(f: impl FnOnce(&mut Guardados) -> T) -> T {
 
 pub fn da_janela(h: usize) -> String {
     format!("{DA_JANELA}{h}")
+}
+
+pub fn da_capa(chave: &str) -> String {
+    format!("{DA_CAPA}{chave}")
 }
 
 /// Pede o ícone nestes tamanhos. O que já foi pedido não entra de novo.
@@ -74,10 +80,54 @@ pub fn faltam() -> usize {
 }
 
 unsafe fn ler(chave: &str, lado: i32) -> Option<HBITMAP> {
+    if let Some(capa) = chave.strip_prefix(DA_CAPA) {
+        use crate::covers::{Cache, COVER_HEIGHT, COVER_WIDTH};
+        let (w, h) = (COVER_WIDTH as usize, COVER_HEIGHT as usize);
+        return bitmap(&quadrado_da_capa(&crate::bc7::decode(&Cache::open().get(capa)?, w, h), w, h, lado.max(1) as usize), lado.max(1));
+    }
     match chave.strip_prefix(DA_JANELA) {
         Some(h) => icone_da_janela(HWND(h.parse::<usize>().ok()? as *mut _), lado),
         None => do_shell(chave, lado),
     }
+}
+
+/// O quadrado da capa que vira ícone: um pouco acima do meio, onde costuma estar o rosto, de
+/// cantos redondos. Devolve BGRA já multiplicado pelo alfa.
+fn quadrado_da_capa(rgba: &[u8], w: usize, h: usize, lado: usize) -> Vec<u8> {
+    let (de, topo) = (w.min(h), h.saturating_sub(w) / 4);
+    let (raio, meio) = (lado as f32 * 0.22, lado as f32 / 2.);
+    let mut out = Vec::with_capacity(lado * lado * 4);
+    for y in 0..lado {
+        for x in 0..lado {
+            // A média de todos os pontos que caem neste.
+            let faixa = |i: usize| i * de / lado..((i + 1) * de / lado).max(i * de / lado + 1);
+            let (mut soma, mut n) = ([0u32; 3], 0);
+            for sy in faixa(y) {
+                for sx in faixa(x) {
+                    let p = ((topo + sy) * w + sx) * 4;
+                    (0..3).for_each(|c| soma[c] += rgba[p + c] as u32);
+                    n += 1;
+                }
+            }
+            // Quanto o ponto está para dentro do canto redondo.
+            let fora = |v: usize| ((v as f32 + 0.5 - meio).abs() - (meio - raio)).max(0.);
+            let a = (raio + 0.5 - fora(x).hypot(fora(y))).clamp(0., 1.);
+            let canal = |c: usize| (soma[c] as f32 / n as f32 * a).round() as u8;
+            out.extend([canal(2), canal(1), canal(0), (a * 255.).round() as u8]);
+        }
+    }
+    out
+}
+
+unsafe fn bitmap(bgra: &[u8], lado: i32) -> Option<HBITMAP> {
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: lado, biHeight: -lado, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() },
+        ..Default::default()
+    };
+    let mut bits = std::ptr::null_mut();
+    let b = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+    std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits as *mut u8, bgra.len().min((lado * lado * 4) as usize));
+    Some(b)
 }
 
 /// O ícone do arquivo (atalho ou executável) ou do app, já com o alfa multiplicado, como o Shell dá.
@@ -143,6 +193,33 @@ mod tests {
         assert_eq!(mais_perto(&p, 32).is_some(), true, "o que falhou não apaga o ícone");
         assert_eq!(mais_perto(&p, 24), Some(1));
         assert_eq!(mais_perto(&[(30, None)], 30), None);
+    }
+
+    #[test]
+    fn a_capa_vira_um_quadrado_de_cantos_redondos() {
+        // Em cima verde, no quadrado escolhido vermelho, embaixo azul.
+        let (w, h) = (64, 96);
+        let rgba: Vec<u8> = (0..w * h).flat_map(|i| match i / w { 0..8 => [0, 255, 0, 255], 8..72 => [255, 0, 0, 255], _ => [0, 0, 255, 255] }).collect();
+        let q = quadrado_da_capa(&rgba, w, h, 20);
+        assert_eq!(q.len(), 20 * 20 * 4);
+        let em = |x: usize, y: usize| &q[(y * 20 + x) * 4..][..4];
+        assert_eq!((em(10, 0), em(10, 10), em(10, 19)), (&[0, 0, 255, 255][..], &[0, 0, 255, 255][..], &[0, 0, 255, 255][..]));
+        assert_eq!(em(0, 0), [0, 0, 0, 0], "o canto é vazado");
+        assert!(q.chunks(4).all(|p| p[2] <= p[3]));
+        // Para aumentar também serve.
+        assert_eq!(quadrado_da_capa(&rgba, w, h, 200).len(), 200 * 200 * 4);
+    }
+
+    /// `CAPAS_PARA=<pasta>`: grava as capas do cache desta máquina como ícones crus, para as fotos.
+    #[test]
+    #[ignore = "lê as capas desta máquina"]
+    fn capas_de_verdade() {
+        let (Some(pasta), lado) = (std::env::var_os("CAPAS_PARA").map(std::path::PathBuf::from), 125) else { return };
+        let c = crate::covers::Cache::open();
+        for (n, f) in c.files().iter().take(400).step_by(60).enumerate() {
+            let Some(b) = crate::covers::read_any(f, crate::covers::COVER_BYTES) else { continue };
+            std::fs::write(pasta.join(format!("capa{n}.bgra")), quadrado_da_capa(&crate::bc7::decode(&b, 512, 768), 512, 768, lado)).unwrap();
+        }
     }
 
     #[test]
