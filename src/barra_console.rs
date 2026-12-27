@@ -726,10 +726,12 @@ fn do_windows(t: &crate::encaixe::Tela, rodape: Option<RECT>, nossa: Option<RECT
     }
 }
 
-/// A faixa da nossa barra, no pé da tela: um quarto mais alta que a do Windows.
+/// A faixa da nossa barra, no pé da tela: um quarto mais alta que a do Windows. Sem ela ali (ou
+/// com ela se ocultando), a altura é a que ela teria nesta escala: ligar o ocultar automaticamente
+/// não pode encolher a nossa pela metade.
 fn faixa(t: &crate::encaixe::Tela, do_windows: i32) -> RECT {
     let m = t.tudo;
-    let base = if do_windows > 0 { do_windows } else { ((m.bottom - m.top) / 30).max(40) };
+    let base = if do_windows > 0 { do_windows } else { ((m.bottom - m.top) / 30).max(40).max((unsafe { crate::encaixe::escala(t) } * 48.) as i32) };
     RECT { left: m.left, top: m.bottom - base * 5 / 4, right: m.right, bottom: m.bottom }
 }
 
@@ -1077,6 +1079,19 @@ unsafe fn cobre_a_tela(janela: HWND, tela: RECT) -> bool {
 /// A barra em foco, se há uma.
 fn com_foco<T>(f: impl FnOnce(&mut Barra) -> T) -> Option<T> {
     BARRAS.with(|b| b.borrow_mut().iter_mut().find(|b| b.focada).map(f))
+}
+
+/// As telas com a nossa barra à vista.
+pub fn telas_a_vista() -> Vec<isize> {
+    BARRAS.with(|b| b.borrow().iter().filter(|b| b.passiva || b.focada).map(|b| b.tela).collect())
+}
+
+/// A janela da frente está nesta tela, e em tela cheia?
+pub fn tela_cheia_em(tela: isize) -> bool {
+    unsafe {
+        let frente = GetAncestor(GetForegroundWindow(), GA_ROOT);
+        crate::monitors::of_window(frente).0 as isize == tela && crate::encaixe::telas().iter().any(|t| t.alca == tela && cobre_a_tela(frente, t.tudo))
+    }
 }
 
 pub fn focada() -> bool {
@@ -2085,8 +2100,8 @@ mod tests {
         for r in [None, Some(RECT { top: 1078, ..tudo }), rodape] {
             assert_eq!(do_windows(&t(1080), r, None), 0);
             let nossa = faixa(&t(1080), 0);
-            assert_eq!(nossa.top, 1030);
-            assert_eq!(do_windows(&t(1030), r, Some(nossa)), 0, "depois de reservada não muda");
+            assert_eq!(nossa.top, 1020, "a mesma altura de quando ela está ali");
+            assert_eq!(do_windows(&t(1020), r, Some(nossa)), 0, "depois de reservada não muda");
         }
         // Em pé, no lado da tela, ela não é rodapé.
         assert_eq!(do_windows(&t(1080), Some(RECT { right: 2610, ..tudo }), None), 0);

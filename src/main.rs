@@ -41,6 +41,7 @@ mod barra_console;
 mod barra_icones;
 mod barra_previa;
 mod barra_vidro;
+mod vizinho_smooth;
 mod janelas_vivas;
 mod troca_viva;
 mod smooth;
@@ -5106,7 +5107,7 @@ unsafe fn run() -> windows::core::Result<()> {
     // Uma barra de tarefas que uma versão antiga deixou escondida (a Vitrine caiu com um jogo
     // cobrindo a TV) volta agora, se estiver numa tela de verdade; e ao fechar, a guarda solta
     // todas como o Explorer as queria.
-    struct Barras; impl Drop for Barras { fn drop(&mut self) { mouse_controle::encerrar(); barra_console::destruir(); barra_tarefas::soltar_tudo(); guarda_tv::restaurar_barras(); } }
+    struct Barras; impl Drop for Barras { fn drop(&mut self) { mouse_controle::encerrar(); barra_console::destruir(); vizinho_smooth::devolver_tudo(); barra_tarefas::soltar_tudo(); guarda_tv::restaurar_barras(); } }
     guarda_tv::restaurar_barras();
     let _barras = Barras;
     /* A BANCADA DO BOTÃO (`--bench-entrada N`): uma thread inventa N toques para os lados, com
@@ -5295,6 +5296,9 @@ unsafe fn run() -> windows::core::Result<()> {
              * ligado (`dividida`): só ali há outra pessoa no monitor, e a barra dela fica. */
             let outras = ui.barras_todas && !dividida;
             barra_console::atualizar(tela_console, ui.esconder_barra && livre && !background_test && !console_test, outras);
+            if !background_test && !console_test {
+                vizinho_smooth::acompanhar(&barra_console::telas_a_vista(), Instant::now(), barra_console::tela_cheia_em);
+            }
             let quer = ui.esconder_barra && !background_test && !console_test
                 && (livre || barra_console::focada() || !IsIconic(hwnd).as_bool()
                 && {

@@ -680,7 +680,8 @@ unsafe fn andar_um(a: &mut Arrumando, d: Direction) {
     }
 }
 
-unsafe fn escala(t: &Tela) -> f32 {
+/// Quanto o Windows aumenta tudo nesta tela: 1 em 100%.
+pub unsafe fn escala(t: &Tela) -> f32 {
     let (mut x, mut y) = (96u32, 96u32);
     let _ = GetDpiForMonitor(t.monitor(), MDT_EFFECTIVE_DPI, &mut x, &mut y);
     x.max(48) as f32 / 96.

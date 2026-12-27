@@ -197,6 +197,9 @@ unsafe extern "system" fn evento(_: HWINEVENTHOOK, qual: u32, h: HWND, objeto: i
     if h.0.is_null() || objeto != OBJID_WINDOW.0 || filho != 0 || GetAncestor(h, GA_ROOT) != h {
         return;
     }
+    if qual == EVENT_OBJECT_SHOW {
+        crate::vizinho_smooth::apareceu(h);
+    }
     if qual == EVENT_SYSTEM_FOREGROUND {
         // O destaque muda já, sem esperar a lista.
         avisar();
