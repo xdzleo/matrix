@@ -7,7 +7,7 @@
 //! * saiu com qualquer outra coisa, ou morreu: tranca pelo Windows ANTES de voltar (`seguro`);
 //! * o guarda morreu: a tela percebe na hora e faz o papel dele (`sem_guarda`);
 //! * alguém trocou de área com ela no ar (o Ctrl+Alt+Del cancelado, por exemplo): volta para a nossa.
-use super::chamar::{area_na_frente as na_frente, PADRAO};
+use super::chamar::{area_na_frente as na_frente, windows_trancado, PADRAO};
 use super::tela::ENTROU;
 use std::time::{Duration, Instant};
 use windows::core::*;
@@ -74,12 +74,12 @@ fn voltar() {
 /// O bloqueio do Windows: no lugar do nosso, ou com a nossa tela dentro dele (`native/entrada`).
 pub fn seguro() -> Result<()> {
     unsafe { LockWorkStation()? };
-    // A ordem é só um pedido: espera a área dele tomar a frente antes de largar a nossa.
+    // A ordem é só um pedido: espera ele trancar mesmo antes de largar a nossa.
     let fim = Instant::now() + Duration::from_secs(5);
-    while na_frente().is_some() && Instant::now() < fim {
+    while !windows_trancado() && Instant::now() < fim {
         std::thread::sleep(Duration::from_millis(20));
     }
-    if na_frente().is_some() { Err(E_FAIL.into()) } else { Ok(()) }
+    if windows_trancado() { Ok(()) } else { Err(E_FAIL.into()) }
 }
 
 /// A nossa não serve mais: entrega ao Windows. Se ele não trancou daqui, tranca da área de trabalho.
@@ -128,7 +128,7 @@ pub enum Fim {
 pub fn trancar(teste: Option<Duration>, trancou: impl FnOnce()) -> Fim {
     unsafe {
         let Ok(unica) = CreateMutexW(None, true, GUARDA).map(Dono) else { return Fim::JaEstava };
-        if GetLastError() == ERROR_ALREADY_EXISTS || na_frente().as_deref() != Some(PADRAO) {
+        if GetLastError() == ERROR_ALREADY_EXISTS || na_frente().as_deref() != Some(PADRAO) || windows_trancado() {
             return Fim::JaEstava;
         }
         let r = tentar(teste, trancou);
@@ -164,7 +164,7 @@ unsafe fn tentar(teste: Option<Duration>, trancou: impl FnOnce()) -> Result<bool
             break;
         }
         // Voltou para a de trabalho com a tela no ar: a nossa toma a frente de novo.
-        if na_frente().as_deref() == Some(PADRAO) {
+        if na_frente().as_deref() == Some(PADRAO) && !windows_trancado() {
             let _ = SwitchDesktop(area.0);
         }
         // O teste ao vivo abre de qualquer jeito, mesmo com a tela parada.

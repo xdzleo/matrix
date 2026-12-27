@@ -47,6 +47,22 @@ pub fn area_na_frente() -> Option<String> {
     }
 }
 
+/// O Windows está trancado? A cortina dele (a do relógio) aparece na área de trabalho comum, então a
+/// área na frente não basta para saber.
+pub fn windows_trancado() -> bool {
+    use windows::Win32::System::RemoteDesktop::*;
+    unsafe {
+        let (mut p, mut n) = (PWSTR::null(), 0u32);
+        if WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSSessionInfoEx, &mut p, &mut n).is_err() || p.is_null() {
+            return false;
+        }
+        let i = p.0 as *const WTSINFOEXW;
+        let r = n as usize >= std::mem::size_of::<WTSINFOEXW>() && (*i).Level == 1 && (*i).Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK as i32;
+        WTSFreeMemory(p.0 as _);
+        r
+    }
+}
+
 /// Alguma tela de fora da área de trabalho está com a pessoa: o controle não é de quem está atrás.
 pub fn coberto() -> bool {
     if area_na_frente().as_deref() != Some(PADRAO) {
@@ -58,7 +74,7 @@ pub fn coberto() -> bool {
             true
         }
         // A do login é do sistema: existe, mas não é nossa para abrir.
-        Err(e) => e.code() == ERROR_ACCESS_DENIED.to_hresult(),
+        Err(e) => e.code() == ERROR_ACCESS_DENIED.to_hresult() || windows_trancado(),
     }
 }
 

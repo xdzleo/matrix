@@ -13,7 +13,7 @@ use super::senha;
 use std::path::{Path, PathBuf};
 use windows::core::*;
 use windows::Win32::Foundation::*;
-use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT};
 use windows::Win32::Security::*;
 use windows::Win32::Storage::FileSystem::CreateDirectoryW;
 use windows::Win32::System::Registry::*;
@@ -97,6 +97,24 @@ fn pasta_fechada() -> Feito {
     }
 }
 
+/// O login roda estes programas como o sistema: quem pudesse trocá-los mandaria no PC. Só um
+/// administrador escreve aqui, e nem a conta que criou os arquivos muda isso.
+fn so_administrador_escreve(p: &Path) -> Feito {
+    unsafe {
+        let mut d = PSECURITY_DESCRIPTOR::default();
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(w!("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;OICI;RC;;;OW)"), SDDL_REVISION_1, &mut d, None).map_err(|e| e.message())?;
+        let (mut dono, mut lista, mut tem, mut padrao) = (PSID::default(), std::ptr::null_mut(), false.into(), false.into());
+        let r = GetSecurityDescriptorOwner(d, &mut dono, &mut padrao)
+            .and_then(|()| GetSecurityDescriptorDacl(d, &mut tem, &mut lista, &mut padrao))
+            .and_then(|()| {
+                let oque = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
+                SetNamedSecurityInfoW(&HSTRING::from(p), SE_FILE_OBJECT, oque, dono, PSID::default(), Some(lista), None).ok()
+            });
+        let _ = LocalFree(HLOCAL(d.0));
+        r.map_err(|e| format!("Não deu para fechar a pasta da entrada: {}", e.message()))
+    }
+}
+
 /// A DLL e a tela que vieram com o Matrix.
 fn origem() -> Feito<[PathBuf; 2]> {
     let eu = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -108,6 +126,7 @@ fn origem() -> Feito<[PathBuf; 2]> {
 fn copiar_programas() -> Feito {
     let casa = casa();
     std::fs::create_dir_all(&casa).map_err(|e| e.to_string())?;
+    so_administrador_escreve(&casa)?;
     for (de, nome) in origem()?.iter().zip([DLL, TELA]) {
         let para = casa.join(nome);
         if de == &para || iguais(de, &para) {
