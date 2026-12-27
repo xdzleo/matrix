@@ -190,7 +190,7 @@ Xbox, PlayStation e Switch Pro. Os ícones na tela acompanham o seu.
 
 ## 📖 Saiba mais
 
-🆕 [Novidades da 3.2.2](docs/RELEASE-3.2.2.md) · 🛟 [Recuperação](docs/RECUPERACAO.md) ·
+🆕 [Novidades da 3.2.3](docs/RELEASE-3.2.3.md) · 🛟 [Recuperação](docs/RECUPERACAO.md) ·
 📥 [Downloads e clássicos](docs/DOWNLOADS-CLASSICOS.md) · 📦 [Extração e repacks](docs/HATCHZIP-E-REPACKS.md) ·
 👥 [Duas telas](docs/DUAS-TELAS.md) · 🎨 [O visual](DESIGN.md) · 🔧 [Compilar e medir](docs/DESENVOLVIMENTO.md)
 
@@ -210,6 +210,6 @@ mesmo nome. As marcas e as artes dos jogos são dos seus donos.</sub>
 
 ## Licença
 
-O Matrix é software livre, sob a [GPL-3.0](LICENSE). A prévia ao vivo da barra, o pouso das janelas
-arrastadas e a detecção de tela cheia são do [Smooth](https://github.com/fursonek/smooth), de fursonek
+O Matrix é software livre, sob a [GPL-3.0](LICENSE). O vidro da barra, as prévias ao vivo, o pouso das
+janelas arrastadas e a detecção de tela cheia são do [Smooth](https://github.com/fursonek/smooth), de fursonek
 (em [`src/smooth`](src/smooth)). O que veio de outros projetos segue a licença de cada um.
