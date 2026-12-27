@@ -157,7 +157,7 @@ pub fn ligacao(i: usize) -> bool { liga(i).is_some() }
 
 /// O que as páginas do sistema têm além das linhas delas.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Extra { Reler, Remoto, Pasta, Fila, Inicio, Energia(PowerAction) }
+pub enum Extra { Reler, Remoto, Pasta, Fila, Inicio, NaTela, Energia(PowerAction) }
 
 fn extras(p: Pagina) -> &'static [(&'static str, Extra)] {
     match p {
@@ -171,6 +171,7 @@ fn extras(p: Pagina) -> &'static [(&'static str, Extra)] {
         ],
         Pagina::Boot => &[
             ("Iniciar com o Windows", Extra::Inicio),
+            ("Já na tela ao ligar", Extra::NaTela),
             ("Reiniciar agora", Extra::Energia(PowerAction::Restart)),
             ("Desligar agora", Extra::Energia(PowerAction::Shutdown)),
         ],
@@ -282,7 +283,7 @@ fn grupos(v: Vai, ui: &UiState) -> Colunas {
             Secao::Xbox => vec![("Perfil", vec![0, 1, 4]), ("Contas guardadas", (lista::XBOX_ACTIONS..n).collect())],
             Secao::Nuvem => vec![("Onde guardar", (0..lista::NUVEM_AUTOMATICO).collect()), ("Sincronização", vec![lista::NUVEM_AUTOMATICO, lista::NUVEM_TODOS]), ("Avançado", vec![lista::NUVEM_CREDENCIAL, lista::NUVEM_SAIR])],
             Secao::Celular => vec![("", vec![0]), ("", vec![L_REMOTO, L_CONTROLES, L_ENERGIA])],
-            Secao::Sistema => vec![("", vec![0]), ("", vec![3, L_VERSAO, L_ENERGIA, 2])],
+            Secao::Sistema => vec![("", vec![0]), ("", vec![3, 4, L_VERSAO, L_ENERGIA, 2])],
             Secao::Emulators => vec![("Emuladores", (0..n).collect())],
             Secao::Tela => vec![("Tela", (0..telas).chain([L_RESOLUCAO]).collect()), ("Jogos", vec![telas, telas + 1]), ("Avançado", (telas + 2..n).collect())],
             Secao::Bloqueio => vec![("", (0..n).collect())],
@@ -1269,9 +1270,9 @@ fn energia(t: &mut Tela) {
     t.fala(R26, EX - 1.0, 318.0, if ui.inicia_com_windows { "Ligado" } else { "Desligado" }, TEXTO);
     if ui.inicia_com_windows { t.list.ramp(EX * s, 358.0 * s, CW * s, 8.0 * s, argb(0xff85efd2), FOCO, 4.0 * s); } else { t.ret(EX, 358.0, CW, 8.0, 4.0, FIO); }
     t.fala(R26, EX - 1.0, 643.0, "Desligar o console", TEXTO);
-    for (k, (e, y)) in extras(Pagina::Boot).iter().zip([422.0, 686.0, 800.0]).enumerate() {
+    for (k, (e, y)) in extras(Pagina::Boot).iter().zip([422.0, 530.0, 686.0, 800.0]).enumerate() {
         let foco = sel == EXTRA + k;
-        let marca = if e.1 == Extra::Inicio { Marca::Caixa(ui.inicia_com_windows) } else { Marca::Nenhuma };
+        let marca = match e.1 { Extra::Inicio => Marca::Caixa(ui.inicia_com_windows), Extra::NaTela => Marca::Caixa(ui.inicia_com_windows && ui.login_na_tela), _ => Marca::Nenhuma };
         t.botao_da_pagina(EX, y, Botao { nome: e.0, marca, ..Default::default() }, foco);
         alvo(t, EX, y, CW, CH, foco, EXTRA + k);
     }
@@ -1495,6 +1496,8 @@ mod tests {
         assert_eq!((u.system.selected, extra_do_sistema(&u)), (1, None));
         andar_no_sistema(&mut u, 0, 0, 0, 1);
         assert_eq!(extra_do_sistema(&u), Some(Extra::Inicio));
+        andar_no_sistema(&mut u, 0, 1, 0, 0);
+        assert_eq!(extra_do_sistema(&u), Some(Extra::NaTela));
         andar_no_sistema(&mut u, 0, 9, 0, 0);
         assert_eq!(extra_do_sistema(&u), Some(Extra::Energia(PowerAction::Shutdown)));
         andar_no_sistema(&mut u, 0, 0, 5, 0);

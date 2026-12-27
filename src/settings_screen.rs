@@ -504,9 +504,15 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
         ),
         (Section::Sistema, 3) => (
             "Iniciar com o Windows",
-            "Abre escondido no login e espera: o botão Xbox/PS traz o Matrix em tela cheia.",
+            if ui.login_na_tela { "O Matrix abre junto com o login do Windows." } else { "Abre escondido no login e espera: o botão Xbox/PS traz o Matrix em tela cheia." },
             icon::POWER,
             End::Toggle(ui.inicia_com_windows),
+        ),
+        (Section::Sistema, 4) => (
+            "Já na tela ao ligar o PC",
+            "O Matrix aparece sozinho, em tela cheia, sem esperar o botão. Liga também o Iniciar com o Windows.",
+            icon::MONITOR,
+            End::Toggle(ui.inicia_com_windows && ui.login_na_tela),
         ),
         (Section::Sistema, _) => (
             "Encerrar Matrix",

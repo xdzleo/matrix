@@ -31,6 +31,7 @@ mod display_prompt;
 #[path = "../bloqueio/so_energia.rs"] mod bloqueio;
 #[path = "../console_power.rs"] mod console_power;
 #[path = "../elevacao.rs"] mod elevacao;
+#[allow(dead_code)] #[path = "../do_login.rs"] mod do_login;
 
 use shell_link::{wide, Event};
 use std::{
@@ -135,7 +136,7 @@ impl Running {
     fn handle(&self) -> HANDLE {
         HANDLE(self.child.as_raw_handle())
     }
-    fn start(exe: &Path, args: &[std::ffi::OsString], safe: bool, base: &Path) -> std::io::Result<Self> {
+    fn start(exe: &Path, args: &[std::ffi::OsString], safe: bool, base: &Path, login: Option<&str>) -> std::io::Result<Self> {
         let prefix = format!("Local\\Vitrine.Child.{}.{}", std::process::id(), unsafe {
             windows::Win32::System::SystemInformation::GetTickCount64()
         });
@@ -155,6 +156,11 @@ impl Running {
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .creation_flags(CREATE_NO_WINDOW);
+        /* NO LOGIN, NA FRENTE DA FILA. Umas vinte tarefas e programas nascem junto com ele e disputam
+         * o processador. O painel larga a prioridade no primeiro quadro (ver `do_login`). */
+        if let Some(passos) = login {
+            command.env(do_login::PASSOS, passos).creation_flags(CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS.0);
+        }
         if safe {
             command.arg("--safe-graphics");
         }
@@ -209,7 +215,7 @@ fn root() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
         .join("Vitrine")
 }
-/// O que o "Iniciar com o Windows" grava no Run: abrir escondida.
+/// O que a tarefa do "Iniciar com o Windows" passa: aberto pelo login.
 const ARG_LOGIN: &str = "--login";
 fn marca_escondida() -> PathBuf {
     root().join("abrir-escondido.txt")
@@ -640,6 +646,7 @@ fn main() {
     }
 }
 unsafe fn run() -> windows::core::Result<()> {
+    let comecou = do_login::agora();
     let mut args: Vec<_> = std::env::args_os().skip(1).collect();
     /* JOGO ABERTO PELO ATALHO DA STEAM: só o número dele é lido, e o resto da linha não é
      * opção. Este processo é o que a Steam vê como "o jogo", então ele espera o jogo fechar. */
@@ -706,7 +713,8 @@ unsafe fn run() -> windows::core::Result<()> {
      * elevação não tenha vindo (conta sem administrador): segue como está.
      * Só a abertura comum: `--recovery`, testes e afins ficam como pedidos. */
     /* ABERTA PELO LOGIN DO WINDOWS (`--login`, do "Iniciar com o Windows"): a
-     * Tungsten nasce escondida e espera o botão Xbox/PS. A ordem passa por um
+     * Tungsten nasce escondida e espera o botão Xbox/PS, ou já na tela, como a
+     * pessoa escolheu (`login_na_tela`). A ordem passa por um
      * arquivo, e não por argumento, porque a cópia elevada é aberta pela tarefa
      * agendada, que tem argumentos fixos. */
     if args.iter().any(|a| a == ARG_LOGIN) {
@@ -741,11 +749,6 @@ unsafe fn run() -> windows::core::Result<()> {
         .unwrap_or_default();
     let recovery = args.iter().any(|a| a == "--recovery");
     let console_mode=args.iter().any(|a|a=="--console-shell");
-    if !test {
-        if let Ok(eu) = std::env::current_exe() {
-            deep_link::registrar(&eu);
-        }
-    }
     UI.with(|v|v.borrow_mut().console_mode=console_mode);
     let (system_tx,system_rx)=std::sync::mpsc::channel::<(String,bool)>();
     let startup = if test {
@@ -820,6 +823,36 @@ unsafe fn run() -> windows::core::Result<()> {
         }
         Err(_) => return Err(windows::core::Error::from_win32()),
     };
+    /* O PAINEL É PEDIDO ANTES DE TUDO O QUE É SÓ DO SUPERVISOR (a janela da recuperação, os ícones,
+     * o registro do link). Ele leva centenas de milissegundos para abrir e não depende de nada
+     * disto: os dois andam juntos, e o que atrasar aqui não atrasa a tela. */
+    let preferencias = settings::load();
+    let mut do_login = !recovery && tomar_marca_escondida();
+    // Só na primeira abertura: reinícios (troca de tela, queda) voltam à vista.
+    let mut escondida = do_login && !preferencias.login_na_tela;
+    let abrir = |safe: bool, do_login: bool, escondida: bool| {
+        let chosen=if updates_enabled{
+            match update_store::begin(&update_store::root(),&base){Ok(v)=>v,Err(_)=>{record(&data,"update-state-unavailable",0,None);update_store::Launch{exe:exe.clone(),slot:None,trial:false}}}
+        }else{update_store::Launch{exe:exe.clone(),slot:None,trial:false}};
+        let mut argumentos = child_args.clone();
+        if escondida { argumentos.push("--minimizado".into()); }
+        else if do_login { argumentos.push(do_login::ARG.into()); }
+        let passos = (do_login && !escondida).then(|| do_login::escrever(&[("supervisor nasceu", do_login::nasci()), ("supervisor começou", comecou), ("painel pedido", do_login::agora())]));
+        let aberto = Running::start(&chosen.exe, &argumentos, safe, &base, passos.as_deref());
+        (chosen, aberto)
+    };
+    let mut adiantado = (!recovery).then(|| abrir(false, do_login, escondida));
+    if do_login {
+        // A tarefa o abre acima do normal: a pressa era só até aqui.
+        let _ = SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
+    }
+    // Já com o painel a caminho: ele nasce por baixo dela, e o que aparece quando ela sai é ele.
+    let mut cortina = if do_login && !escondida { do_login::Cortina::nova() } else { None };
+    if !test {
+        if let Ok(eu) = std::env::current_exe() {
+            deep_link::registrar(&eu);
+        }
+    }
     let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     let instance = GetModuleHandleW(None)?;
     let icon = LoadIconW(instance, PCWSTR(101usize as *const u16))?;
@@ -851,7 +884,7 @@ unsafe fn run() -> windows::core::Result<()> {
             v.capture = value("--test-capture-file").map(PathBuf::from);
         }
         v.preview_size = (test && value("--ui-size").is_some()).then_some((width, height));
-        v.icons = settings::load().controller_icons;
+        v.icons = preferencias.controller_icons;
         if test {
             if let Some(icons) = value("--controller-icons") {
                 v.icons = controller_family::Preference::parse(&icons.to_string_lossy());
@@ -882,13 +915,16 @@ unsafe fn run() -> windows::core::Result<()> {
     };
     let mut stopping: Option<(Instant, Option<bool>)> = None;
     let mut shutting_down = false;
-    let mut escondida = !recovery && !test && tomar_marca_escondida();
     if recovery {
         show(hwnd,"PRONTO PARA DIAGNÓSTICO","Escolha como abrir o painel ou consulte o diagnóstico. Seus dados permanecem no computador.");
         inputs = Some(Input::new());
     }
     record(&data, "supervisor-start", std::process::id(), None);
     loop {
+        // O painel caiu, ou a recuperação tem algo a dizer.
+        if cortina.is_some() && (adiantado.is_none() && current.is_none() || UI.with(|v| v.borrow().visible)) {
+            cortina = None;
+        }
         let mut message = MSG::default();
         while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
             if message.message == WM_QUIT {
@@ -908,6 +944,8 @@ unsafe fn run() -> windows::core::Result<()> {
         }
         if let Some(c) = current.as_mut() {
             if c.ready.take() {
+                // Já, e não na volta seguinte do laço, que só vem com a próxima batida do painel (1 s).
+                cortina = None;
                 c.ready_at = Some(Instant::now());
                 c.last = Instant::now();
                 hide(hwnd);
@@ -1152,15 +1190,10 @@ unsafe fn run() -> windows::core::Result<()> {
         if let Some((at, safe)) = restart {
             if Instant::now() >= at && current.is_none() && !shutting_down {
                 restart = None;
-                let chosen=if updates_enabled{
-                    match update_store::begin(&update_store::root(),&base){Ok(v)=>v,Err(_)=>{record(&data,"update-state-unavailable",0,None);update_store::Launch{exe:exe.clone(),slot:None,trial:false}}}
-                }else{update_store::Launch{exe:exe.clone(),slot:None,trial:false}};
-                // Escondida só na primeira abertura: reinícios (troca de tela, queda) voltam à vista.
-                let mut argumentos = child_args.clone();
-                if escondida { argumentos.push("--minimizado".into()); }
-                match Running::start(&chosen.exe, &argumentos, safe, &base) {
+                let (chosen, aberto) = adiantado.take().unwrap_or_else(|| abrir(safe, do_login, escondida));
+                match aberto {
                     Ok(mut child) => {
-                        escondida = false;
+                        (do_login, escondida) = (false, false);
                         child.update_slot=chosen.slot;child.update_trial=chosen.trial;
                         record(
                             &data,

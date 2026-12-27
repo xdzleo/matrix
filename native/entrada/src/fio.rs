@@ -25,6 +25,8 @@ pub struct Fio {
     /// Esta tela ainda conta como queda: até alguém entrar, pedir a do Windows ou ele a dispensar.
     /// Uma que derrube o PC inteiro também para de ser tentada.
     conta: Arc<AtomicBool>,
+    /// A pessoa está entrando depois de ligar o PC: o preto cobre também o "Bem-vindo".
+    entrando: Arc<AtomicBool>,
 }
 
 /// O que a pessoa fez na tela.
@@ -78,7 +80,8 @@ impl Fio {
         mudar_quedas(|n| n + 1);
         let conta = Arc::new(AtomicBool::new(true));
         let de = BufReader::new(filho.stdout.take()?);
-        let fio = Arc::new(Fio { para: Mutex::new(filho.stdin.take()), conta: conta.clone() });
+        let entrando = Arc::new(AtomicBool::new(false));
+        let fio = Arc::new(Fio { para: Mutex::new(filho.stdin.take()), conta: conta.clone(), entrando: entrando.clone() });
         let (manda, recebe) = channel();
         std::thread::spawn(move || {
             for l in de.lines().map_while(Result::ok) {
@@ -91,7 +94,7 @@ impl Fio {
         if let Some(c) = &cortina {
             c.firmar();
         }
-        std::thread::spawn(move || cuidar(cortina, filho, recebe, fraco, &conta, pediu));
+        std::thread::spawn(move || cuidar(cortina, filho, recebe, fraco, (&conta, &entrando), pediu));
         Some(fio)
     }
 
@@ -107,6 +110,10 @@ impl Fio {
         self.dizer("abriu");
     }
 
+    pub fn entrando(&self, sim: bool) {
+        self.entrando.store(sim, Ordering::SeqCst);
+    }
+
     /// Sem o cano, a tela se despede sozinha.
     pub fn fechar(&self) {
         self.para.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -118,7 +125,7 @@ fn zerar(conta: &AtomicBool) {
     mudar_quedas(|_| 0);
 }
 
-fn cuidar(cortina: Option<Cortina>, mut filho: Child, recebe: std::sync::mpsc::Receiver<Zeroizing<String>>, fio: Weak<Fio>, conta: &AtomicBool, pediu: impl Fn(Pedido)) {
+fn cuidar(cortina: Option<Cortina>, mut filho: Child, recebe: std::sync::mpsc::Receiver<Zeroizing<String>>, fio: Weak<Fio>, (conta, entrando): (&AtomicBool, &AtomicBool), pediu: impl Fn(Pedido)) {
     let mut calada = 0;
     loop {
         match recebe.recv_timeout(OLHADA) {
@@ -152,8 +159,11 @@ fn cuidar(cortina: Option<Cortina>, mut filho: Child, recebe: std::sync::mpsc::R
             }
         }
     }
-    // Nada nosso por cima da entrada do Windows sem a nossa tela viva.
-    drop(cortina);
+    // Nada nosso por cima da entrada do Windows sem a nossa tela viva, a não ser que ela já tenha servido.
+    match cortina {
+        Some(c) if entrando.load(Ordering::SeqCst) => c.segurar(),
+        c => drop(c),
+    }
     // Foi o Windows que dispensou a tela (dormiu, trocou de usuário): não é queda.
     if fio.strong_count() == 0 && conta.swap(false, Ordering::SeqCst) {
         mudar_quedas(|n| n.saturating_sub(1));

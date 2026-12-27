@@ -1976,6 +1976,8 @@ pub struct UiState {
     /// Os jogos do Matrix na Steam (ver `cartuchos`): o que o serviço publicou, e as linhas das
     /// Configurações já escritas (jogos, plugin e atualizar).
     pub cartuchos_steam: bool,
+    /// Ao ligar o PC, o Matrix já vem na tela (ver `Settings::login_na_tela`).
+    pub login_na_tela: bool,
     pub cartuchos: std::sync::Arc<crate::cartuchos::Estado>,
     pub cartuchos_frases: [String; 3],
     /// O número do jogo aberto na ficha, quando ele vai à Steam por aqui.
@@ -2232,7 +2234,7 @@ impl Default for UiState {
             arte_de: 0,
             home_appid: 0, logo_de: 0, logo_falta: 0, ps5_folha: None, xbox: Default::default(), xbox_grupos: Vec::new(), pacote: Default::default(),
             x360: Default::default(), blades: Default::default(), x360_listas: Vec::new(),
-            overlay_jogo: false, dlss5: None, quick_resume: true, cartuchos_steam: false, cartuchos: Default::default(), cartuchos_frases: Default::default(), ficha_steam_id: String::new(), ficha_steam: None, ficha_steam_faz: None, avisos_firewall: false, tem_quick_resume: false, guardados: Default::default(), jogo_atras: None,
+            overlay_jogo: false, dlss5: None, quick_resume: true, cartuchos_steam: false, login_na_tela: false, cartuchos: Default::default(), cartuchos_frases: Default::default(), ficha_steam_id: String::new(), ficha_steam: None, ficha_steam_faz: None, avisos_firewall: false, tem_quick_resume: false, guardados: Default::default(), jogo_atras: None,
             detail_tamanho: String::new(),
             renodx: Default::default(),
             renodx_ocupado: false,
@@ -4479,9 +4481,9 @@ impl SettingsSection {
             SettingsSection::Xbox => crate::settings_screen::XBOX_ACTIONS,
             // Uma linha por provedor, o automático, sincronizar tudo, a credencial e sair.
             SettingsSection::Nuvem => crate::settings_screen::NUVEM_SAIR + 1,
-            // Recuperação, configurações, encerrar e iniciar com o Windows.
             SettingsSection::Celular => 1,
-            SettingsSection::Sistema => 4,
+            // Recuperação, configurações, encerrar, iniciar com o Windows e já na tela.
+            SettingsSection::Sistema => 5,
             SettingsSection::Emulators => 1,
             // Mais um por monitor ligado: ver `settings_screen::action_count`.
             SettingsSection::Tela => 1,

@@ -269,6 +269,9 @@ impl ICredentialProviderCredential_Impl for Credencial_Impl {
                     resposta.write(CPGSR_NO_CREDENTIAL_NOT_FINISHED);
                     return Ok(());
                 };
+                if let Some(f) = m.fio.as_ref().filter(|_| !m.destrancar) {
+                    f.entrando(true);
+                }
                 (Conta { usuario: m.dono.usuario.clone(), dominio: m.dono.dominio.clone(), senha }, m.destrancar)
             };
             let (b, pacote) = (montar(&conta, destrancar), negociador()?);
@@ -296,6 +299,12 @@ impl ICredentialProviderCredential_Impl for Credencial_Impl {
                     let _ = cofre::guardar(Some(&s));
                     #[cfg(feature = "bancada_da_entrada")]
                     let _ = std::fs::write(cofre::pasta().join("senha-de-teste.txt"), &*s);
+                }
+            }
+            if r.is_err() {
+                match &fio {
+                    Some(f) => f.entrando(false),
+                    None => Cortina::tirar_a_segurada(),
                 }
             }
             if let Some(f) = fio {

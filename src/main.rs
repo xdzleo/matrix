@@ -242,6 +242,7 @@ mod midia;
 mod settings_screen;
 mod seguranca;
 mod inicio;
+mod do_login;
 #[allow(dead_code)]
 mod elevacao;
 mod crack_hv;
@@ -519,6 +520,7 @@ fn save_prefs(ui: &layout::UiState) {
         pular_launcher: ui.pular_launcher,
         quick_resume: ui.quick_resume,
         cartuchos_steam: ui.cartuchos_steam,
+        login_na_tela: ui.login_na_tela,
         avisos_firewall: ui.avisos_firewall,
         monitor: ui.monitor_id.clone(),
         games_follow: ui.games_follow,
@@ -545,6 +547,19 @@ fn save_prefs(ui: &layout::UiState) {
         ordem_biblioteca: xboxish::ordem_da_biblioteca(ui).chave().into(),
         tema: ui.tema.chave().into(),
     });
+}
+/// "Já na tela ao ligar o PC": liga e desliga. Ligar liga também o "Iniciar com o Windows", sem o
+/// qual não vale nada.
+fn ligar_na_tela(ui: &mut layout::UiState) -> Result<(), String> {
+    let quer = !(ui.inicia_com_windows && ui.login_na_tela);
+    if quer {
+        // Mesmo já ligado: a tarefa de uma versão antiga não tem a prioridade de hoje.
+        inicio::ligar(true)?;
+        ui.inicia_com_windows = inicio::ligado();
+    }
+    ui.login_na_tela = quer;
+    save_prefs(ui);
+    Ok(())
 }
 /// Alguém está usando a outra tela: o foco do Windows está numa janela dela (a área de
 /// trabalho conta pela tela do cursor). Com um monitor só, nunca.
@@ -2403,6 +2418,7 @@ unsafe fn run() -> windows::core::Result<()> {
     BACKGROUND_TEST.with(|v|v.set(background_test));
     let escondida=!background_test&&std::env::args().any(|a|a=="--minimizado");
     if escondida{ESCONDIDA.with(|v|v.set(true));VISIVEL.with(|v|v.set(false));}
+    if std::env::args().any(|a|a==do_login::ARG){do_login::comecou();}
     // `--notification-seq` só grava os quadros em arquivo: nada aparece na tela.
     let so_grava=std::env::args().any(|a|a=="--notification-seq");
     if background_test&&std::env::args().any(|a|matches!(a.as_str(),"--session-test-first"|"--session-test-second"|"--bridge-window")||!so_grava&&matches!(a.as_str(),"--notification-preview"|"--notification-json")){
@@ -3055,6 +3071,7 @@ unsafe fn run() -> windows::core::Result<()> {
         instance,
         None,
     )?;
+    if !background_test { do_login::subir(hwnd); }
     boot_mark("janela");
     // O supervisor aberto pelo navegador roda sem admin; sem isto o Windows barra o aviso dele.
     let _ = ChangeWindowMessageFilterEx(hwnd, deep_link::WM_LINK, MSGFLT_ALLOW, None);
@@ -3857,6 +3874,7 @@ unsafe fn run() -> windows::core::Result<()> {
     ui.pular_launcher = preferences.pular_launcher;
     sem_launcher::escolher(ui.pular_launcher);
     ui.quick_resume = preferences.quick_resume;
+    ui.login_na_tela = preferences.login_na_tela;
     /* SEM A ESCOLHA NO ARQUIVO, VALE O QUE ESTÁ NA STEAM: uma versão mais antiga do Matrix apaga
      * do arquivo a opção que não conhece, e lê-la como "desligada" tiraria os jogos de lá. */
     ui.cartuchos_steam = preferences.cartuchos_steam || !settings::gravada("cartuchos_steam") && cartuchos::ha_jogos_na_steam(&raiz_vitrine);
@@ -5380,6 +5398,18 @@ unsafe fn run() -> windows::core::Result<()> {
              * ligado (`dividida`): só ali há outra pessoa no monitor, e a barra dela fica. */
             let outras = ui.barras_todas && !dividida;
             iniciar::vigiar();
+            /* ABERTO PELO LOGIN: por cima e com a frente enquanto o Explorer se monta. Acaba quando a
+             * pessoa sai, abre um jogo ou chama a janela de outro programa. */
+            if do_login::no_topo() {
+                if active_game.is_some() || launcher_stage.is_some() || ui.bridge.launch_remaining.is_some() || ui.screen == layout::Screen::UiBridge || mouse_controle::LIVRE.load(std::sync::atomic::Ordering::Relaxed) || IsIconic(hwnd).as_bool() {
+                    do_login::descer();
+                } else if !console_test {
+                    let frente = console_guard::foreground_root();
+                    let mut pid = 0u32;
+                    if !frente.0.is_null() { GetWindowThreadProcessId(frente, Some(&mut pid)); }
+                    if pid != std::process::id() { try_focus_dashboard(hwnd); }
+                }
+            }
             if ui.esconder_barra && livre && !background_test && !console_test {
                 iniciar::preparar(tela_console.0 as isize);
                 // Uma vez por segundo, ou assim que um jogo abre, fecha ou vai para o quick resume.
@@ -6418,7 +6448,9 @@ unsafe fn run() -> windows::core::Result<()> {
             // Na outra tela, só diálogos de processos de jogo vêm para cá; as janelas da pessoa ficam.
             let launching_steam=ui.bridge.launch_remaining.is_some()&&!foreground.0.is_null()&&console_guard::is_steam_window(foreground);
             let popup=if (console_screen||game||launching_steam) && !foreground.0.is_null() && foreground!=hwnd && ui.screen!=layout::Screen::SystemPanel && !ui.connecting && !entrando_nexus {
-                presentable_popup(foreground,game_window.as_ref(),game)
+                /* OS PROGRAMAS QUE ABREM COM O LOGIN ficam atrás: com o Matrix já na tela ao ligar, a
+                 * janela de cada um viria para a frente dele sem ninguém ter pedido. */
+                if do_login::outros_abrindo() && !game && active_game.is_none() && ui.bridge.launch_remaining.is_none() && launcher_stage.is_none() { None } else { presentable_popup(foreground,game_window.as_ref(),game) }
             } else { None };
             if let Some(target)=popup {
                 if SESSION_TEST.with(std::cell::Cell::get){eprintln!("janela por cima: {} [{}] {:?}",target.exe,target.class,target.title);}
@@ -8707,6 +8739,10 @@ unsafe fn run() -> windows::core::Result<()> {
                             if console_test{ui.system.snapshot.message="Teste: o início com o Windows não foi alterado.".into();}
                             else{match inicio::ligar(quer){Ok(())=>ui.inicia_com_windows=inicio::ligado(),Err(e)=>ui.system.snapshot.message=format!("Não mudou o início com o Windows: {e}")}}
                         },
+                        xboxish::Extra::NaTela=>{
+                            if console_test{ui.system.snapshot.message="Teste: o início com o Windows não foi alterado.".into();}
+                            else if let Err(e)=ligar_na_tela(&mut ui){ui.system.snapshot.message=format!("Não mudou o início com o Windows: {e}")}
+                        },
                         xboxish::Extra::Energia(acao)=>{ui.system.energia=Some(acao);ui.system.approve=false;},
                         outra=>{
                             xboxish::seguir_extra(&mut ui,outra);
@@ -10194,6 +10230,10 @@ unsafe fn run() -> windows::core::Result<()> {
                             Ok(()) => ui.inicia_com_windows = inicio::ligado(),
                             Err(e) => ui.catalogue_status = format!("Não mudou o início com o Windows: {e}"),
                         }
+                    }
+                    (layout::SettingsSection::Sistema, 4) => {
+                        if console_test { ui.catalogue_status = "Teste: o início com o Windows não foi alterado.".into(); }
+                        else if let Err(e) = ligar_na_tela(&mut ui) { ui.catalogue_status = format!("Não mudou o início com o Windows: {e}"); }
                     }
                     (layout::SettingsSection::Sistema, 1) => {
                         ui.screen=layout::Screen::SystemPanel;ui.system.busy=system_panel.send(system_panel::Command::Read(ui.system.page));
@@ -12866,6 +12906,7 @@ unsafe fn run() -> windows::core::Result<()> {
              * esta é a única medida do tempo de abertura de verdade, na máquina de quem usa. */
             if let Some(dir) = std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("Vitrine")) {
                 let _ = std::fs::write(dir.join("abertura.txt"), &abertura);
+                do_login::primeiro_quadro(dir, abertura);
             }
             cpu_at_first_frame = process_cpu_ms();
             wall_at_first_frame = Instant::now();

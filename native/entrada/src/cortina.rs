@@ -1,6 +1,9 @@
 //! O preto que cobre a tela de entrada do Windows enquanto a nossa não chega, e enquanto ela sai.
 //!
 //! Nunca fica sozinho: some junto com a nossa tela, e, se ela nem chegar a abrir, em `PRAZO`.
+//!
+//! AO LIGAR O PC ele continua depois dela: entre a pessoa entrar e a área de trabalho aparecer o
+//! Windows mostraria o "Bem-vindo". Ali ele vai embora com o LogonUI, ou em `PRAZO_DA_TROCA`.
 use std::sync::mpsc::channel;
 use std::sync::Once;
 use std::time::Duration;
@@ -14,6 +17,9 @@ const PRAZO: u32 = 4000;
 const CLASSE: PCWSTR = w!("Matrix.Entrada.Cortina");
 /// A nossa tela abriu: daqui em diante quem tira o preto é o fim dela.
 const FIRMAR: u32 = WM_APP + 1;
+/// A pessoa entrou: fica até o Windows trocar de tela.
+const SEGURAR: u32 = WM_APP + 2;
+const PRAZO_DA_TROCA: u32 = 8000;
 
 pub struct Cortina(isize);
 
@@ -35,6 +41,20 @@ impl Cortina {
 
     pub fn firmar(&self) {
         self.mandar(FIRMAR);
+    }
+
+    pub fn segurar(self) {
+        self.mandar(SEGURAR);
+        std::mem::forget(self);
+    }
+
+    /// O Windows recusou a entrada depois de a nossa tela já ter saído: a dele precisa aparecer.
+    pub fn tirar_a_segurada() {
+        unsafe {
+            if let Ok(h) = FindWindowW(CLASSE, None) {
+                let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
     }
 }
 
@@ -71,6 +91,7 @@ unsafe fn viver(modulo: HMODULE, pronta: impl FnOnce(HWND) -> bool) -> Result<()
 unsafe extern "system" fn janela(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match m {
         FIRMAR => drop(KillTimer(h, 1)),
+        SEGURAR => drop(SetTimer(h, 1, PRAZO_DA_TROCA, None)),
         WM_TIMER | WM_CLOSE => drop(DestroyWindow(h)),
         WM_DESTROY => PostQuitMessage(0),
         _ => return DefWindowProcW(h, m, w, l),
@@ -94,6 +115,19 @@ mod tests {
         c.firmar();
         std::thread::sleep(Duration::from_millis(PRAZO as u64 + 500));
         assert!(existe(&c), "com a nossa tela no ar, fica");
+        let h = c.0;
+        c.segurar();
+        std::thread::sleep(Duration::from_millis(PRAZO as u64));
+        assert!(unsafe { IsWindowVisible(HWND(h as _)) }.as_bool(), "ao ligar, cobre o Bem-vindo");
+        std::thread::sleep(Duration::from_millis((PRAZO_DA_TROCA - PRAZO) as u64 + 500));
+        assert!(!unsafe { IsWindow(HWND(h as _)) }.as_bool(), "mas não para sempre");
+        let c = Cortina::nova().unwrap();
+        let h = c.0;
+        c.segurar();
+        Cortina::tirar_a_segurada();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!unsafe { IsWindow(HWND(h as _)) }.as_bool(), "recusada a entrada, sai na hora");
+        let c = Cortina::nova().unwrap();
         let h = c.0;
         drop(c);
         std::thread::sleep(Duration::from_millis(300));

@@ -204,10 +204,12 @@ pub fn xml_da_tarefa(sid: &str, shell: &Path) -> String {
 }
 
 /// A tarefa do login: a mesma conta e o mesmo supervisor, com `--login` e um
-/// gatilho de logon só desta conta, sem atraso.
+/// gatilho de logon só desta conta, sem atraso. Com a prioridade 2 (acima do normal) o supervisor já
+/// nasce na frente das outras vinte tarefas do login; ele volta ao normal ao pedir o painel.
 pub fn xml_do_login(sid: &str, shell: &Path) -> String {
     xml(sid, shell, &format!("{ARG_ELEVADO} --login"), "Abre o Matrix escondido no login (Iniciar com o Windows).",
         &format!("<Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{sid}</UserId></LogonTrigger></Triggers>"))
+        .replace("<Priority>4</Priority>", "<Priority>2</Priority>")
 }
 
 /// A tarefa do serviço do celular: a mesma conta, no logon dela, com os direitos comuns, um só
@@ -449,6 +451,7 @@ mod tests {
         let xml = xml_do_login("S-1-5-21-1-2-3-1001", Path::new(r"C:\Program Files\Vitrine\vitrine_shell.exe"));
         assert!(xml.contains("<LogonTrigger><Enabled>true</Enabled><UserId>S-1-5-21-1-2-3-1001</UserId></LogonTrigger>"));
         assert!(xml.contains("<Arguments>--elevado --login</Arguments>"));
+        assert!(xml.contains("<Priority>2</Priority>"));
         assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
         assert!(!xml.contains("<Delay>"));
     }
