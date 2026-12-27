@@ -10,7 +10,8 @@
 //! esquerdo (segurado arrasta). B ou LT: clique direito. X: apagar. Y: teclado. L3:
 //! clique do meio. LB/RB: voltar e avançar (navegador, Explorer). Direcional: setas, com
 //! repetição. Menu: Enter. View: Esc. View + Menu segurados: liga/desliga o mouse.
-//! O botão Xbox/PS continua da Tungsten: ela volta, e o modo livre acaba.
+//! O botão Xbox/PS continua da Tungsten: o toque entra na barra do console e sai dela, e
+//! segurado abre a troca de aplicativo, por onde ela volta e o modo livre acaba.
 //!
 //! Também é o mouse das janelas que o assistente da Tungsten apresenta em modo mouse
 //! (launchers de jogos, avisos): aí LB, RB e Menu continuam do assistente (fechar,

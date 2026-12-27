@@ -15,8 +15,8 @@
 //! O CONTROLE NA BARRA: o toque no Xbox/PS a põe em foco (ela toma a frente do Windows, e o
 //! jogo ou o app não recebem os botões). Esquerda e direita andam; A traz o app para a
 //! frente (de novo, a próxima janela dele) ou abre o fixado; X fecha a janela; B devolve
-//! a frente a quem estava. Outro toque no Xbox/PS faz o que o toque sempre fez: abre a
-//! Tungsten. Com o cursor do analógico (ou um mouse), um clique no ícone vale o A.
+//! a frente a quem estava. Outro toque no Xbox/PS sai da barra, como o B; segurado, ele
+//! abre a troca de aplicativo, por onde se volta à Tungsten. Com o cursor do analógico (ou um mouse), um clique no ícone vale o A.
 //!
 //! DOIS OU MAIS MONITORES: uma barra em cada tela. A do console lista tudo (um número no
 //! canto do ícone diz em que tela está a janela que não é dali); as outras, só as janelas

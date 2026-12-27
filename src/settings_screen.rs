@@ -659,7 +659,7 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
         ),
         (Section::Tela, i) if i > screen_choices(ui).len() + 1 => (
             "Barra do console",
-            "No lugar da barra do Windows nesta tela: apps abertos e fixados, pelo controle. Fora dos jogos, toque no Xbox/PS para usá-la.",
+            "No lugar da barra do Windows nesta tela: apps abertos e fixados, pelo controle. Fora dos jogos, o Xbox/PS entra nela e sai.",
             icon::MONITOR,
             End::Toggle(ui.esconder_barra),
         ),

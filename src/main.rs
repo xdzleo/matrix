@@ -7956,11 +7956,14 @@ unsafe fn run() -> windows::core::Result<()> {
             focus_dashboard(hwnd); pending.guide=false;
         }
         /* O TOQUE NO XBOX/PS COM O PC EM USO (o modo livre) abre a barra do console, em foco; o
-         * segundo toque, com ela aberta, faz o de sempre (a Tungsten). Segurado, a troca de
-         * aplicativo fecha a barra. COM O JOGO NA FRENTE, não: o toque é o do console, e abre o
+         * segundo toque só sai dela, de volta para o app: dois toques seguidos não tiram ninguém
+         * da área de trabalho. Quem volta ao Matrix é o botão segurado (a troca de aplicativo,
+         * onde ele é o primeiro cartão). COM O JOGO NA FRENTE, não: o toque é o do console, e abre o
          * menu rápido por cima do jogo. */
         if (pending.guide || pending.guide_hold) && barra_console::focada() {
-            barra_console::soltar(false);
+            let so_sai=!pending.guide_hold&&mouse_controle::LIVRE.load(std::sync::atomic::Ordering::Acquire);
+            barra_console::soltar(so_sai);
+            if so_sai {pending.guide=false;pending.guide_at=None;dirty=true;}
         } else if pending.guide && ui.esconder_barra && !background_test && !console_test && launcher_stage.is_none() && ui.screen!=layout::Screen::UiBridge && !bridge.fallback() {
             // A Tungsten sobrou na frente no modo livre: o botão é o dela, e não o da barra.
             if mouse_controle::tungsten_esquecida()||saida_da_pessoa::pelo_pc(){focus_dashboard(hwnd);}
