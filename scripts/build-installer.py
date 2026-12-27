@@ -84,6 +84,9 @@ def main():
     # O quick resume: a peca que entra no jogo e o condutor (ver `retomar`).
     for name in ['matrix_retomar.dll', 'matrix_retomar_host.exe']:
         add(RELEASE/'media/retomar'/name, 'media/retomar/'+name)
+    # O bloqueio, e a peca dele no login do Windows (ver `bloqueio` e `native/entrada`).
+    add(RELEASE/'matrix_bloqueio.exe', 'media/bloqueio/matrix_bloqueio.exe')
+    add(RELEASE/'media/bloqueio/matrix_entrada.dll', 'media/bloqueio/matrix_entrada.dll')
     # O servico do celular. Em media/: as versoes ate a 3.1 recusam a atualizacao inteira se
     # vier um programa que elas nao conhecem ao lado do vitrine.exe (ver `celular_servico`).
     add(RELEASE/'matrix_celular.exe', 'media/celular/matrix_celular.exe')

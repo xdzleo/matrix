@@ -219,6 +219,7 @@ mod pano360;
 mod dash360;
 mod dashx;
 mod blades;
+mod bloqueio;
 mod pacote_tema;
 mod conquistas_retro;
 mod arte_cheia;

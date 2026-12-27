@@ -21,6 +21,7 @@
 #[path = "../celular_base.rs"] mod celular_base;
 #[path = "../celular_pc.rs"] mod celular_pc;
 #[path = "../console_model.rs"] mod console_model;
+#[path = "../bloqueio/so_energia.rs"] mod bloqueio;
 #[path = "../console_power.rs"] mod console_power;
 #[path = "../controller_family.rs"] mod controller_family;
 #[path = "../display_mode.rs"] mod display_mode;

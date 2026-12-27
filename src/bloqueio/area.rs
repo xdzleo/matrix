@@ -1,0 +1,199 @@
+//! O GUARDA: põe a tela de bloqueio numa área de trabalho só dela e decide quando voltar.
+//!
+//! A área nova nasce vazia: sem barra, sem Explorer, sem as janelas de ninguém. É o que o próprio
+//! Windows faz com a tela dele. A tela roda noutro processo (`--tela`), e o guarda só espera por ela:
+//!
+//! * saiu com `ENTROU`: volta para a área de trabalho;
+//! * saiu com qualquer outra coisa, ou morreu: tranca pelo Windows ANTES de voltar (`seguro`);
+//! * alguém trocou de área com ela no ar (o Ctrl+Alt+Del cancelado, por exemplo): volta para a nossa.
+use super::tela::ENTROU;
+use std::time::{Duration, Instant};
+use windows::core::*;
+use windows::Win32::Foundation::*;
+use windows::Win32::Security::SECURITY_ATTRIBUTES;
+use windows::Win32::System::Shutdown::LockWorkStation;
+use windows::Win32::System::StationsAndDesktops::*;
+use windows::Win32::System::Threading::*;
+
+const PADRAO: &str = "Default";
+/// Quanto a tela tem para ficar pronta. Passou, tranca pelo Windows.
+const PRAZO: Duration = Duration::from_secs(8);
+
+struct Dono(HANDLE);
+impl Drop for Dono {
+    fn drop(&mut self) {
+        unsafe { let _ = CloseHandle(self.0); }
+    }
+}
+
+/// O processo da tela.
+struct Filho(Dono);
+impl Filho {
+    fn matar(&self) {
+        unsafe { let _ = TerminateProcess(self.0 .0, 1); }
+    }
+    fn codigo(&self) -> Option<i32> {
+        let mut c = 0;
+        unsafe { GetExitCodeProcess(self.0 .0, &mut c) }.ok().map(|()| c as i32)
+    }
+}
+
+struct Area(HDESK);
+impl Drop for Area {
+    fn drop(&mut self) {
+        unsafe { let _ = CloseDesktop(self.0); }
+    }
+}
+
+/// A área que recebe o teclado agora. `None`: é a do Windows (bloqueio, Ctrl+Alt+Del, administrador),
+/// que ninguém de fora abre.
+pub fn na_frente() -> Option<String> {
+    unsafe {
+        let a = Area(OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS).ok()?);
+        let (mut nome, mut n) = ([0u16; 128], 0);
+        GetUserObjectInformationW(HANDLE(a.0 .0), UOI_NAME, Some(nome.as_mut_ptr() as _), std::mem::size_of_val(&nome) as u32, Some(&mut n)).ok()?;
+        Some(String::from_utf16_lossy(&nome[..(n as usize / 2).saturating_sub(1).min(127)]))
+    }
+}
+
+fn padrao() -> Result<Area> {
+    unsafe { OpenDesktopW(w!("Default"), DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_SWITCHDESKTOP.0).map(Area) }
+}
+
+/// Um evento que o processo filho herda.
+fn evento() -> Result<Dono> {
+    let s = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, bInheritHandle: true.into(), ..Default::default() };
+    unsafe { CreateEventW(Some(&s), true, false, PCWSTR::null()).map(Dono) }
+}
+
+/// Volta para a área de trabalho, insistindo: com o Windows trancado por cima, só depois que ele abre.
+fn voltar() {
+    loop {
+        if na_frente().as_deref() == Some(PADRAO) {
+            return;
+        }
+        if let Ok(a) = padrao() {
+            let _ = unsafe { SwitchDesktop(a.0) };
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// O bloqueio do Windows no lugar do nosso.
+fn seguro() -> Result<()> {
+    unsafe { LockWorkStation()? };
+    // A ordem é só um pedido: espera a área dele tomar a frente antes de largar a nossa.
+    let fim = Instant::now() + Duration::from_secs(5);
+    while na_frente().is_some() && Instant::now() < fim {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+/// Como acabou.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fim {
+    Entrou,
+    /// A nossa não deu certo, e o bloqueio do Windows entrou no lugar.
+    PeloWindows,
+    /// O PC já estava trancado, ou já havia uma tela nossa.
+    JaEstava,
+}
+
+/// Tranca e só volta quando a pessoa entrar. `trancou` roda uma vez, com a tela já na frente.
+/// `teste`: a tela se abre sozinha depois desse tempo.
+pub fn trancar(teste: Option<Duration>, trancou: impl FnOnce()) -> Fim {
+    unsafe {
+        let Ok(unica) = CreateMutexW(None, true, w!("Local\\Matrix.Bloqueio")).map(Dono) else { return Fim::JaEstava };
+        if GetLastError() == ERROR_ALREADY_EXISTS || na_frente().as_deref() != Some(PADRAO) {
+            return Fim::JaEstava;
+        }
+        let r = tentar(teste, trancou);
+        drop(unica);
+        match r {
+            Ok(true) => Fim::Entrou,
+            Ok(false) => Fim::PeloWindows,
+            Err(e) => {
+                eprintln!("bloqueio: {e}; tranca pelo Windows");
+                let _ = seguro();
+                voltar();
+                Fim::PeloWindows
+            }
+        }
+    }
+}
+
+unsafe fn tentar(teste: Option<Duration>, trancou: impl FnOnce()) -> Result<bool> {
+    let nome = format!("MatrixBloqueio-{}", GetCurrentProcessId());
+    let area = Area(CreateDesktopW(&HSTRING::from(&nome), None, None, DESKTOP_CONTROL_FLAGS(0), GENERIC_ALL.0, None)?);
+    let (pronto, vai) = (evento()?, evento()?);
+    let filho = abrir(&nome, &pronto, &vai, teste)?;
+    let processo = filho.0 .0;
+    let ate = |h: &Dono, prazo: Duration| WaitForMultipleObjects(&[h.0, processo], false, prazo.as_millis() as u32) == WAIT_OBJECT_0;
+    if !ate(&pronto, PRAZO) || SwitchDesktop(area.0).is_err() {
+        filho.matar();
+        return Err(E_FAIL.into());
+    }
+    SetEvent(vai.0)?;
+    trancou();
+    let nasceu = Instant::now();
+    loop {
+        if WaitForSingleObject(processo, 150) == WAIT_OBJECT_0 {
+            break;
+        }
+        // Voltou para a de trabalho com a tela no ar: a nossa toma a frente de novo.
+        if na_frente().as_deref() == Some(PADRAO) {
+            let _ = SwitchDesktop(area.0);
+        }
+        // O teste ao vivo abre de qualquer jeito, mesmo com a tela parada.
+        if teste.is_some_and(|t| nasceu.elapsed() > t + Duration::from_secs(4)) {
+            filho.matar();
+            voltar();
+            return Ok(true);
+        }
+    }
+    let entrou = filho.codigo() == Some(ENTROU);
+    if !entrou {
+        seguro()?;
+    }
+    voltar();
+    Ok(entrou)
+}
+
+/// Este mesmo programa, na área nova.
+unsafe fn abrir(area: &str, pronto: &Dono, vai: &Dono, teste: Option<Duration>) -> Result<Filho> {
+    let mut linha = format!("\"{}\" --tela --pronto {} --vai {}", std::env::current_exe().unwrap_or_default().display(), pronto.0 .0 as usize, vai.0 .0 as usize);
+    if let Some(t) = teste {
+        linha += &format!(" --teste {}", t.as_secs());
+    }
+    let mut linha: Vec<u16> = linha.encode_utf16().chain(Some(0)).collect();
+    let mut area: Vec<u16> = format!("WinSta0\\{area}").encode_utf16().chain(Some(0)).collect();
+    // Só os dois eventos passam para o filho.
+    let mut herda = [pronto.0, vai.0];
+    let mut n = 0;
+    let _ = InitializeProcThreadAttributeList(LPPROC_THREAD_ATTRIBUTE_LIST::default(), 1, 0, &mut n);
+    let mut memoria = vec![0u8; n];
+    let lista = LPPROC_THREAD_ATTRIBUTE_LIST(memoria.as_mut_ptr() as _);
+    InitializeProcThreadAttributeList(lista, 1, 0, &mut n)?;
+    let feito = UpdateProcThreadAttribute(lista, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize, Some(herda.as_mut_ptr() as _), std::mem::size_of_val(&herda), None, None).and_then(|()| {
+        let s = STARTUPINFOEXW {
+            StartupInfo: STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOEXW>() as u32, lpDesktop: PWSTR(area.as_mut_ptr()), ..Default::default() },
+            lpAttributeList: lista,
+        };
+        let mut p = PROCESS_INFORMATION::default();
+        CreateProcessW(None, PWSTR(linha.as_mut_ptr()), None, None, true, EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW, None, None, &s.StartupInfo, &mut p)?;
+        let _ = CloseHandle(p.hThread);
+        Ok(Filho(Dono(p.hProcess)))
+    });
+    DeleteProcThreadAttributeList(lista);
+    feito
+}
+
+#[cfg(test)]
+mod tests {
+    /// Só olha: a área de trabalho de quem roda o teste continua onde está.
+    #[test]
+    fn sabe_qual_area_esta_na_frente() {
+        assert!(super::na_frente().is_none_or(|n| !n.is_empty()));
+    }
+}

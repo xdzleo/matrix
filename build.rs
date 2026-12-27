@@ -54,6 +54,7 @@ fn main() {
     barra(&destination, std::path::Path::new(&out));
     dlss5(&destination, std::path::Path::new(&out));
     retomar(&destination, std::path::Path::new(&out));
+    entrada(&destination, std::path::Path::new(&out));
 
     println!("cargo:rerun-if-changed=runtime/media");
     for name in ["ffmpeg.exe","ffprobe.exe","avformat-63.dll","avcodec-63.dll","avdevice-63.dll","avfilter-12.dll","avutil-61.dll","swscale-10.dll","swresample-7.dll","LICENSE.txt"] {
@@ -150,25 +151,39 @@ fn dlss5(destination: &std::path::Path, out: &std::path::Path) {
     }
 }
 
-/// O quick resume: um projeto Rust à parte (ver `native/retomar/LEIAME.md`), compilado pelo mesmo
-/// cargo. Sempre otimizado, em qualquer perfil: ele mede e copia gigabytes.
-fn retomar(destination: &std::path::Path, out: &std::path::Path) {
-    let raiz = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("native/retomar");
-    for nome in ["src", "build.rs", "Cargo.toml", "Cargo.lock", ".cargo/config.toml"] { println!("cargo:rerun-if-changed={}", raiz.join(nome).display()); }
-    let saida = out.join("retomar");
+/// Um projeto Rust fora deste, compilado pelo mesmo cargo e sempre otimizado. Devolve a pasta com o
+/// que saiu. Quem manda na compilação são os arquivos dele, e não o perfil do Matrix.
+fn projeto_a_parte(nome: &str, alvos: &[&str], out: &std::path::Path) -> std::path::PathBuf {
+    let raiz = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("native").join(nome);
+    for nome in ["src", "Cargo.toml", "Cargo.lock", ".cargo/config.toml"] { println!("cargo:rerun-if-changed={}", raiz.join(nome).display()); }
+    let saida = out.join(nome);
     let mut cmd = std::process::Command::new(std::env::var_os("CARGO").unwrap());
-    cmd.current_dir(&raiz).args(["build", "--release", "--locked", "--lib", "--bins", "--target", "x86_64-pc-windows-msvc", "--target-dir"]).arg(&saida);
-    // Quem manda na compilação dele são os arquivos dele, e não o perfil do Matrix.
+    cmd.current_dir(&raiz).args(["build", "--release", "--locked"]).args(alvos).args(["--target", "x86_64-pc-windows-msvc", "--target-dir"]).arg(&saida);
     for (nome, _) in std::env::vars_os() {
         let n = nome.to_string_lossy().into_owned();
         if ["CARGO_ENCODED_RUSTFLAGS", "RUSTFLAGS", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"].contains(&n.as_str()) || n.starts_with("CARGO_CFG_") || n.starts_with("CARGO_FEATURE_") || n.starts_with("CARGO_PROFILE_") { cmd.env_remove(nome); }
     }
-    assert!(cmd.status().expect("cargo do quick resume").success(), "compilar o quick resume");
-    let destino = destination.join("media/retomar");
-    std::fs::create_dir_all(&destino).expect("pasta media/retomar");
-    for nome in ["matrix_retomar.dll", "matrix_retomar_host.exe"] {
-        std::fs::copy(saida.join("x86_64-pc-windows-msvc/release").join(nome), destino.join(nome)).expect("copiar o quick resume");
-    }
+    assert!(cmd.status().expect("cargo de um projeto à parte").success(), "compilar native/{nome}");
+    saida.join("x86_64-pc-windows-msvc/release")
+}
+
+fn copiar_para(destino: &std::path::Path, de: &std::path::Path, nomes: &[&str]) {
+    std::fs::create_dir_all(destino).expect("pasta do projeto à parte");
+    for nome in nomes { std::fs::copy(de.join(nome), destino.join(nome)).expect("copiar um projeto à parte"); }
+}
+
+/// O quick resume (ver `native/retomar/LEIAME.md`): ele mede e copia gigabytes.
+fn retomar(destination: &std::path::Path, out: &std::path::Path) {
+    println!("cargo:rerun-if-changed=native/retomar/build.rs");
+    let de = projeto_a_parte("retomar", &["--lib", "--bins"], out);
+    copiar_para(&destination.join("media/retomar"), &de, &["matrix_retomar.dll", "matrix_retomar_host.exe"]);
+}
+
+/// A entrada no login do Windows (ver `native/entrada/src/lib.rs`), que leva dois arquivos do bloqueio.
+fn entrada(destination: &std::path::Path, out: &std::path::Path) {
+    for nome in ["cofre", "senha"] { println!("cargo:rerun-if-changed=src/bloqueio/{nome}.rs"); }
+    let de = projeto_a_parte("entrada", &["--lib"], out);
+    copiar_para(&destination.join("media/bloqueio"), &de, &["matrix_entrada.dll"]);
 }
 
 /// O motor do TrophyNX (GPL), num programa à parte: ver `native/trophynx/LEIAME.md`.

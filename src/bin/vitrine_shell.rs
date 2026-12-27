@@ -28,6 +28,7 @@ mod display_prompt;
 #[path = "../console_boot.rs"] mod console_boot;
 #[path = "../update_store.rs"] mod update_store;
 #[path = "../console_model.rs"] mod console_model;
+#[path = "../bloqueio/so_energia.rs"] mod bloqueio;
 #[path = "../console_power.rs"] mod console_power;
 #[path = "../elevacao.rs"] mod elevacao;
 

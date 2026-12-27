@@ -306,7 +306,7 @@ const PROCESSADOR: &str = "\u{E950}";
 pub const VOLTA: &str = "\u{E72C}";
 
 /// A fonte de sinais do Windows 11 ou, sem ela, a do 10: os dois sinais são os mesmos nas duas.
-unsafe fn fonte_de_sinais(altura: i32) -> HFONT {
+pub unsafe fn fonte_de_sinais(altura: i32) -> HFONT {
     let criar = |nome: PCWSTR| CreateFontW(-altura.max(6), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET.0 as u32, OUT_DEFAULT_PRECIS.0 as u32, CLIP_DEFAULT_PRECIS.0 as u32, ANTIALIASED_QUALITY.0 as u32, 0, nome);
     let f = criar(w!("Segoe Fluent Icons"));
     let dc = CreateCompatibleDC(None);

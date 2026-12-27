@@ -117,6 +117,9 @@ features = [
   "Win32_System_Shutdown",
   # O modo de repouso do centro de controle.
   "Win32_System_Power",
+  # A tela de bloqueio (`src/bloqueio`): trancar, destrancar e o nome da conta.
+  "Win32_System_RemoteDesktop",
+  "Win32_System_WindowsProgramming",
   # A música que toca no PC (qualquer app), no centro de controle: ver `src/guia_pc.rs`.
   "Media",
   "Media_Control",
@@ -172,6 +175,7 @@ features = [
   "Win32_System_WinRT_Graphics_Capture",
   "Win32_Security",
   "Win32_Security_Cryptography",
+  "Win32_Security_Authentication_Identity",
   "Win32_Security_WinTrust",
   # EasyFPS: eventos de apresentacao (ETW) e a lista de acesso da memoria compartilhada.
   "Win32_System_Diagnostics_Etw",

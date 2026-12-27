@@ -59,7 +59,7 @@ DisableWelcomePage=no
 Compression=lzma2/ultra64
 SolidCompression=yes
 CloseApplications=yes
-CloseApplicationsFilter=vitrine_shell.exe,vitrine.exe,steam_achievements.exe,ui_bridge.exe,vitrine_sensor.exe,vitrine_toast.exe,trophynx_host.exe,matrix_celular.exe,matrix_retomar_host.exe
+CloseApplicationsFilter=vitrine_shell.exe,vitrine.exe,steam_achievements.exe,ui_bridge.exe,vitrine_sensor.exe,vitrine_toast.exe,trophynx_host.exe,matrix_celular.exe,matrix_retomar_host.exe,matrix_bloqueio.exe
 RestartApplications=no
 ChangesAssociations=yes
 
@@ -103,6 +103,8 @@ Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#AppPa
 Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#AppPathName}"; ValueType: string; ValueName: "Path"; ValueData: "{app}"; Flags: uninsdeletevalue
 
 [UninstallRun]
+; A entrada do Matrix no login do Windows sai antes de tudo: volta a ser so a dele. Ver src/bloqueio/entrada.rs.
+Filename: "{app}\media\bloqueio\matrix_bloqueio.exe"; Parameters: "--tirar-entrada"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "EntradaNoLogin"
 ; EasyFPS: tira a tarefa agendada elevada e a copia do ajudante em {app}\EasyFPS.
 Filename: "{app}\vitrine_shell.exe"; Parameters: "--remover-elevacao"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "Elevacao"
 Filename: "{app}\vitrine_sensor.exe"; Parameters: "--desinstalar"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "EasyFPS"

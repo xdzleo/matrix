@@ -1,0 +1,25 @@
+//! Os módulos do `matrix_bloqueio.exe`: os que o Matrix também usa e os que são só dele.
+#[path = "ajustes.rs"]
+pub mod ajustes;
+#[path = "area.rs"]
+pub mod area;
+#[path = "cofre.rs"]
+pub mod cofre;
+#[path = "dados.rs"]
+pub mod dados;
+#[path = "energia.rs"]
+pub mod energia;
+#[path = "entrada.rs"]
+pub mod entrada;
+#[path = "imagem.rs"]
+pub mod imagem;
+#[path = "maquina.rs"]
+pub mod maquina;
+#[path = "residente.rs"]
+pub mod residente;
+#[path = "rosto.rs"]
+pub mod rosto;
+#[path = "senha.rs"]
+pub mod senha;
+#[path = "tela.rs"]
+pub mod tela;

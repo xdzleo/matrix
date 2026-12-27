@@ -1,0 +1,63 @@
+# A entrada do Matrix no login do Windows: a DLL (`matrix_entrada.dll`) que o LogonUI carrega ao ligar
+# o PC, no Win+L e ao acordar. Ver `src/lib.rs`.
+#
+# Fora do workspace do Matrix, e compilada pelo `build.rs` dele: ela mora dentro de um programa do
+# Windows e não pode arrastar as dependências do console.
+[workspace]
+
+[package]
+name = "matrix-entrada"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "GPL-3.0-only"
+
+[lib]
+name = "matrix_entrada"
+crate-type = ["cdylib", "rlib"]
+doctest = false
+
+[features]
+# Lê a senha de um arquivo em vez do segredo do Windows. Só para `examples/bancada.rs`.
+bancada_da_entrada = []
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+windows-core = "0.58"
+zeroize = "1"
+
+[dependencies.windows]
+version = "0.58"
+features = [
+  "implement",
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_Security",
+  "Win32_Security_Authentication_Identity",
+  "Win32_Security_Credentials",
+  "Win32_Security_Cryptography",
+  "Win32_System_Com",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Pipes",
+  "Win32_System_RemoteDesktop",
+  "Win32_System_SystemServices",
+  "Win32_System_Threading",
+  "Win32_System_WindowsProgramming",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell",
+  "Win32_UI_Shell_PropertiesSystem",
+  "Win32_UI_WindowsAndMessaging",
+]
+
+[[example]]
+name = "bancada"
+required-features = ["bancada_da_entrada"]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+# Um erro nosso nunca pode derrubar a tela de entrada do Windows: ver `lib::seguro`.
+panic = "unwind"
+strip = true

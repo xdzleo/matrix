@@ -1,0 +1,3 @@
+# Carregada pela tela de entrada do Windows: não pode depender de a VCRUNTIME140.dll estar instalada.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-Ctarget-feature=+crt-static"]
