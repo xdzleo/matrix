@@ -126,6 +126,8 @@ struct Arrasto {
     para: Option<(PathBuf, u32)>,
     /// A última conta feita: com cem mil arquivos ela não cabe em cada passo do cursor.
     conta: Option<(PathBuf, (bool, bool), u32)>,
+    /// A última pergunta do ajudante, quando é o Windows que leva.
+    vez: i32,
     /// Desde quando em cima da mesma coisa.
     parado: Instant,
 }
@@ -1809,7 +1811,7 @@ impl Janela {
         (self.apertou, self.clicou_em, self.desceu) = (None, None, None);
         self.recado.clear();
         // Sem ponto ainda: assim o primeiro passo é sempre novidade, e o que se leva aparece já.
-        self.arrasto = Some(Arrasto { itens: self.alvos(), deixa: arrasto::COPIAR | arrasto::MOVER, daqui: true, leva: Leva::Nos, ponto: None, teclas: (false, false), sobre: None, para: None, conta: None, parado: Instant::now() });
+        self.arrasto = Some(Arrasto { itens: self.alvos(), deixa: arrasto::COPIAR | arrasto::MOVER, daqui: true, leva: Leva::Nos, ponto: None, teclas: (false, false), sobre: None, para: None, conta: None, vez: 0, parado: Instant::now() });
         // Já a caminho: quando o cursor sair da janela, ele tem de estar pronto.
         self.chamar_levador();
         self.arrastar(Some(p), (apertada(VK_CONTROL), apertada(VK_SHIFT)));
@@ -1988,16 +1990,16 @@ impl Janela {
                 let deixa = if !itens.is_empty() { n(1) as u32 } else if n(2) == 1 { n(1) as u32 & arrasto::COPIAR } else { 0 };
                 self.recado.clear();
                 self.pergunta = None;
-                self.arrasto = Some(Arrasto { itens, deixa, daqui: false, leva: Leva::Windows, ponto: None, teclas: (false, false), sobre: None, para: None, conta: None, parado: Instant::now() });
+                self.arrasto = Some(Arrasto { itens, deixa, daqui: false, leva: Leva::Windows, ponto: None, teclas: (false, false), sobre: None, para: None, conta: None, vez: 0, parado: Instant::now() });
                 unsafe { SetTimer(self.hwnd, RELOGIO_DO_ARRASTO, 50, None) };
             }
             "sobre" => {
                 let p = (n(2) as f32 - self.lugar.left as f32 - self.medidas.canto.0, n(3) as f32 - self.lugar.top as f32 - self.medidas.canto.1);
                 self.arrastar(Some(p), (n(4) == 1, n(5) == 1));
-                let (para, e) = self.arrasto.as_ref().and_then(|a| a.para.clone()).unwrap_or_default();
-                if let Some((_, d)) = &self.levador {
-                    d.dizer(crate::recado!["pode", n(1).to_string(), e.to_string(), para]);
+                if let Some(a) = &mut self.arrasto {
+                    a.vez = n(1);
                 }
+                self.dizer_se_pode();
             }
             "saiu" if fora => self.arrastar(None, (false, false)),
             "saiu" => {
@@ -2037,10 +2039,26 @@ impl Janela {
         Feito::default()
     }
 
+    /// Responde ao ajudante o que soltar ali faz.
+    fn dizer_se_pode(&self) {
+        let (Some(a), Some((_, d))) = (&self.arrasto, &self.levador) else { return };
+        let (para, e) = a.para.clone().unwrap_or_default();
+        d.dizer(crate::recado!["pode", a.vez.to_string(), e.to_string(), para]);
+    }
+
     /// De tempos em tempos durante um arrasto: a beirada rola a lista, e parado numa pasta ela abre.
     fn passo_do_arrasto(&mut self) {
         let Some(a) = &self.arrasto else { return };
         unsafe { SetTimer(self.hwnd, RELOGIO_DO_ARRASTO, 50, None) };
+        // Com o cursor parado, o que está debaixo dele muda: a pasta que abriu acabou de chegar.
+        if let Some(p) = a.ponto {
+            let (era, teclas) = (a.para.clone(), a.teclas);
+            self.arrastar(Some(p), teclas);
+            if self.arrasto.as_ref().is_some_and(|a| a.vez > 0 && a.para != era) {
+                self.dizer_se_pode();
+            }
+        }
+        let Some(a) = &self.arrasto else { return };
         let (Some(p), sobre, teclas, parado) = (a.ponto, a.sobre, a.teclas, a.parado.elapsed()) else { return };
         let (l, beira) = (self.medidas.lista, 26. * self.medidas.k);
         if p.0 >= l.x && p.0 < l.right() && self.total() > 0 {

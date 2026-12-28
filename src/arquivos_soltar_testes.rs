@@ -132,6 +132,9 @@ fn arrastar_dentro_da_janela() {
     assert_eq!(faz(), "Mover para Outra");
     ate(|j| j.aqui().ends_with("Outra") && pronta(j));
     assert!(com(|j| j.arrasto.is_some()).unwrap());
+    // Sem mexer o mouse, soltar ali já vale para a pasta que abriu.
+    bombear(200);
+    assert_eq!(faz(), "Mover para Outra");
     let l = com(|j| (j.medidas.lista.x + j.medidas.canto.0 + 50., j.medidas.lista.bottom() + j.medidas.canto.1 - 60.)).unwrap();
     mouse(WM_MOUSEMOVE, l);
     assert_eq!(faz(), "Mover para Outra", "o vazio da lista é a pasta aberta");
@@ -586,12 +589,12 @@ fn o_que_sai_daqui() {
 fn o_que_vem_de_outro_programa() {
     use windows::Win32::System::{Com::*, Ole::*, SystemServices::*, Threading::GetCurrentThreadId};
     #[implement(IDropSource)]
-    struct Origem(Cell<u32>, bool);
+    struct Origem(Cell<u32>, bool, u32);
     #[allow(non_snake_case)]
     impl IDropSource_Impl for Origem_Impl {
         fn QueryContinueDrag(&self, _: BOOL, _: MODIFIERKEYS_FLAGS) -> HRESULT {
             self.0.set(self.0.get() + 1);
-            if self.0.get() < 25 { S_OK } else if self.1 { DRAGDROP_S_DROP } else { DRAGDROP_S_CANCEL }
+            if self.0.get() < self.2 { S_OK } else if self.1 { DRAGDROP_S_DROP } else { DRAGDROP_S_CANCEL }
         }
         fn GiveFeedback(&self, _: DROPEFFECT) -> HRESULT {
             DRAGDROP_S_USEDEFAULTCURSORS
@@ -604,7 +607,7 @@ fn o_que_vem_de_outro_programa() {
     abrir_em(&p.0, ancora(1920, 1080, 60), None, false);
     ate(pronta);
     let area = unsafe { windows::Win32::System::StationsAndDesktops::GetThreadDesktop(GetCurrentThreadId()) }.unwrap().0 as isize;
-    let arrastar = |itens: Vec<PathBuf>, solta: bool, deixa: DROPEFFECT| {
+    let arrastar_por = |itens: Vec<PathBuf>, solta: bool, deixa: DROPEFFECT, passos: u32| {
         let (diz, soube) = std::sync::mpsc::channel();
         let t = std::thread::spawn(move || unsafe {
             windows::Win32::System::StationsAndDesktops::SetThreadDesktop(windows::Win32::System::StationsAndDesktops::HDESK(area as *mut _)).unwrap();
@@ -614,7 +617,7 @@ fn o_que_vem_de_outro_programa() {
             diz.send(id).unwrap();
             let mut e = DROPEFFECT_NONE;
             let t = Instant::now();
-            let r = DoDragDrop(&d, &IDropSource::from(Origem(Cell::new(0), solta)), deixa, &mut e);
+            let r = DoDragDrop(&d, &IDropSource::from(Origem(Cell::new(0), solta, passos)), deixa, &mut e);
             (r, e, t.elapsed())
         });
         let id = soube.recv().unwrap();
@@ -631,6 +634,7 @@ fn o_que_vem_de_outro_programa() {
         }
         t.is_finished().then(|| t.join().unwrap())
     };
+    let arrastar = |itens, solta, deixa| arrastar_por(itens, solta, deixa, 25);
     let por_debaixo = |o: Onde| {
         let m = meio(o);
         let mut c = POINT::default();
@@ -674,6 +678,14 @@ fn o_que_vem_de_outro_programa() {
     assert_eq!(r.expect("o arrasto acabou").0, DRAGDROP_S_CANCEL);
     bombear(200);
     assert!(!p.tem(r"Outra\c.txt") && com(|j| j.arrasto.is_none()).unwrap() && aberto());
+
+    // Parado em cima de uma pasta ela abre, e soltar sem mexer o mouse cai dentro dela.
+    por_debaixo(item("Outra"));
+    let r = arrastar_por(vec![de.0.join("d.txt")], true, DROPEFFECT_COPY, 250);
+    println!("com a pasta abrindo: {r:?}");
+    assert!(com(|j| j.aqui().ends_with("Outra")).unwrap());
+    assert_eq!(r.map(|r| (r.0, r.1)), Some((DRAGDROP_S_DROP, DROPEFFECT_COPY)));
+    assert!(p.tem(r"Outra\d.txt") && de.tem("d.txt"));
     fechar();
     bombear(400);
     let t = Instant::now();
