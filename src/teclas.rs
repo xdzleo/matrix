@@ -708,6 +708,7 @@ unsafe extern "system" fn ouvir(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
         MUDOU => crate::troca_vidro::mudou(),
         SUBIR => crate::troca_vidro::subir(wp.0 as i32),
         FECHAR => crate::troca_vidro::fechar(),
+        PEDIDO if wp.0 == WIN_V as usize => crate::copiados_vidro::abrir(),
         _ => return DefWindowProcW(h, m, wp, lp),
     }
     LRESULT(0)
@@ -738,6 +739,9 @@ pub fn acertar(opcoes: u8, painel: HWND, raizes: &[std::path::PathBuf]) {
                 opcoes = 0;
             }
         }
+    }
+    if !crate::copiados::acertar(opcoes & WIN_V != 0) {
+        opcoes &= !WIN_V;
     }
     if opcoes & ALT_TAB != 0 {
         let mut r = RAIZES.lock().unwrap_or_else(|e| e.into_inner());
@@ -771,6 +775,7 @@ pub fn quer_gancho() -> bool {
 pub fn destruir() {
     acertar(0, HWND::default(), &[]);
     crate::troca_vidro::destruir();
+    crate::copiados_vidro::destruir();
     let h = OUVINTE.swap(0, Ordering::AcqRel);
     if h != 0 {
         unsafe {

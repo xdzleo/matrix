@@ -45,6 +45,8 @@ mod arquivos_vidro;
 mod tarefas_painel;
 mod teclas;
 mod troca_vidro;
+mod copiados;
+mod copiados_vidro;
 mod vidro_solto;
 mod modo_jogo;
 mod arranjo_vidro;
@@ -5658,6 +5660,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 }
             }
             barra_console::atualizar(tela_console, ui.esconder_barra && livre && !background_test && !console_test, outras);
+            copiados_vidro::vigiar();
             teclas::acertar(if background_test || console_test { 0 } else { teclas::opcoes(&ui) }, hwnd, &game_roots);
             tecla_windows::armar(!background_test && !console_test && (teclas::quer_gancho() || !barra_console::telas_a_vista().is_empty()));
             arrasto::acertar(ui.arranjos && !background_test && !console_test, ui.nascer_aqui && !background_test && !console_test);
@@ -8245,6 +8248,12 @@ unsafe fn run() -> windows::core::Result<()> {
                 dirty=true;
                 continue;
             }
+            /* O QUE FOI COPIADO, igual. */
+            if copiados_vidro::aberto() && !matches!(event.kind,input::Kind::Guide|input::Kind::GuideHold|input::Kind::ControllerChanged(_)) {
+                copiados_vidro::entrada(event.kind);
+                dirty=true;
+                continue;
+            }
             /* O ALT+TAB DO TECLADO, para quem pegou o controle no meio da escolha. */
             if troca_vidro::aberto() && !matches!(event.kind,input::Kind::Guide|input::Kind::GuideHold|input::Kind::ControllerChanged(_)) {
                 troca_vidro::entrada(event.kind);
@@ -8709,6 +8718,10 @@ unsafe fn run() -> windows::core::Result<()> {
             dirty=true;
         } else if (pending.guide || pending.guide_hold) && tarefas_painel::aberto() {
             tarefas_painel::fechar();
+            if !pending.guide_hold {pending.guide=false;pending.guide_at=None;}
+            dirty=true;
+        } else if (pending.guide || pending.guide_hold) && copiados_vidro::aberto() {
+            copiados_vidro::fechar();
             if !pending.guide_hold {pending.guide=false;pending.guide_at=None;}
             dirty=true;
         } else if (pending.guide || pending.guide_hold) && barra_console::focada() {
@@ -11190,6 +11203,10 @@ unsafe fn run() -> windows::core::Result<()> {
                     }
                     /* TELA CHEIA SEMPRE. Desligar tira as marcas de escala que a
                      * Vitrine pôs; as resoluções corrigidas ficam (há a cópia .vitrine.bak). */
+                    (layout::SettingsSection::Tela, row) if row > settings_screen::screen_choices(&ui).len() + 8 => {
+                        ui.copiados = !ui.copiados;
+                        save_prefs(&ui);
+                    }
                     (layout::SettingsSection::Tela, row) if row > settings_screen::screen_choices(&ui).len() + 7 => {
                         ui.alt_tab = !ui.alt_tab;
                         save_prefs(&ui);

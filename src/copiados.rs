@@ -568,4 +568,4 @@ pub fn acertar(quer: bool) -> bool {
 
 #[cfg(test)]
 #[path = "copiados_testes.rs"]
-mod testes;
+pub mod testes;

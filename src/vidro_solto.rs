@@ -245,7 +245,8 @@ const ATALHO: i32 = 0x5657;
 /// tecla, e a do atalho foi segurada pelo gancho: um F24, registrado para esta janela com as mesmas teclas que
 /// ainda estão apertadas, é essa última tecla.
 pub unsafe fn tomar_frente(h: HWND) {
-    if SetForegroundWindow(h).as_bool() && GetForegroundWindow() == h || cfg!(test) {
+    // Na área separada dos testes ninguém pode ter a frente, e pedir trava.
+    if cfg!(test) || SetForegroundWindow(h).as_bool() && GetForegroundWindow() == h {
         return;
     }
     let baixa = |k: VIRTUAL_KEY| GetAsyncKeyState(k.0 as i32) < 0;
