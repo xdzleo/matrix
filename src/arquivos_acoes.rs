@@ -265,7 +265,7 @@ fn mandar(exe: Option<PathBuf>, p: &Pedido, obra: &Obra, notar: impl Fn(Nota) + 
     let Some(a) = exe.and_then(|e| Ajudante::de(&e, "fazer", ouvir)) else { return Fim::SemDireitos };
     // O Matrix pode fechar, e o que começou vai até o fim.
     a.soltar();
-    a.deixar_na_frente();
+    ajudante::deixar_na_frente();
     a.dizer(p.escrever());
     *obra.ajudante.lock().unwrap_or_else(|e| e.into_inner()) = Some(a.clone());
     if obra.parar.load(Ordering::Acquire) {
@@ -336,16 +336,20 @@ pub fn ha_na_area() -> bool {
     unsafe { IsClipboardFormatAvailable(CF_HDROP) }.is_ok()
 }
 
+/// Os caminhos de uma lista de arquivos do Windows.
+pub unsafe fn do_hdrop(d: HDROP) -> Vec<PathBuf> {
+    (0..DragQueryFileW(d, u32::MAX, None)).map(|i| {
+        let mut b = vec![0u16; DragQueryFileW(d, i, None) as usize + 1];
+        let n = DragQueryFileW(d, i, Some(&mut b)) as usize;
+        OsString::from_wide(&b[..n]).into()
+    }).collect()
+}
+
 /// O que há para colar, e se é para mover.
 pub fn da_area(h: HWND) -> Option<(Vec<PathBuf>, bool)> {
     let _a = AreaAberta::nova(h)?;
     unsafe {
-        let d = HDROP(GetClipboardData(CF_HDROP).ok()?.0);
-        let v: Vec<PathBuf> = (0..DragQueryFileW(d, u32::MAX, None)).map(|i| {
-            let mut b = vec![0u16; DragQueryFileW(d, i, None) as usize + 1];
-            let n = DragQueryFileW(d, i, Some(&mut b)) as usize;
-            OsString::from_wide(&b[..n]).into()
-        }).collect();
+        let v = do_hdrop(HDROP(GetClipboardData(CF_HDROP).ok()?.0));
         let mover = GetClipboardData(efeito()).ok().is_some_and(|g| {
             let g = HGLOBAL(g.0);
             let p = GlobalLock(g) as *const u32;

@@ -66,14 +66,14 @@ fn as_medidas_servem_em_toda_tela() {
 
 /* ---------------- na área separada ---------------- */
 
-fn bombear(ms: u64) {
+pub(super) fn bombear(ms: u64) {
     let ate = Instant::now() + Duration::from_millis(ms);
     while Instant::now() < ate {
         passar();
         std::thread::sleep(Duration::from_millis(1));
     }
 }
-fn passar() {
+pub(super) fn passar() {
     let mut m = MSG::default();
     unsafe {
         while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
@@ -83,7 +83,7 @@ fn passar() {
 }
 /// Até `f`, sem dormir: mede o tempo de verdade.
 #[track_caller]
-fn ate(f: impl Fn(&Janela) -> bool) -> Duration {
+pub(super) fn ate(f: impl Fn(&Janela) -> bool) -> Duration {
     let t = Instant::now();
     while !com(|j| f(j)).unwrap_or(false) {
         passar();
@@ -95,10 +95,10 @@ fn ate(f: impl Fn(&Janela) -> bool) -> Duration {
     }
     t.elapsed()
 }
-fn pronta(j: &Janela) -> bool {
+pub(super) fn pronta(j: &Janela) -> bool {
     j.a.chegou && !j.a.lendo && j.a.leitura.is_none()
 }
-fn ancora(w: i32, h: i32, altura: i32) -> Ancora {
+pub(super) fn ancora(w: i32, h: i32, altura: i32) -> Ancora {
     let k = altura;
     Ancora {
         barra: 0,
@@ -112,7 +112,7 @@ fn ancora(w: i32, h: i32, altura: i32) -> Ancora {
     }
 }
 /// Abre em `p`, sem os lugares deste PC.
-fn abrir_em(p: &Path, a: Ancora, fundo: Option<windows::UI::Composition::CompositionBrush>, grade: bool) {
+pub(super) fn abrir_em(p: &Path, a: Ancora, fundo: Option<windows::UI::Composition::CompositionBrush>, grade: bool) {
     encerrar();
     let m = Memoria { abas: vec![Aba { aqui: Parada { caminho: p.into(), ..Default::default() }, ..Default::default() }], grade, ..Default::default() };
     let j = unsafe { Janela::nova(a, m, fundo) }.expect("a janela");
@@ -128,14 +128,14 @@ fn abrir_em(p: &Path, a: Ancora, fundo: Option<windows::UI::Composition::Composi
     }
     com(|j| j.painel.entrar((500., 500.)));
 }
-fn separada() {
+pub(super) fn separada() {
     assert!(std::env::var_os("MATRIX_AREA_SEPARADA").is_some(), "rode por scripts/area-separada.py");
     crate::covers::init_com();
 }
-fn raiz() -> PathBuf {
+pub(super) fn raiz() -> PathBuf {
     PathBuf::from(std::env::var("MATRIX_MEDIR").expect("MATRIX_MEDIR: a pasta de teste"))
 }
-fn apertar(k: VIRTUAL_KEY) {
+pub(super) fn apertar(k: VIRTUAL_KEY) {
     let h = com(|j| j.hwnd).unwrap();
     unsafe { SendMessageW(h, WM_KEYDOWN, WPARAM(k.0 as usize), LPARAM(0)) };
 }
@@ -145,7 +145,7 @@ fn escrever(s: &str) {
         unsafe { SendMessageW(h, WM_CHAR, WPARAM(c as usize), LPARAM(0)) };
     });
 }
-fn clicar(o: Onde) {
+pub(super) fn clicar(o: Onde) {
     em_dia();
     let (h, p) = com(|j| {
         let r = j.painel.cena.as_ref().unwrap().lugar(o).unwrap_or_else(|| panic!("{o:?} não se vê"));
@@ -160,7 +160,7 @@ fn clicar(o: Onde) {
     }
 }
 /// O que ficou para o quadro seguinte, já.
-fn em_dia() {
+pub(super) fn em_dia() {
     com(|j| {
         if j.falta_pintar {
             j.pintar();
@@ -171,7 +171,7 @@ fn na_tela_agora() -> Vec<String> {
     em_dia();
     com(|j| j.painel.cena.as_ref().unwrap().linhas.iter().map(|l| l.1.nome.clone()).collect()).unwrap()
 }
-fn foco() -> Option<Onde> {
+pub(super) fn foco() -> Option<Onde> {
     com(|j| j.foco).unwrap()
 }
 fn aqui() -> PathBuf {
@@ -445,7 +445,7 @@ fn mexer_nos_arquivos_pela_janela() {
     focar("c.txt");
     entrada(Kind::Menu);
     let botoes = com(|j| j.botoes()).unwrap();
-    assert!(botoes.starts_with(&["Abrir", "Escolher vários", "Copiar", "Recortar"]) && botoes.contains(&"Mudar o nome") && botoes.contains(&"Mandar para a Lixeira"), "{botoes:?}");
+    assert!(botoes.join("|").starts_with("Abrir|Escolher vários|Copiar|Recortar|") && ["Mudar o nome", "Mandar para a Lixeira"].iter().all(|b| botoes.iter().any(|x| x == b)), "{botoes:?}");
     entrada(Kind::Move(Direction::Down));
     entrada(Kind::Accept);
     assert_eq!(nomes(), ["c.txt"]);
@@ -488,10 +488,10 @@ fn o_disco_que_sai_nao_trava() {
 
 /* ---------------- as medidas ---------------- */
 
-fn ms(d: Duration) -> f64 {
+pub(super) fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1e3
 }
-fn resumo(nome: &str, mut v: Vec<f64>) {
+pub(super) fn resumo(nome: &str, mut v: Vec<f64>) {
     v.sort_by(f64::total_cmp);
     eprintln!("{nome:<58} mediana {:>8.2}  pior {:>8.2}  ({} vezes)", v[v.len() / 2], v[v.len() - 1], v.len());
 }

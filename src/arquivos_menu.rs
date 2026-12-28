@@ -4,12 +4,11 @@
 //! Quem põe um item ali é uma DLL do programa dele, e ela carrega em quem pergunta. Por isso tudo aqui roda no
 //! ajudante (`arquivos_ajudante`): a janela só recebe textos e números, e devolve o número escolhido. Travou
 //! ou caiu, some o ajudante, e a janela diz que não houve resposta.
-use crate::arquivos_ajudante::{self as ajudante, Recado};
+use crate::arquivos_ajudante::{self as ajudante, Recado, Uso};
 use crate::recado;
 use std::cell::RefCell;
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
@@ -130,6 +129,12 @@ impl Aberto {
         let pasta = HSTRING::from(self.pasta.as_os_str());
         let mut em = POINT::default();
         let _ = GetCursorPos(&mut em);
+        // As janelas que a extensão abrir nascem no meio desta tela, e não no canto dela.
+        let mut tela = windows::Win32::Graphics::Gdi::MONITORINFO { cbSize: std::mem::size_of::<windows::Win32::Graphics::Gdi::MONITORINFO>() as u32, ..Default::default() };
+        if windows::Win32::Graphics::Gdi::GetMonitorInfoW(windows::Win32::Graphics::Gdi::MonitorFromPoint(em, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST), &mut tela).as_bool() {
+            let r = tela.rcWork;
+            let _ = SetWindowPos(h, None, (r.left + r.right) / 2, (r.top + r.bottom) / 2, 0, 0, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE);
+        }
         // Sem Shift nem Ctrl: apagar com o Shift seria de vez.
         let c = CMINVOKECOMMANDINFOEX { cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32, fMask: SEE_MASK_UNICODE | CMIC_MASK_PTINVOKE, hwnd: h, lpVerb: verbo, lpVerbW: verbo_w, lpDirectoryW: PCWSTR(pasta.as_ptr()), nShow: SW_SHOWNORMAL.0, ptInvoke: em, ..Default::default() };
         self.menu.InvokeCommand(&c as *const _ as *const CMINVOKECOMMANDINFO)
@@ -141,11 +146,6 @@ fn limpo(s: &str) -> String {
     let s = s.split('\t').next().unwrap_or("").replace("&&", "\u{1}").replace('&', "").replace('\u{1}', "&");
     s.trim().to_string()
 }
-
-/// Quem ainda trabalha neste processo segura isto (o Windows chama de "a referência do Explorer").
-#[implement(IAgileObject)]
-struct Segura;
-impl IAgileObject_Impl for Segura_Impl {}
 
 unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if m == ajudante::CHEGOU {
@@ -172,7 +172,6 @@ unsafe fn atender(h: HWND, r: Option<Recado>) {
         USOU.set(true);
         // O programa pode pedir desculpas ele mesmo, e desistir não é erro.
         ajudante::dizer(recado!["usado", r.map_or_else(|e| e.code().0, |()| 0).to_string()]);
-        PostMessageW(h, WM_NULL, WPARAM(0), LPARAM(0)).ok();
     };
     match r[0].to_str().unwrap_or("") {
         "menu" => {
@@ -202,16 +201,13 @@ unsafe fn atender(h: HWND, r: Option<Recado>) {
                 std::mem::forget(a);
             }
         }
-        // Direto, sem ler menu nenhum: as Propriedades.
-        "verbo" => {
-            let v = ajudante::caminhos(&r, 2);
-            let verbo = ajudante::dito(&r, 1);
-            let (a, w) = (std::ffi::CString::new(verbo.clone()).unwrap_or_default(), HSTRING::from(verbo));
-            feito(montar("itens", &v, h).and_then(|m| {
-                let r = m.usar(PCSTR(a.as_ptr().cast()), PCWSTR(w.as_ptr()), h);
-                std::mem::forget(m);
-                r
-            }));
+        // Direto, sem ler menu nenhum.
+        "propriedades" => {
+            let v = ajudante::caminhos(&r, 1);
+            feito(match &v[..] {
+                [p] => SHObjectProperties(h, SHOP_FILEPATH, &HSTRING::from(p.as_os_str()), None).ok(),
+                v => da_casca(v).and_then(|a| a.BindToHandler::<_, IDataObject>(None, &BHID_DataObject)).and_then(|d| SHMultiFileProperties(&d, 0)),
+            });
         }
         "abrir com" => {
             if let Some(p) = ajudante::caminhos(&r, 1).first() {
@@ -256,37 +252,18 @@ unsafe fn janela_do_windows(r: &Recado) -> Result<Vec<PathBuf>> {
     (0..l.GetCount()?).map(|i| caminho(l.GetItemAt(i)?)).collect()
 }
 
-/// Há janela, conta da casca ou programa ainda usando este processo?
-unsafe fn em_uso(segura: &IUnknown) -> bool {
-    let v = segura.vtable();
-    (v.AddRef)(segura.as_raw());
-    // O nosso é um; mais do que isso, alguém pediu para o processo esperar.
-    (v.Release)(segura.as_raw()) > 1 || !ajudante::janelas_a_vista().is_empty()
-}
-
 pub unsafe fn servir() -> i32 {
     let Ok(h) = ajudante::janela(WINDOW_EX_STYLE(0), Some(procedimento), w!("matrix-arquivos-menu")) else { return 2 };
-    let segura: IUnknown = Segura.into();
-    SHSetInstanceExplorer(&segura);
+    let uso = Uso::novo();
     ajudante::ouvir(h, |_| ());
     ajudante::vigiar_janelas();
-    ajudante::dizer(recado!["pronto"]);
     let mut m = MSG::default();
-    let mut parado = Instant::now();
-    SetTimer(h, 1, 200, None);
-    while GetMessageW(&mut m, None, 0, 0).as_bool() {
+    while !USOU.get() && GetMessageW(&mut m, None, 0, 0).as_bool() {
         let _ = TranslateMessage(&m);
         DispatchMessageW(&m);
-        // Escolhido e já sem nada na tela: dois segundos de folga, porque uma janela pode demorar a nascer.
-        if USOU.get() {
-            if em_uso(&segura) {
-                parado = Instant::now();
-            } else if parado.elapsed() > Duration::from_secs(2) {
-                break;
-            }
-        } else {
-            parado = Instant::now();
-        }
+    }
+    if USOU.get() {
+        uso.esperar();
     }
     // Sem descarregar as extensões uma a uma: uma que trave ao sair prenderia o processo.
     std::process::exit(0)

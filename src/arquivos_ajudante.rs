@@ -81,6 +81,37 @@ fn mostrar_a_dele(h: HWND) {
     }
 }
 
+/// Para os testes: quantos há, a janela que um deles mostra, e derrubá-los como uma extensão ruim faria.
+#[cfg(test)]
+pub fn quantos_vivos() -> usize {
+    vivos().len()
+}
+#[cfg(test)]
+pub fn janela_de_um() -> Option<HWND> {
+    unsafe extern "system" fn cada(h: HWND, v: LPARAM) -> BOOL {
+        let mut r = RECT::default();
+        let _ = GetWindowRect(h, &mut r);
+        let e = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+        if e_dele(h) && IsWindowVisible(h).as_bool() && e & WS_EX_LAYERED.0 == 0 && r.right - r.left > 40 {
+            *(v.0 as *mut isize) = h.0 as isize;
+        }
+        true.into()
+    }
+    let mut a = 0isize;
+    let _ = unsafe { EnumWindows(Some(cada), LPARAM(&mut a as *mut _ as isize)) };
+    (a != 0).then_some(HWND(a as *mut _))
+}
+#[cfg(test)]
+pub fn derrubar_todos() {
+    use windows::Win32::System::Threading::*;
+    for p in vivos().clone() {
+        unsafe {
+            let h = crate::elevacao::Fecha(OpenProcess(PROCESS_TERMINATE, false, p).unwrap());
+            TerminateProcess(h.0, 9).unwrap();
+        }
+    }
+}
+
 pub struct Ajudante {
     processo: crate::elevacao::Fecha,
     pub pid: u32,
@@ -94,9 +125,6 @@ unsafe impl Sync for Ajudante {}
 
 impl Ajudante {
     /// Abre um e passa a ouvi-lo, numa thread. O `None` diz que ele saiu.
-    pub fn novo(servico: &str, ouvir: impl FnMut(Option<Recado>) + Send + 'static) -> Option<Arc<Ajudante>> {
-        Self::de(&quem()?, servico, ouvir)
-    }
     pub fn de(exe: &Path, servico: &str, mut ouvir: impl FnMut(Option<Recado>) + Send + 'static) -> Option<Arc<Ajudante>> {
         let args = [OsString::from(ARG), servico.into()];
         let pasta = exe.parent()?;
@@ -152,13 +180,6 @@ impl Ajudante {
     pub fn dizer(&self, r: Recado) -> bool {
         self.escreve.send(r).is_ok()
     }
-    /// A próxima janela pode vir para a frente: a dele, ou a do programa que ele abrir. Só vale pedido por
-    /// quem tem a frente.
-    pub fn deixar_na_frente(&self) {
-        unsafe {
-            let _ = AllowSetForegroundWindow(ASFW_ANY);
-        }
-    }
     /// Daqui em diante ele acaba quando quiser.
     pub fn soltar(&self) {
         self.solto.store(true, Ordering::Release);
@@ -182,6 +203,43 @@ impl Drop for Ajudante {
                 let _ = windows::Win32::System::Threading::TerminateProcess(self.processo.0, 9);
             }
         }
+    }
+}
+
+/// A próxima janela pode vir para a frente: a de um ajudante, ou a do programa que ele abrir. Só vale pedido
+/// por quem tem a frente.
+pub fn deixar_na_frente() {
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+}
+
+/// Um ajudante para a tela: abrir o processo leva dezenas de milissegundos, e quem espera é outra thread. O que
+/// se diz antes de ele nascer chega a ele em ordem. Largado o último destes, ele acaba.
+#[derive(Clone)]
+pub struct Distante(std::sync::mpsc::Sender<Option<Recado>>);
+impl Distante {
+    pub fn novo(servico: &'static str, ouvir: impl Fn(Option<Recado>) + Send + Sync + 'static) -> Distante {
+        let (manda, chega) = std::sync::mpsc::channel();
+        let ouvir = Arc::new(ouvir);
+        let _ = std::thread::Builder::new().name("matrix-ajudante-abre".into()).spawn(move || {
+            let dele = ouvir.clone();
+            let Some(a) = quem().and_then(|e| Ajudante::de(&e, servico, move |r| dele(r))) else { return ouvir(None) };
+            while let Ok(r) = chega.recv() {
+                match r {
+                    Some(r) => drop(a.dizer(r)),
+                    None => a.soltar(),
+                }
+            }
+        });
+        Distante(manda)
+    }
+    pub fn dizer(&self, r: Recado) {
+        let _ = self.0.send(Some(r));
+    }
+    /// Ele tem algo da pessoa: largado, acaba por si em vez de ser derrubado.
+    pub fn soltar(&self) {
+        let _ = self.0.send(None);
     }
 }
 
@@ -238,6 +296,43 @@ pub fn ouvir(janela: HWND, na_hora: impl Fn(Option<&Recado>) + Send + 'static) {
             }
         }
     });
+}
+
+/// Quem ainda trabalha neste processo segura isto (o Windows chama de "a referência do Explorer").
+#[windows::core::implement(windows::Win32::System::Com::IAgileObject)]
+struct Segura;
+impl windows::Win32::System::Com::IAgileObject_Impl for Segura_Impl {}
+
+/// O que ainda usa este processo: uma extensão no meio do trabalho, uma janela aberta.
+pub struct Uso(windows::core::IUnknown);
+impl Uso {
+    pub unsafe fn novo() -> Uso {
+        let s: windows::core::IUnknown = Segura.into();
+        windows::Win32::UI::Shell::SHSetInstanceExplorer(&s);
+        Uso(s)
+    }
+    pub unsafe fn ha(&self) -> bool {
+        use windows::core::Interface;
+        let v = self.0.vtable();
+        (v.AddRef)(self.0.as_raw());
+        // O nosso é um; mais do que isso, alguém pediu para o processo esperar.
+        (v.Release)(self.0.as_raw()) > 1 || !janelas_a_vista().is_empty()
+    }
+    /// Até ninguém mais usar por dois segundos: uma janela pode demorar a nascer.
+    pub unsafe fn esperar(&self) {
+        let mut parado = std::time::Instant::now();
+        let mut m = MSG::default();
+        while parado.elapsed() < std::time::Duration::from_secs(2) {
+            MsgWaitForMultipleObjects(None, false, 500, QS_ALLINPUT);
+            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+            if self.ha() {
+                parado = std::time::Instant::now();
+            }
+        }
+    }
 }
 
 /// Uma janela deste processo, sem moldura e sem aparecer.
@@ -315,6 +410,7 @@ pub fn processo(servico: &OsStr) -> i32 {
         match servico.to_str() {
             Some("fazer") => crate::arquivos_acoes::servir(),
             Some("menu") => crate::arquivos_menu::servir(),
+            Some("arrasto") => crate::arquivos_arrasto::servir(),
             _ => 2,
         }
     }

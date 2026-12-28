@@ -38,6 +38,7 @@ mod telas_painel;
 mod arquivos;
 mod arquivos_acoes;
 mod arquivos_ajudante;
+mod arquivos_arrasto;
 mod arquivos_menu;
 mod arquivos_motor;
 mod arquivos_icones;
