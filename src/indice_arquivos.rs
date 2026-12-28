@@ -36,7 +36,7 @@ use windows::Win32::System::IO::*;
 /// Quantos resultados o menu mostra.
 pub const NO_MENU: usize = 60;
 /// O registro ao lado do índice passou disto: hora de juntar os dois.
-const REGISTRO_CHEIO: u64 = 24 << 20;
+const REGISTRO_CHEIO: u64 = 8 << 20;
 /// Um volume sem diário é percorrido de novo depois disto, e só se alguém for buscar.
 const VELHO: u64 = 3600;
 /// O Matrix acabou de abrir: a primeira leitura espera ele e o login se acalmarem.
@@ -522,6 +522,10 @@ fn ler_mft(h: HANDLE, fundo: &mut Fundo) -> windows::core::Result<(Obra, Cabeca)
     let mut v = NTFS_VOLUME_DATA_BUFFER::default();
     let cabem = unsafe { perguntar(h, FSCTL_GET_NTFS_VOLUME_DATA, None::<&u8>, &mut v) }.map_or(0, |_| v.MftValidDataLength / v.BytesPerFileRecordSegment.max(1) as i64);
     let mut obra = Obra::nova(RAIZ, cabem.clamp(0, 1 << 27) as usize);
+    let feita = Cabeca { serie: 0, diario: d.UsnJournalID, usn: d.NextUsn, quando: agora() };
+    if ler_nomes(h, &mut obra, fundo)? {
+        return Ok((obra, feita));
+    }
     let mut p = MFT_ENUM_DATA_V0 { StartFileReferenceNumber: 0, LowUsn: 0, HighUsn: i64::MAX };
     let mut buf = vec![0u64; 1 << 15];
     loop {
@@ -536,7 +540,71 @@ fn ler_mft(h: HANDLE, fundo: &mut Fundo) -> windows::core::Result<(Obra, Cabeca)
         registros(&buf, n, |frn, mae, marcas, _, nome| obra.por(frn, mae, &base::em_bytes(nome), marcas & FILE_ATTRIBUTE_DIRECTORY.0 != 0));
         p.StartFileReferenceNumber = buf[0];
     }
-    Ok((obra, Cabeca { serie: 0, diario: d.UsnJournalID, usn: d.NextUsn, quando: agora() }))
+    Ok((obra, feita))
+}
+
+/// A MFT com TODOS os nomes de cada arquivo. O `FSCTL_ENUM_USN_DATA` dá um só, e neste PC quase um
+/// nome em cada dez é outro nome de um arquivo que já apareceu (hard link). Leva perto de um quinto a
+/// mais, uma vez. `false`: este volume não sabe responder, e nada foi posto na obra.
+fn ler_nomes(h: HANDLE, obra: &mut Obra, fundo: &mut Fundo) -> windows::core::Result<bool> {
+    let mut q = QUERY_FILE_LAYOUT_INPUT { Flags: QUERY_FILE_LAYOUT_RESTART | QUERY_FILE_LAYOUT_INCLUDE_NAMES, FilterType: QUERY_FILE_LAYOUT_FILTER_TYPE_NONE, ..Default::default() };
+    let mut buf = vec![0u64; 1 << 17];
+    loop {
+        if !fundo.deixam() {
+            return Err(ERROR_CANCELLED.into());
+        }
+        match unsafe { perguntar(h, FSCTL_QUERY_FILE_LAYOUT, Some(&q), &mut buf[..]) } {
+            Ok(n) => nomes(&buf, n, |frn, mae, marcas, nome| {
+                // Os primeiros são do próprio NTFS ($MFT, $LogFile...), que ninguém abre.
+                if frn & 0xffff_ffff_ffff >= 16 {
+                    obra.por(frn, mae, &base::em_bytes(nome), marcas & FILE_ATTRIBUTE_DIRECTORY.0 != 0);
+                }
+            }),
+            Err(e) if e.code() == ERROR_HANDLE_EOF.to_hresult() => return Ok(true),
+            Err(e) if obra.quantos() > 0 => return Err(e),
+            Err(_) => return Ok(false),
+        }
+        q.Flags = QUERY_FILE_LAYOUT_INCLUDE_NAMES;
+    }
+}
+
+/// Os nomes num pedaço lido: `f(número, mãe, marcas, nome)`. O nome curto do MS-DOS fica de fora.
+fn nomes(b: &[u64], n: usize, mut f: impl FnMut(u64, u64, u32, &[u16])) {
+    const NOME: usize = std::mem::offset_of!(FILE_LAYOUT_NAME_ENTRY, FileName);
+    let (base, n) = (b.as_ptr().cast::<u8>(), n.min(std::mem::size_of_val(b)));
+    let cabe = |em: usize, tam: usize| em % 8 == 0 && em + tam <= n;
+    if !cabe(0, std::mem::size_of::<QUERY_FILE_LAYOUT_OUTPUT>()) {
+        return;
+    }
+    // SAFETY: aqui e abaixo, só se lê o que `cabe` no que foi lido, alinhado em 8.
+    let topo = unsafe { &*base.cast::<QUERY_FILE_LAYOUT_OUTPUT>() };
+    let mut em = topo.FirstFileOffset as usize;
+    for _ in 0..topo.FileEntryCount {
+        if !cabe(em, std::mem::size_of::<FILE_LAYOUT_ENTRY>()) {
+            return;
+        }
+        let e = unsafe { &*base.add(em).cast::<FILE_LAYOUT_ENTRY>() };
+        let (mut p, mut passo) = (em, e.FirstNameOffset as usize);
+        while passo != 0 {
+            p += passo;
+            if !cabe(p, NOME) {
+                return;
+            }
+            let x = unsafe { &*base.add(p).cast::<FILE_LAYOUT_NAME_ENTRY>() };
+            let bytes = x.FileNameLength as usize;
+            if p + NOME + bytes > n {
+                return;
+            }
+            if x.Flags & (FILE_LAYOUT_NAME_ENTRY_PRIMARY | FILE_LAYOUT_NAME_ENTRY_DOS) != FILE_LAYOUT_NAME_ENTRY_DOS {
+                f(e.FileReferenceNumber, x.ParentFileReferenceNumber, e.FileAttributes, unsafe { std::slice::from_raw_parts(base.add(p + NOME).cast(), bytes / 2) });
+            }
+            passo = x.NextNameOffset as usize;
+        }
+        if e.NextFileOffset == 0 {
+            return;
+        }
+        em += e.NextFileOffset as usize;
+    }
 }
 
 /// Percorre um volume que não tem MFT nem diário, ou que não se deixa abrir.
@@ -694,10 +762,11 @@ struct Espera {
     buf: Vec<u64>,
 }
 
-const RAZOES: u32 = USN_REASON_FILE_CREATE | USN_REASON_FILE_DELETE | USN_REASON_RENAME_OLD_NAME | USN_REASON_RENAME_NEW_NAME;
+const RAZOES: u32 = USN_REASON_FILE_CREATE | USN_REASON_FILE_DELETE | USN_REASON_RENAME_OLD_NAME | USN_REASON_RENAME_NEW_NAME | USN_REASON_HARD_LINK_CHANGE;
 
 fn evento(frn: u64, mae: u64, marcas: u32, razao: u32, nome: &[u16]) -> Evento {
-    // As razões de um arquivo se somam até ele fechar: apagar vence, e o nome velho sai.
+    // As razões de um arquivo se somam até ele fechar: apagar vence, e o nome velho sai. Um hard link
+    // criado e um tirado vêm com a mesma razão: entram os dois, e a busca confere quem existe.
     Evento { poe: razao & (USN_REASON_FILE_DELETE | USN_REASON_RENAME_OLD_NAME) == 0, pasta: marcas & FILE_ATTRIBUTE_DIRECTORY.0 != 0, frn, mae, nome: base::em_bytes(nome) }
 }
 
@@ -1102,6 +1171,81 @@ mod tests {
         assert!(!serve(&c, 2, Some(7)), "outro disco com a mesma letra");
     }
 
+    /// O diário de verdade do disco dos temporários: criar, renomear, mover, outro nome (hard link) e
+    /// apagar viram os eventos certos. Sem administrador ou sem NTFS, não há o que conferir.
+    #[test]
+    fn o_diario_de_verdade_conta_o_que_se_fez() {
+        let raiz = std::env::temp_dir().join(format!("matrix-indice-diario-{}", std::process::id()));
+        std::fs::create_dir_all(raiz.join("Ação")).unwrap();
+        let letra = raiz.to_string_lossy()[..2].to_string();
+        let Some(h) = abrir_volume(&letra) else { return };
+        let Ok(d) = diario(h.0) else { return };
+        let mut c = Cuidado { disco: Disco { raiz: letra, serie: 0xd1a, ntfs: true, de_dentro: true }, h: Some(h), diario: d.UsnJournalID, usn: d.NextUsn, cabe: d.MaximumSize, espera: None, vivo: None, a_gravar: Vec::new(), obra: None, falta: false, desistiu: false };
+        let marca = format!("mtx{}", std::process::id());
+        let n = |s: &str| format!("{marca}{s}");
+        std::fs::write(raiz.join(n("velho.txt")), b"x").unwrap();
+        let mut buf = vec![0u64; 1 << 13];
+        let mut ler = |c: &mut Cuidado| -> Vec<(bool, String)> {
+            let mut v: Vec<_> = c.alcancar(&mut buf).unwrap().into_iter().map(|e| (e.poe, String::from_utf8(e.nome).unwrap_or_default())).filter(|e| e.1.starts_with(&marca)).map(|e| (e.0, e.1[marca.len()..].to_string())).collect();
+            v.sort();
+            v
+        };
+        let quero = |v: &[(bool, &str)]| v.iter().map(|e| (e.0, e.1.to_string())).collect::<Vec<_>>();
+        assert_eq!(ler(&mut c), quero(&[(true, "velho.txt")]));
+        std::fs::rename(raiz.join(n("velho.txt")), raiz.join(n("Coração.txt"))).unwrap();
+        assert_eq!(ler(&mut c), quero(&[(false, "velho.txt"), (true, "Coração.txt")]));
+        std::fs::rename(raiz.join(n("Coração.txt")), raiz.join("Ação").join(n("Coração.txt"))).unwrap();
+        assert_eq!(ler(&mut c), quero(&[(false, "Coração.txt"), (true, "Coração.txt")]), "mudou de pasta");
+        std::fs::hard_link(raiz.join("Ação").join(n("Coração.txt")), raiz.join(n("outro.txt"))).unwrap();
+        assert!(ler(&mut c).contains(&(true, "outro.txt".into())));
+        for f in [raiz.join(n("outro.txt")), raiz.join("Ação").join(n("Coração.txt"))] {
+            std::fs::remove_file(f).unwrap();
+        }
+        assert!(ler(&mut c).contains(&(false, "Coração.txt".into())));
+        // O diário foi apagado e criado outra vez: o número é outro, e o NTFS recusa o velho.
+        c.diario ^= 1;
+        assert!(c.alcancar(&mut buf).is_none());
+        std::fs::remove_dir_all(raiz).unwrap();
+    }
+
+    #[test]
+    fn a_leitura_da_mft_traz_todos_os_nomes_e_nao_passa_do_fim() {
+        // Um arquivo com o nome curto do MS-DOS e dois de verdade, e uma pasta.
+        let mut b: Vec<u8> = vec![0; 16];
+        let mut arquivo = |frn: u64, marcas: u32, nomes: &[(u32, u64, &str)], ultimo: bool| {
+            let mut e: Vec<u8> = Vec::new();
+            for (i, (flags, mae, nome)) in nomes.iter().enumerate() {
+                let largo: Vec<u8> = nome.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                let tam = (24 + largo.len()).next_multiple_of(8);
+                let mut x: Vec<u8> = [if i + 1 < nomes.len() { tam as u32 } else { 0 }, *flags].iter().flat_map(|v| v.to_le_bytes()).collect();
+                x.extend(mae.to_le_bytes());
+                x.extend((largo.len() as u64).to_le_bytes());
+                x.extend(largo);
+                x.resize(tam, 0);
+                e.extend(x);
+            }
+            let mut topo: Vec<u8> = [1, if ultimo { 0 } else { 40 + e.len() as u32 }, 0, marcas].iter().flat_map(|v: &u32| v.to_le_bytes()).collect();
+            topo.extend(frn.to_le_bytes());
+            topo.extend([40u32, 0, 0, 0].iter().flat_map(|v| v.to_le_bytes()));
+            b.extend(topo);
+            b.extend(e);
+        };
+        arquivo(50, 32, &[(2, 9, "LONGO~1.TXT"), (1, 9, "longo de verdade.txt"), (0, 8, "outro nome.txt")], false);
+        arquivo(51, 16, &[(3, 9, "Pasta")], true);
+        b[..8].copy_from_slice(&[2, 0, 0, 0, 16, 0, 0, 0]);
+        let largo: Vec<u64> = b.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+        let ler = |n: usize| {
+            let mut v = Vec::new();
+            nomes(&largo, n, |f, m, a, nome| v.push((f, m, a, String::from_utf16(nome).unwrap())));
+            v
+        };
+        let tudo = ler(b.len());
+        assert_eq!(tudo, [(50, 9, 32, "longo de verdade.txt".to_string()), (50, 8, 32, "outro nome.txt".into()), (51, 9, 16, "Pasta".into())]);
+        for n in 0..b.len() {
+            assert!(tudo.starts_with(&ler(n)));
+        }
+    }
+
     /// Do começo ao fim num volume sem diário: monta, busca, avisa, solta e apaga tudo ao desligar.
     #[test]
     fn percorre_busca_e_some_ao_desligar() {
@@ -1128,7 +1272,7 @@ mod tests {
         assert!(resposta().is_none());
         assert_eq!(buscar("lista", 5).len(), 1, "aberto só para esta pergunta");
 
-        let t = tamanho_da_pasta(&raiz).unwrap();
+        let t = tamanho_da_pasta(Path::new(&raiz.to_string_lossy().replace('\\', "/"))).unwrap();
         assert_eq!((t.bytes, t.arquivos, t.pastas, t.fechadas), (5003, 2, 2, 0));
         assert!(t.no_disco >= 5000);
         assert_eq!(tamanho_da_pasta(&raiz.join("nada")), None);
