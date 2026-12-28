@@ -44,11 +44,16 @@ pub struct Imagem {
     pub px: Vec<u8>,
 }
 
-/// A foto de todos os monitores, na hora. Um que não deixa se fotografar fica de fora, sem levar os outros.
-pub unsafe fn fotografar() -> Result<Vec<Foto>> {
+/// Os monitores e as placas deles, à espera da foto (ver `recorte::aquecer`).
+pub struct Pronto(Vec<(std::rc::Rc<Placa>, IDXGIOutput, DXGI_OUTPUT_DESC1)>);
+
+pub unsafe fn preparar() -> Result<Pronto> {
+    // A duplicação que diz os formatos só atende a quem entende o DPI de cada monitor; aos outros, "não há".
+    use windows::Win32::UI::HiDpi::*;
+    SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     // Uma fábrica nova a cada vez: a antiga não vê o monitor nem o HDR ligados depois dela.
     let fabrica: IDXGIFactory1 = CreateDXGIFactory1()?;
-    let (mut fotos, mut erro) = (Vec::new(), Error::from(DXGI_ERROR_NOT_FOUND));
+    let mut saidas = Vec::new();
     let mut a = 0;
     while let Ok(adaptador) = fabrica.EnumAdapters1(a) {
         a += 1;
@@ -62,11 +67,24 @@ pub unsafe fn fotografar() -> Result<Vec<Foto>> {
                 if placa.is_none() {
                     placa = Some(std::rc::Rc::new(Placa::nova(&adaptador)?));
                 }
-                let placa = placa.clone().ok_or(E_FAIL)?;
-                fotos.push(placa.monitor(&saida, &d)?);
+                saidas.push((placa.clone().ok_or(E_FAIL)?, saida, d));
                 Ok(())
             });
             if let Err(e) = r {
+                eprintln!("recorte: um monitor sem placa: {e}");
+            }
+        }
+    }
+    Ok(Pronto(saidas))
+}
+
+/// A foto de todos os monitores, na hora. Um que não deixa se fotografar fica de fora, sem levar os outros.
+pub unsafe fn fotografar(p: &Pronto) -> Result<Vec<Foto>> {
+    let (mut fotos, mut erro) = (Vec::new(), Error::from(DXGI_ERROR_NOT_FOUND));
+    for (placa, saida, d) in &p.0 {
+        match placa.clone().monitor(saida, d) {
+            Ok(f) => fotos.push(f),
+            Err(e) => {
                 eprintln!("recorte: um monitor sem foto: {e}");
                 erro = e;
             }

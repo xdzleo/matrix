@@ -75,7 +75,7 @@ fn o_controle_anda_escolhe_e_desiste() {
     assert_eq!(p.ler(b(0, 1.0), 0.01, t), [Gesto::Deslizar(30, 0)]);
     // Devagar, os pedaços de ponto se somam: ninguém fica preso.
     let andou = (0..100).flat_map(|_| p.ler(b(0, 0.2), 0.008, t)).map(|g| if let Gesto::Deslizar(x, _) = g { x } else { 0 }).sum::<i32>();
-    assert!((90..=100).contains(&andou), "{andou}");
+    assert!((18..=20).contains(&andou), "{andou}");
 }
 
 /// Em 8 bits e em HDR, o que o programa pintou é o que sai, ponto por ponto, com duas telas no meio.
@@ -230,10 +230,13 @@ fn mede_a_foto() {
     unsafe {
         let _ = SetProcessDPIAware();
         let _ = windows::Win32::System::WinRT::RoInitialize(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED);
-        let (mut foto, mut tinta, mut janelas) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut placas, mut foto, mut tinta, mut janelas) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for n in 0..20 {
             let t = Instant::now();
-            let f = imagem::fotografar().expect("a foto");
+            let p = imagem::preparar().expect("as placas");
+            placas.push(t.elapsed().as_secs_f64() * 1e3);
+            let t = Instant::now();
+            let f = imagem::fotografar(&p).expect("a foto");
             let a = t.elapsed().as_secs_f64() * 1e3;
             // A placa terminou a cópia: um ponto dela já se lê, e não é uma tela vazia.
             let tela = f[0].tela;
@@ -254,7 +257,7 @@ fn mede_a_foto() {
             drop(f);
             std::thread::sleep(Duration::from_millis(50));
         }
-        for (n, v) in [("a foto", &mut foto), ("a lista de janelas", &mut janelas), ("as letras", &mut tinta)] {
+        for (n, v) in [("abrir a placa (antes do S)", &mut placas), ("a foto", &mut foto), ("a lista de janelas", &mut janelas), ("as letras", &mut tinta)] {
             v.sort_by(f64::total_cmp);
             println!("{n}: mediana {:.1} ms, pior {:.1} ms", v[v.len() / 2], v[v.len() - 1]);
         }

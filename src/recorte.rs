@@ -80,6 +80,12 @@ unsafe extern "system" fn teclado(codigo: i32, w: WPARAM, l: LPARAM) -> LRESULT 
         let k = &*(l.0 as *const KBDLLHOOKSTRUCT);
         let aberto = ABERTO.load(Ordering::Acquire);
         let nossa = &NOSSAS[(k.vkCode & 255) as usize];
+        let outra = match VIRTUAL_KEY(k.vkCode as u16) { VK_LSHIFT | VK_RSHIFT => [VK_LWIN, VK_RWIN], VK_LWIN | VK_RWIN => [VK_LSHIFT, VK_RSHIFT], _ => [VIRTUAL_KEY(0); 2] };
+        if outra[0] != VIRTUAL_KEY(0) && !aberto && matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN) {
+            let baixa = |v: VIRTUAL_KEY| GetAsyncKeyState(v.0 as i32) < 0;
+            // Aqui o Windows ainda não contou este aperto: já embaixo, é a repetição.
+            if !baixa(VIRTUAL_KEY(k.vkCode as u16)) && outra.into_iter().any(baixa) { aquecer(); }
+        }
         // Sem nada aberto, quase toda tecla sai daqui na primeira conta.
         if k.flags.0 & LLKHF_INJECTED.0 == 0 && (aberto || k.vkCode == VK_S.0 as u32 || nossa.load(Ordering::Relaxed)) {
             let desce = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
@@ -168,28 +174,63 @@ pub fn armar(quer: bool) {
 /* A tela congelada                                                   */
 /* ------------------------------------------------------------------ */
 
+/// A thread que já abriu a placa de vídeo e espera o S.
+static A_ESPERA: Mutex<Option<std::sync::mpsc::Sender<Instant>>> = Mutex::new(None);
+
+fn a_espera() -> std::sync::MutexGuard<'static, Option<std::sync::mpsc::Sender<Instant>>> {
+    A_ESPERA.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Win e Shift já estão embaixo: abrir a placa de vídeo é quase toda a demora, e começa agora. Sem o S em
+/// dois segundos, tudo se desfaz: nada fica guardado esperando.
+fn aquecer() {
+    let mut e = a_espera();
+    if e.is_some() || ABERTO.load(Ordering::Acquire) {
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let nasceu = na_thread(move || unsafe {
+        let pronto = imagem::preparar();
+        let aperto = rx.recv_timeout(Duration::from_secs(2)).ok().or_else(|| {
+            // Se o S chegou neste instante, `pedir` já levou a outra ponta, e o aperto vem.
+            if a_espera().take().is_some() { None } else { rx.recv().ok() }
+        });
+        if let Some(aperto) = aperto { congelar(pronto, aperto) }
+    });
+    if nasceu { *e = Some(tx); }
+}
+
+fn na_thread(f: impl FnOnce() + Send + 'static) -> bool {
+    std::thread::Builder::new().name("matrix-recorte".into()).spawn(move || unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        let _ = windows::Win32::System::WinRT::RoInitialize(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED);
+        f();
+    }).is_ok()
+}
+
 /// Congela agora. Já congelada, nada.
 pub fn pedir() {
     let aperto = Instant::now();
     if ABERTO.swap(true, Ordering::AcqRel) {
         return;
     }
-    let nasceu = std::thread::Builder::new().name("matrix-recorte".into()).spawn(move || unsafe {
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-        let _ = windows::Win32::System::WinRT::RoInitialize(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED);
-        let feito = escolher(aperto);
-        ABERTO.store(false, Ordering::Release);
-        match feito {
-            Ok(None) => {}
-            Ok(Some((i, salvar))) => contar(entregar(&i, salvar)),
-            Err(e) => {
-                eprintln!("recorte: {e}; vai pelo do Windows");
-                crate::launch::hand_to_system("ms-screenclip:");
-            }
+    let pronta = a_espera().take();
+    if pronta.is_some_and(|tx| tx.send(aperto).is_ok()) || na_thread(move || unsafe { congelar(imagem::preparar(), aperto) }) {
+        return;
+    }
+    ABERTO.store(false, Ordering::Release);
+}
+
+unsafe fn congelar(pronto: Result<imagem::Pronto>, aperto: Instant) {
+    let feito = pronto.and_then(|p| escolher_em(imagem::fotografar(&p)?, janelas_a_vista(), aperto));
+    ABERTO.store(false, Ordering::Release);
+    match feito {
+        Ok(None) => {}
+        Ok(Some((i, salvar))) => contar(entregar(&i, salvar)),
+        Err(e) => {
+            eprintln!("recorte: {e}; vai pelo do Windows");
+            crate::launch::hand_to_system("ms-screenclip:");
         }
-    });
-    if nasceu.is_err() {
-        ABERTO.store(false, Ordering::Release);
     }
 }
 
@@ -388,12 +429,6 @@ unsafe fn janelas_a_vista() -> Vec<RECT> {
     v
 }
 
-/// Congela, espera a escolha e devolve a imagem. `None`: a pessoa desistiu.
-unsafe fn escolher(aperto: Instant) -> Result<Option<(imagem::Imagem, bool)>> {
-    let fotos = imagem::fotografar()?;
-    escolher_em(fotos, janelas_a_vista(), aperto)
-}
-
 struct Solta;
 impl Drop for Solta {
     fn drop(&mut self) {
@@ -402,6 +437,7 @@ impl Drop for Solta {
     }
 }
 
+/// Congela, espera a escolha e devolve a imagem. `None`: a pessoa desistiu.
 unsafe fn escolher_em(fotos: Vec<Foto>, janelas: Vec<RECT>, aperto: Instant) -> Result<Option<(imagem::Imagem, bool)>> {
     let mut cursor = POINT::default();
     let _ = GetCursorPos(&mut cursor);
