@@ -15,6 +15,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const DA_JANELA: &str = "janela:";
 /// E o de um que é a capa de um jogo, do cache delas.
 const DA_CAPA: &str = "capa:";
+/// E a foto do perfil, do cache das artes pequenas.
+const DA_FOTO: &str = "foto:";
 /// E o de um app do menu Iniciar, pelo nome dele na pasta dos apps.
 const DO_APP: &str = "app:";
 
@@ -66,6 +68,10 @@ pub fn da_capa(chave: &str) -> String {
     format!("{DA_CAPA}{chave}")
 }
 
+pub fn da_foto(endereco: &str) -> String {
+    format!("{DA_FOTO}{endereco}")
+}
+
 /// Pede o ícone nestes tamanhos. O que já foi pedido não entra de novo.
 pub fn pedir(chave: &str, lados: &[i32]) {
     if chave.is_empty() {
@@ -113,7 +119,11 @@ unsafe fn ler(chave: &str, lado: i32) -> Option<HBITMAP> {
     if let Some(capa) = chave.strip_prefix(DA_CAPA) {
         use crate::covers::{Cache, COVER_HEIGHT, COVER_WIDTH};
         let (w, h) = (COVER_WIDTH as usize, COVER_HEIGHT as usize);
-        return bitmap(&quadrado_da_capa(&crate::bc7::decode(&Cache::open().get(capa)?, w, h), w, h, lado.max(1) as usize), lado.max(1));
+        return bitmap(&quadrado_da_capa(&crate::bc7::decode(&Cache::open().get(capa)?, w, h), w, h, lado.max(1) as usize, 0.22), lado.max(1));
+    }
+    if let Some(foto) = chave.strip_prefix(DA_FOTO) {
+        let s = crate::covers::ICON_SIDE as usize;
+        return bitmap(&quadrado_da_capa(&crate::bc7::decode(&crate::covers::Cache::icons().get(foto)?, s, s), s, s, lado.max(1) as usize, 0.5), lado.max(1));
     }
     if let Some(id) = chave.strip_prefix(DO_APP) {
         let caminho = format!(r"shell:AppsFolder\{id}");
@@ -126,10 +136,11 @@ unsafe fn ler(chave: &str, lado: i32) -> Option<HBITMAP> {
 }
 
 /// O quadrado da capa que vira ícone: um pouco acima do meio, onde costuma estar o rosto, de
-/// cantos redondos. Devolve BGRA já multiplicado pelo alfa.
-fn quadrado_da_capa(rgba: &[u8], w: usize, h: usize, lado: usize) -> Vec<u8> {
+/// cantos redondos (`canto`: o raio, em partes do lado; a metade é um círculo). Devolve BGRA já
+/// multiplicado pelo alfa.
+fn quadrado_da_capa(rgba: &[u8], w: usize, h: usize, lado: usize, canto: f32) -> Vec<u8> {
     let (de, topo) = (w.min(h), h.saturating_sub(w) / 4);
-    let (raio, meio) = (lado as f32 * 0.22, lado as f32 / 2.);
+    let (raio, meio) = (lado as f32 * canto, lado as f32 / 2.);
     let mut out = Vec::with_capacity(lado * lado * 4);
     for y in 0..lado {
         for x in 0..lado {
@@ -262,14 +273,17 @@ mod tests {
         // Em cima verde, no quadrado escolhido vermelho, embaixo azul.
         let (w, h) = (64, 96);
         let rgba: Vec<u8> = (0..w * h).flat_map(|i| match i / w { 0..8 => [0, 255, 0, 255], 8..72 => [255, 0, 0, 255], _ => [0, 0, 255, 255] }).collect();
-        let q = quadrado_da_capa(&rgba, w, h, 20);
+        let q = quadrado_da_capa(&rgba, w, h, 20, 0.22);
         assert_eq!(q.len(), 20 * 20 * 4);
         let em = |x: usize, y: usize| &q[(y * 20 + x) * 4..][..4];
         assert_eq!((em(10, 0), em(10, 10), em(10, 19)), (&[0, 0, 255, 255][..], &[0, 0, 255, 255][..], &[0, 0, 255, 255][..]));
         assert_eq!(em(0, 0), [0, 0, 0, 0], "o canto é vazado");
         assert!(q.chunks(4).all(|p| p[2] <= p[3]));
         // Para aumentar também serve.
-        assert_eq!(quadrado_da_capa(&rgba, w, h, 200).len(), 200 * 200 * 4);
+        assert_eq!(quadrado_da_capa(&rgba, w, h, 200, 0.22).len(), 200 * 200 * 4);
+        // A foto do perfil é um círculo: a beirada do meio é cheia, e a diagonal, vazia.
+        let c = quadrado_da_capa(&rgba, w, h, 20, 0.5);
+        assert!(c[(10 * 20) * 4 + 3] > 240 && c[(2 * 20 + 2) * 4 + 3] == 0);
     }
 
     /// `CAPAS_PARA=<pasta>`: grava as capas do cache desta máquina como ícones crus, para as fotos.
@@ -280,7 +294,7 @@ mod tests {
         let c = crate::covers::Cache::open();
         for (n, f) in c.files().iter().take(400).step_by(60).enumerate() {
             let Some(b) = crate::covers::read_any(f, crate::covers::COVER_BYTES) else { continue };
-            std::fs::write(pasta.join(format!("capa{n}.bgra")), quadrado_da_capa(&crate::bc7::decode(&b, 512, 768), 512, 768, lado)).unwrap();
+            std::fs::write(pasta.join(format!("capa{n}.bgra")), quadrado_da_capa(&crate::bc7::decode(&b, 512, 768), 512, 768, lado, 0.22)).unwrap();
         }
     }
 

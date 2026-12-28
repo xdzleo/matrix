@@ -138,8 +138,40 @@ impl Drop for Aberta {
     fn drop(&mut self) { unsafe { let _ = windows::Win32::Foundation::CloseHandle(self.0); } }
 }
 
-fn steam(raiz: &Path, args: &[&str]) {
-    let _ = std::process::Command::new(raiz.join("steam.exe")).args(args).spawn();
+/// A última trava: nenhum caminho daqui fecha ou abre a Steam numa cópia de teste.
+pub(crate) fn steam(raiz: &Path, args: &[&str]) -> bool {
+    !crate::area_da_pessoa::barrado("steam.exe") && std::process::Command::new(raiz.join("steam.exe")).args(args).spawn().is_ok()
+}
+
+/// Fecha a Steam do jeito normal e espera ela sair.
+fn fechar(raiz: &Path) -> bool {
+    if !steam(raiz, &["-shutdown"]) { return false; }
+    let limite = Instant::now() + Duration::from_secs(40);
+    while steam_aberta() {
+        if Instant::now() > limite { return false; }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    // O cliente termina de gravar os arquivos dele logo antes de sair.
+    std::thread::sleep(Duration::from_millis(500));
+    true
+}
+
+/// Antes de um jogo da Steam: com ela numa área de trabalho que ninguém vê, o jogo também não
+/// apareceria (ver `area_da_pessoa`). Ela é fechada do jeito normal e reaberta na da pessoa.
+/// Com um jogo dela aberto ou guardado no SSD, não se fecha nada: a tela avisa.
+/// `Ok(true)`: foi preciso.
+pub fn trazer_de_outra_area(alvo: &str) -> Result<bool, String> {
+    if !alvo.to_ascii_lowercase().starts_with("steam://") || crate::area_da_pessoa::copia_de_teste() { return Ok(false); }
+    let _vez = OCUPADO.lock().unwrap_or_else(|e| e.into_inner());
+    if !pid_da_steam().is_some_and(crate::area_da_pessoa::noutra) { return Ok(false); }
+    if crate::steam_loja::jogo_aberto_na_steam() || crate::retomar::lista().iter().any(|g| g.jogo.steam_id != 0) {
+        return Err("A Steam está aberta fora da tela, com um jogo dela aberto ou guardado. Feche esse jogo e abra este de novo.".into());
+    }
+    let raiz = crate::installed::steam_root().ok_or("A Steam não foi encontrada neste PC")?;
+    eprintln!("steam: aberta numa área de trabalho que não aparece na tela; reabrindo na da pessoa");
+    if !fechar(&raiz) { return Err("A Steam está aberta fora da tela e não fechou. Encerre a Steam no Gerenciador de Tarefas e abra o jogo de novo.".into()); }
+    crate::launch::abrir_steam(&raiz);
+    Ok(true)
 }
 
 /// Põe o overlay no estado escolhido em todas as contas.
@@ -148,6 +180,7 @@ fn steam(raiz: &Path, args: &[&str]) {
 /// Antes de um jogo é `false`: o próprio `steam://rungameid` abre a Steam.
 /// Devolve `Ok(true)` quando algum arquivo mudou.
 pub fn aplicar(desligar: bool, reabrir: bool) -> Result<bool, String> {
+    if crate::area_da_pessoa::barrado("overlay da Steam") { return Ok(false); }
     let _vez = OCUPADO.lock().unwrap_or_else(|e| e.into_inner());
     let Some(raiz) = crate::installed::steam_root() else { return Ok(false) };
     let valor = if desligar { "0" } else { "1" };
@@ -158,16 +191,7 @@ pub fn aplicar(desligar: bool, reabrir: bool) -> Result<bool, String> {
     if pendentes.is_empty() { return Ok(false); }
 
     let estava_aberta = steam_aberta();
-    if estava_aberta {
-        steam(&raiz, &["-shutdown"]);
-        let limite = Instant::now() + Duration::from_secs(40);
-        while steam_aberta() {
-            if Instant::now() > limite { return Err("A Steam não fechou para desligar o overlay".into()); }
-            std::thread::sleep(Duration::from_millis(250));
-        }
-        // O cliente termina de gravar o localconfig.vdf logo antes de sair.
-        std::thread::sleep(Duration::from_millis(500));
-    }
+    if estava_aberta && !fechar(&raiz) { return Err("A Steam não fechou para desligar o overlay".into()); }
     let mut erro = None;
     for p in &pendentes {
         let Ok(texto) = std::fs::read_to_string(p) else { continue };
@@ -178,29 +202,24 @@ pub fn aplicar(desligar: bool, reabrir: bool) -> Result<bool, String> {
             }
         }
     }
-    if estava_aberta && reabrir { steam(&raiz, &["-silent"]); }
+    if estava_aberta && reabrir { crate::launch::abrir_steam(&raiz); }
     erro.map_or(Ok(true), Err)
 }
 
 /// Faz `f` com a Steam fechada, porque ela regrava os arquivos dela ao fechar (ver o topo).
 /// Se ela estiver aberta: com `pode_fechar`, fecha do jeito normal, faz e reabre em segundo
-/// plano; sem, não faz nada (`None`). Também `None` se ela não fechar a tempo.
+/// plano; sem, não faz nada (`None`). Também `None` se ela não fechar a tempo, ou se este Matrix
+/// for uma cópia de teste.
 pub fn com_steam_fechada<T>(pode_fechar: bool, f: impl FnOnce() -> T) -> Option<T> {
+    if crate::area_da_pessoa::barrado("arquivos da Steam") { return None; }
     let _vez = OCUPADO.lock().unwrap_or_else(|e| e.into_inner());
     let raiz = crate::installed::steam_root()?;
     let estava_aberta = steam_aberta();
     if estava_aberta {
-        if !pode_fechar { return None; }
-        steam(&raiz, &["-shutdown"]);
-        let limite = Instant::now() + Duration::from_secs(40);
-        while steam_aberta() {
-            if Instant::now() > limite { return None; }
-            std::thread::sleep(Duration::from_millis(250));
-        }
-        std::thread::sleep(Duration::from_millis(500));
+        if !pode_fechar || !fechar(&raiz) { return None; }
     }
     let saida = f();
-    if estava_aberta { steam(&raiz, &["-silent"]); }
+    if estava_aberta { crate::launch::abrir_steam(&raiz); }
     Some(saida)
 }
 

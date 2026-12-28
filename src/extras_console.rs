@@ -207,8 +207,20 @@ pub fn ler_conquistas(html: &str) -> Vec<Conquista> {
 }
 
 /* O EXOPHASE FICA ATRÁS DA CLOUDFLARE, que recusa o cliente HTTP do Tungsten (pela
- * assinatura do TLS) e aceita o `curl.exe` que vem com o Windows. Então as duas leituras
- * dele passam pelo `curl`, sem janela e com prazo. */
+ * assinatura do TLS) e aceita a rede do próprio Windows (`winhttp.rs`). Recusada, vale o
+ * `curl.exe` que vem com ele, sem janela e com prazo. */
+fn ler_do_exophase(url: &str, consulta: Option<(&str, &str)>) -> Option<Vec<u8>> {
+    let inteiro = match consulta {
+        Some((chave, valor)) => format!("{url}{}{chave}={}", if url.contains('?') { '&' } else { '?' }, crate::conquistas_extra::percent(valor)),
+        None => url.to_string(),
+    };
+    match crate::winhttp::pegar(&inteiro, NAVEGADOR) {
+        Some((200, corpo)) if !corpo.is_empty() => Some(corpo),
+        // Num Windows em que a rede dele não passa pela barreira, o `curl` ainda passa.
+        Some((403, _)) => curl(url, consulta),
+        _ => None,
+    }
+}
 fn curl(url: &str, consulta: Option<(&str, &str)>) -> Option<Vec<u8>> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -227,11 +239,11 @@ pub async fn conquistas(nome: &str, plataformas: &[&str]) -> Option<Vec<Conquist
     let (nome, plataformas) = (nome.to_string(), plataformas.iter().map(|p| p.to_string()).collect::<Vec<_>>());
     tokio::task::spawn_blocking(move || {
         let refs: Vec<&str> = plataformas.iter().map(String::as_str).collect();
-        let busca = curl("https://api.exophase.com/public/archive/games?sort=added", Some(("q", &nome)))?;
+        let busca = ler_do_exophase("https://api.exophase.com/public/archive/games?sort=added", Some(("q", &nome)))?;
         // A barreira anti-robô dele é uma página, e não a resposta da busca.
         serde_json::from_slice::<serde_json::Value>(&busca).ok()?;
         let Some((url, _)) = escolher_exophase(&busca, &nome, &refs) else { return Some(Vec::new()) };
-        let pagina = curl(&url, None)?;
+        let pagina = ler_do_exophase(&url, None)?;
         Some(ler_conquistas(&String::from_utf8_lossy(&pagina)))
     }).await.ok().flatten()
 }
@@ -247,6 +259,20 @@ mod tests {
             let plat = crate::launchbox_fichas::plataforma_do_codigo(codigo).unwrap();
             let n = nomes(plat);
             assert!(!n.metacritic.is_empty() && !n.hltb.is_empty(), "{codigo} ({plat}) sem nomes");
+        }
+    }
+
+    /// Os dois trazem a mesma resposta, e quanto cada um leva.
+    #[test]
+    #[ignore = "usa a internet"]
+    fn o_windows_le_o_mesmo_que_o_curl() {
+        let (u, q) = ("https://api.exophase.com/public/archive/games?sort=added", Some(("q", "Pokémon")));
+        for vez in 1..=3 {
+            let t = std::time::Instant::now(); let a = curl(u, q).expect("curl"); let ca = t.elapsed();
+            let t = std::time::Instant::now(); let b = ler_do_exophase(u, q).expect("winhttp"); let cb = t.elapsed();
+            println!("{vez}: curl {ca:.0?} ({} bytes), Windows {cb:.0?} ({} bytes)", a.len(), b.len());
+            let v = |x: &[u8]| serde_json::from_slice::<serde_json::Value>(x).unwrap();
+            assert_eq!(v(&a)["games"]["found"], v(&b)["games"]["found"]);
         }
     }
 

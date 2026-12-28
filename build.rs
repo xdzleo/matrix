@@ -286,6 +286,10 @@ fn background_components(destination: &std::path::Path, out: &std::path::Path) {
             &native.join("fixture.cpp"), &minhook.join("buffer.c"), &minhook.join("hook.c"),
             &minhook.join("trampoline.c"), &minhook.join("hde").join(decoder),
         ], false);
+        compile("laco.exe", &[
+            &native.join("laco.cpp"), &minhook.join("buffer.c"), &minhook.join("hook.c"),
+            &minhook.join("trampoline.c"), &minhook.join("hde").join(decoder),
+        ], false);
         compile("xinput1_3.dll", &[&native.join("xinput_fixture.cpp")], true);
     }
 }

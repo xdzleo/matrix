@@ -251,11 +251,30 @@ fn system32(nome: &str) -> PathBuf {
     PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("System32").join(nome)
 }
 
-fn schtasks(args: &[&std::ffi::OsStr]) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    let saida = std::process::Command::new(system32("schtasks.exe")).args(args).creation_flags(0x0800_0000)
-        .output().map_err(|e| format!("schtasks: {e}"))?;
-    if saida.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&saida.stderr).trim().to_string()) }
+/// O COM valendo em qualquer thread deste processo, sem mexer nas que já escolheram o seu.
+pub fn mta() {
+    static UMA_VEZ: std::sync::Once = std::sync::Once::new();
+    UMA_VEZ.call_once(|| unsafe { let _ = windows::Win32::System::Com::CoIncrementMTAUsage(); });
+}
+
+/// A raiz do Agendador do Windows, pela API dele: o `schtasks.exe` é um programa a mais para abrir.
+fn agendador() -> windows::core::Result<windows::Win32::System::TaskScheduler::ITaskFolder> {
+    use windows::core::{BSTR, VARIANT};
+    use windows::Win32::System::{Com::*, TaskScheduler::*};
+    mta();
+    unsafe {
+        let servico: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)?;
+        servico.Connect(&VARIANT::default(), &VARIANT::default(), &VARIANT::default(), &VARIANT::default())?;
+        servico.GetFolder(&BSTR::from("\\"))
+    }
+}
+/// Uma tarefa daqui, da raiz: `Vitrine\Login`.
+fn caminho(tarefa: &str) -> windows::core::BSTR { format!("{}\\{tarefa}", TAREFA_PASTA.trim_start_matches('\\')).into() }
+fn tem(tarefa: &str) -> bool { agendador().and_then(|a| unsafe { a.GetTask(&caminho(tarefa)) }).is_ok() }
+fn apagar(tarefa: &str) -> Result<(), String> { agendador().and_then(|a| unsafe { a.DeleteTask(&caminho(tarefa), 0) }).map_err(|e| e.message()) }
+/// Roda agora uma tarefa, pelo caminho inteiro dela.
+pub fn rodar_tarefa(tarefa: &str) -> Result<(), String> {
+    agendador().and_then(|a| unsafe { a.GetTask(&tarefa.trim_start_matches('\\').into())?.Run(&windows::core::VARIANT::default()) }).map(|_| ()).map_err(|e| e.message())
 }
 
 /// Registra a tarefa (pelo instalador, que já está elevado). Só para um
@@ -270,53 +289,42 @@ pub fn registrar_login(shell: &Path) -> Result<(), String> {
 }
 
 pub fn remover_login() -> Result<(), String> {
-    let nome = format!("{}\\{}", TAREFA_PASTA.trim_start_matches('\\'), TAREFA_LOGIN);
     if !tem_login() { return Ok(()); }
-    schtasks(&["/Delete".as_ref(), "/TN".as_ref(), nome.as_ref(), "/F".as_ref()])
+    apagar(TAREFA_LOGIN)
 }
 
 /// A tarefa do login existe.
-pub fn tem_login() -> bool {
-    let nome = format!("{}\\{}", TAREFA_PASTA.trim_start_matches('\\'), TAREFA_LOGIN);
-    schtasks(&["/Query".as_ref(), "/TN".as_ref(), nome.as_ref()]).is_ok()
-}
+pub fn tem_login() -> bool { tem(TAREFA_LOGIN) }
 
 /// Registra (ou refaz) a tarefa do serviço do celular.
 pub fn registrar_celular(exe: &Path, shell: &Path) -> Result<(), String> {
     criar(exe, TAREFA_CELULAR, |sid, exe| xml_do_celular(sid, exe, shell))
 }
-fn nome_do_celular() -> String { format!("{}\\{}", TAREFA_PASTA.trim_start_matches('\\'), TAREFA_CELULAR) }
 /// Abre o serviço agora, pela tarefa: nasce sem administrador, mesmo pedido daqui.
-pub fn rodar_celular() -> Result<(), String> {
-    schtasks(&["/Run".as_ref(), "/TN".as_ref(), nome_do_celular().as_ref()])
-}
-pub fn tem_celular() -> bool {
-    schtasks(&["/Query".as_ref(), "/TN".as_ref(), nome_do_celular().as_ref()]).is_ok()
-}
-pub fn remover_celular() {
-    let _ = schtasks(&["/Delete".as_ref(), "/TN".as_ref(), nome_do_celular().as_ref(), "/F".as_ref()]);
-}
+pub fn rodar_celular() -> Result<(), String> { rodar_tarefa(&caminho(TAREFA_CELULAR).to_string()) }
+pub fn tem_celular() -> bool { tem(TAREFA_CELULAR) }
+pub fn remover_celular() { let _ = apagar(TAREFA_CELULAR); }
 
 fn criar(shell: &Path, tarefa: &str, montar: impl Fn(&str, &Path) -> String) -> Result<(), String> {
     if !elevado() { return Err("precisa rodar como administrador".into()); }
     if !em_program_files(shell) { return Err(format!("{} não está em Program Files", shell.display())); }
     let sid = sid_atual().ok_or("sem a conta do Windows")?;
-    let xml = montar(&sid, shell);
-    let arquivo = std::env::temp_dir().join(format!("vitrine-tarefa-{}.xml", std::process::id()));
-    let mut bytes = vec![0xff, 0xfe];
-    for unidade in xml.encode_utf16() { bytes.extend(unidade.to_le_bytes()); }
-    std::fs::write(&arquivo, bytes).map_err(|e| format!("gravar a tarefa: {e}"))?;
-    let nome = format!("{}\\{}", TAREFA_PASTA.trim_start_matches('\\'), tarefa);
-    let resultado = schtasks(&["/Create".as_ref(), "/TN".as_ref(), nome.as_ref(), "/XML".as_ref(), arquivo.as_os_str(), "/F".as_ref()]);
-    let _ = std::fs::remove_file(&arquivo);
-    resultado
+    gravar(tarefa, &montar(&sid, shell))
+}
+
+fn gravar(tarefa: &str, xml: &str) -> Result<(), String> {
+    use windows::core::{BSTR, VARIANT};
+    use windows::Win32::System::TaskScheduler::*;
+    // A conta e o tipo de logon já estão no XML.
+    agendador().and_then(|a| unsafe {
+        a.RegisterTask(&caminho(tarefa), &BSTR::from(xml), TASK_CREATE_OR_UPDATE.0, &VARIANT::default(), &VARIANT::default(), TASK_LOGON_INTERACTIVE_TOKEN, &VARIANT::default())
+    }).map(|_| ()).map_err(|e| e.message())
 }
 
 /// Remove a tarefa (pelo desinstalador).
 pub fn remover() {
     for tarefa in [TAREFA_NOME, TAREFA_LOGIN, TAREFA_CELULAR] {
-        let nome = format!("{}\\{}", TAREFA_PASTA.trim_start_matches('\\'), tarefa);
-        let _ = schtasks(&["/Delete".as_ref(), "/TN".as_ref(), nome.as_ref(), "/F".as_ref()]);
+        let _ = apagar(tarefa);
     }
     fechar_celular();
     crate::bloqueio::chamar::tirar_do_ar();
@@ -424,6 +432,34 @@ mod tests {
             let _ = CloseHandle(h);
         }
         std::fs::remove_file(saida.with_file_name(saida.file_name().unwrap().to_str().unwrap().replace(' ', "_"))).expect("rodou na pasta pedida");
+    }
+
+    /// A tarefa gravada pela API sai igual à do `schtasks`, e quanto cada um leva.
+    #[test]
+    #[ignore = "precisa de administrador; cria e apaga uma tarefa de teste"]
+    fn a_tarefa_nasce_igual_a_do_schtasks() {
+        use std::os::windows::process::CommandExt;
+        let nome = format!("Teste{}", std::process::id());
+        let inteiro = format!("Vitrine\\{nome}");
+        let roda = |args: &[&str]| { let t = std::time::Instant::now(); let s = std::process::Command::new(system32("schtasks.exe")).args(args).creation_flags(0x0800_0000).output().unwrap(); (t.elapsed(), s.status.success(), s.stdout) };
+        // Nunca roda: sem gatilho, e o programa não existe.
+        let xml = xml_da_tarefa(&sid_atual().unwrap(), Path::new(r"C:\nao-existe\João\x.exe"));
+        let arquivo = std::env::temp_dir().join(format!("{nome}.xml"));
+        std::fs::write(&arquivo, [0xff, 0xfe].into_iter().chain(xml.encode_utf16().flat_map(u16::to_le_bytes)).collect::<Vec<u8>>()).unwrap();
+        let (criar, ok, _) = roda(&["/Create", "/TN", &inteiro, "/XML", arquivo.to_str().unwrap(), "/F"]);
+        assert!(ok);
+        let deles = roda(&["/Query", "/TN", &inteiro, "/XML"]).2;
+        let (ver, ..) = roda(&["/Query", "/TN", &inteiro]);
+        let (tirar, ..) = roda(&["/Delete", "/TN", &inteiro, "/F"]);
+        assert!(!tem(&nome));
+        let t = std::time::Instant::now(); gravar(&nome, &xml).unwrap(); let n_criar = t.elapsed();
+        let t = std::time::Instant::now(); assert!(tem(&nome)); let n_ver = t.elapsed();
+        let nossa = roda(&["/Query", "/TN", &inteiro, "/XML"]).2;
+        let t = std::time::Instant::now(); apagar(&nome).unwrap(); let n_tirar = t.elapsed();
+        let _ = std::fs::remove_file(arquivo);
+        assert!(!tem(&nome) && apagar(&nome).is_err() && rodar_tarefa(&inteiro).is_err());
+        assert_eq!(String::from_utf8_lossy(&deles), String::from_utf8_lossy(&nossa));
+        println!("criar: schtasks {criar:.0?}, API {n_criar:.1?} | conferir: {ver:.0?}, {n_ver:.1?} | apagar: {tirar:.0?}, {n_tirar:.1?}");
     }
 
     #[test]

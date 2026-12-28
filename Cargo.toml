@@ -9,7 +9,7 @@ exclude = ["vendor/xau-rs", "native/unarc-host", "native/nexus-backend"]
 
 [package]
 name = "vitrine"
-version = "3.2.4"
+version = "3.2.5"
 edition = "2021"
 rust-version = "1.95"
 publish = false
@@ -131,6 +131,11 @@ features = [
   "Win32_NetworkManagement_Ndis",
   # O endereço da rede de casa para o celular (ver `src/celular.rs`).
   "Win32_NetworkManagement_IpHelper",
+  # O que antes abria outro programa (`netsh`, `wevtutil`, `curl`, PowerShell): `firewall.rs`, `winhttp.rs`, `loja_api.rs`.
+  "Win32_NetworkManagement_WindowsFirewall",
+  "Win32_System_EventLog",
+  "Win32_Networking_WinHttp",
+  "Management_Deployment",
   "Win32_Networking_WinSock",
   "Win32_Foundation",
   "Win32_Graphics_Direct3D",

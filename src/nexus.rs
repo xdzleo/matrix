@@ -841,20 +841,15 @@ fn ler_nxm(link: &str) -> Option<(String, u32, u64, String, String)> {
 fn registrar_nxm() -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let nosso = exe.to_string_lossy().to_lowercase();
-    let chave = "HKCU\\Software\\Classes\\nxm\\shell\\open\\command";
-    let reg = |args: &[&str]| std::process::Command::new("reg").args(args).creation_flags(CREATE_NO_WINDOW).output();
-    if let Ok(saida) = reg(&["query", chave, "/ve"]) {
-        let atual = String::from_utf8_lossy(&saida.stdout).to_lowercase();
-        if saida.status.success() && atual.contains(".exe") && !atual.contains(&nosso) && !atual.contains("vitrine") {
+    use {crate::registro::{ler, texto}, windows::Win32::System::Registry::HKEY_CURRENT_USER as EU};
+    let (raiz, chave) = ("Software\\Classes\\nxm", "Software\\Classes\\nxm\\shell\\open\\command");
+    if let Some(atual) = ler(EU, chave, "").map(|t| t.to_lowercase()) {
+        if atual.contains(".exe") && !atual.contains(&nosso) && !atual.contains("vitrine") {
             return Err("O link do Nexus (nxm) está com outro programa, como o Vortex. Sem a conta Premium, o download tem que passar por ele.".into());
         }
     }
     let comando = format!("\"{}\" --nxm \"%1\"", exe.display());
-    let ok = [
-        reg(&["add", "HKCU\\Software\\Classes\\nxm", "/ve", "/d", "URL:NXM Protocol", "/f"]),
-        reg(&["add", "HKCU\\Software\\Classes\\nxm", "/v", "URL Protocol", "/d", "", "/f"]),
-        reg(&["add", chave, "/ve", "/d", &comando, "/f"]),
-    ].iter().all(|s| s.as_ref().is_ok_and(|o| o.status.success()));
+    let ok = texto(EU, raiz, "", "URL:NXM Protocol") && texto(EU, raiz, "URL Protocol", "") && texto(EU, chave, "", &comando);
     if ok { Ok(()) } else { Err("Não consegui registrar o link do Nexus (nxm) neste usuário.".into()) }
 }
 

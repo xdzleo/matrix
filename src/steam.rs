@@ -382,15 +382,256 @@ pub fn candidatos(titulo: &str) -> Vec<String> {
 /// (No-Intro, Redump) a série vem antes dele, "Legend of Zelda, The - Majora's Mask (USA)".
 /// Sem o traço, sobrava a série, e a capa e a ficha eram as do primeiro jogo dela.
 pub fn candidatos_de_console(titulo: &str) -> Vec<String> {
-    candidatos_com(&nome_de_console(titulo), false)
+    let nome = nome_de_console(titulo);
+    let mut saida: Vec<String> = Vec::new();
+    let partes = partes_do_nome(&nome);
+    // O nome em duas escritas ("Тачки 2 / Cars 2") procura só pelo que dá para comparar.
+    let nomes = if partes.iter().any(|p| !so_latino(p)) { partes.iter().filter(|p| so_latino(p)).cloned().collect() } else { vec![nome] };
+    /* POR ÚLTIMO, o começo que dá para ler de "Gray Matter: Призраки подсознания", e o jogo de que o
+     * "Portable" é a versão. Um nome curto demais ("Buzz!: Сокровища") não diz qual é. */
+    let latino = if partes.len() == 1 && !so_latino(&partes[0]) {
+        let fim = partes[0].find(|c: char| c as u32 >= 0x370 && c.is_alphabetic()).unwrap_or(0);
+        let comeco = partes[0][..fim].trim_end_matches(|c: char| !c.is_alphanumeric());
+        (comeco.len() >= 8 && comeco.contains(' ') && !partes[0][fim..].contains(|c: char| c.is_ascii_alphabetic())).then(|| comeco.to_string())
+    } else { None };
+    let de_portatil = nomes.first().and_then(|n| n.strip_suffix(" Portable")).map(str::to_string);
+    let nomes: Vec<String> = nomes.into_iter().chain(latino).chain(de_portatil).collect();
+    for forma in nomes.iter().flat_map(|n| candidatos_com(n, false)) {
+        /* SEM LETRA PERDIDA: `normalize` larga o que não é latino, e "Коллекция. Часть 1" virava
+         * "1", que é o nome de outro jogo. */
+        if so_latino(&forma) && !saida.contains(&forma) { saida.push(forma); }
+    }
+    saida
 }
 
 /// O nome do cartão de um título de console: sem as etiquetas da frente e do fim, com o
 /// subtítulo, e com o artigo no lugar.
 pub fn nome_de_console(titulo: &str) -> String {
-    let sem_frente = sem_prefixo(titulo);
-    let nome = cortar(sem_frente.as_deref().unwrap_or(titulo), false);
+    // "1970 / Animal Crossing", o número da lista do 3DS e do DS.
+    let sem_numero = titulo.split_once(" / ").filter(|(n, resto)| n.len() == 4 && n.bytes().all(|b| b.is_ascii_digit())
+        && (resto.starts_with(char::is_alphabetic) || sem_prefixo(resto).is_some())).map_or(titulo, |(_, resto)| resto);
+    let sem_frente = sem_prefixo(sem_numero);
+    let mut nome = cortar_de_console(sem_da_traducao(sem_frente.as_deref().unwrap_or(sem_numero).trim_start_matches(['-', ' '])));
+    // "Legend of Dragoon,The"
+    if let Some((antes, artigo)) = nome.rsplit_once(',').filter(|(_, a)| matches!(*a, "The" | "A" | "An")) { nome = format!("{}, {artigo}", antes.trim_end()); }
     artigo_na_frente(&nome).unwrap_or(nome)
+}
+
+/// O título sem o que os sites de tradução põem no fim: "Alundra - PTBR - PS1 - Download em
+/// Português Traduzido ISO", "Aladdin - LEGENDADO PTBR - SNES". Cada um deles era um cartão à
+/// parte, sem capa, ao lado do cartão do jogo.
+fn sem_da_traducao(titulo: &str) -> &str {
+    // Só estas provam que o fim é de site; as outras ("PS2", "ISO") saem junto delas.
+    const PROVAM: [&str; 6] = ["download", "baixar", "roms", "português", "portugues", "traduzido"];
+    const JUNTO: [&str; 28] = ["pt", "br", "iso", "rom", "em", "dublado", "legendado", "ps1", "psx", "ps2", "ps3", "ps4", "psp", "vita", "snes", "nes",
+        "n64", "gba", "gbc", "gb", "nds", "3ds", "wii", "gamecube", "gc", "dreamcast", "switch", "xbox"];
+    const DA_VOZ: [&str; 12] = ["dublado", "dublada", "dublagem", "dub", "legendado", "legendada", "legendas", "leg", "vozes", "versão", "versao", "traduzido"];
+    let traco = |t: &str| t.rfind(" - ").max(t.rfind(" – "));
+    let palavras = |t: &str| t.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|p| !p.is_empty()).map(str::to_string).collect::<Vec<_>>();
+    let vale = |t: &str| t.contains(char::is_alphanumeric);
+    let minusculas = titulo.to_ascii_lowercase();
+    let marca = ["ptbr", "pt-br"].iter().filter_map(|m| minusculas.match_indices(m).map(|(at, _)| at).find(|&at| {
+        let fora = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
+        fora(titulo[..at].chars().next_back()) && fora(titulo[at + m.len()..].chars().next()) && vale(&titulo[..at])
+    })).min();
+    let mut nome = titulo;
+    if let Some(at) = marca {
+        nome = titulo[..at].trim_end_matches([' ', '-', '–', '(', '[']);
+        // "- VOZES INGLÊS PTBR", "- DUBLADO – LEON PTBR": quem dubla também não é do nome.
+        let mut antes = nome;
+        for _ in 0..2 {
+            let Some(at) = traco(antes) else { break };
+            if vale(&antes[..at]) && palavras(&antes[at..]).first().is_some_and(|p| DA_VOZ.contains(&p.as_str())) { nome = antes[..at].trim_end(); break; }
+            antes = &antes[..at];
+        }
+    }
+    // Sem a marca, de trás para a frente: "Jumper - Wii - Download - ROMs Português".
+    let (mut resta, mut provou) = (nome, marca.is_some());
+    while let Some(at) = traco(resta) {
+        let p = palavras(&resta[at..]);
+        if !vale(&resta[..at]) || !p.iter().all(|x| PROVAM.contains(&x.as_str()) || JUNTO.contains(&x.as_str())) { break; }
+        provou |= p.iter().any(|x| PROVAM.contains(&x.as_str()));
+        resta = resta[..at].trim_end();
+    }
+    if !provou { return nome; }
+    resta.strip_prefix("Baixar ").filter(|n| vale(n)).unwrap_or(resta)
+}
+
+/// O que vem depois do " + " é acréscimo do mesmo jogo ("+ 3 DLC", "+ Update 1.2"), e não outro
+/// jogo do mesmo disco ("Shadow of the Colossus + Ico").
+fn e_acrescimo(resto: &str) -> bool {
+    let fim = [resto.find(" ["), resto.find(" (")].into_iter().flatten().min().unwrap_or(resto.len());
+    let resto = resto[..fim].to_lowercase();
+    const PALAVRAS: [&str; 16] = ["dlc", "dlcs", "pack", "packs", "update", "upgrade", "patch", "mod", "mods", "bonus", "soundtrack", "ost", "artbook", "expansion", "undub", "emul"];
+    const COMECOS: [&str; 4] = ["книг", "дополнен", "бонус", "русификатор"];
+    let mut palavras = resto.split(|c: char| !c.is_alphanumeric()).filter(|p| !p.is_empty()).map(|p| if p.starts_with(|c: char| c.is_ascii_digit()) && p.ends_with("dlc") { "dlc" } else { p });
+    let Some(primeira) = palavras.next() else { return true };
+    let mais = resto.len() > primeira.len();
+    if mais && primeira.bytes().all(|b| b.is_ascii_digit()) { return true; }
+    if mais && matches!(primeira, "all" | "full" | "все") { return true; }
+    if primeira.strip_prefix('v').is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit())) { return true; }
+    std::iter::once(primeira).chain(palavras).any(|p| PALAVRAS.contains(&p) || COMECOS.iter().any(|c| p.starts_with(c)))
+}
+
+/// O título de console sem o que as fontes penduram no fim.
+///
+/// NÃO É O CORTE DOS DE PC: lá "Portable", "V3" e "+" nunca fazem parte do nome. Aqui fazem, e
+/// jogos diferentes viravam um cartão só: do "Hissatsu Pachinko Station V2" ao "V9", todo
+/// "2 Games in 1 - A + B" do Game Boy Advance, os "Pop'n Music Portable".
+fn cortar_de_console(title: &str) -> String {
+    const MARKERS: [&str; 14] = [
+        " build ", " build-", " repack", " multi", " + ", " incl ", " [", " (", " update ", " dlc",
+        " free download", " early access", " pre-installed", " preinstalled",
+    ];
+    let lower = title.to_ascii_lowercase();
+    let numero = |t: &str| t.strip_prefix('v').unwrap_or(t).starts_with(|c: char| c.is_ascii_digit());
+    let (mut cut, mut acrescimo) = (title.len(), false);
+    for marker in MARKERS {
+        let achado = lower.match_indices(marker).map(|(at, _)| at).find(|at| {
+            let resto = &lower[at + marker.len()..];
+            match marker {
+                " multi" => resto.starts_with(|c: char| c.is_ascii_digit()),
+                " update " | " build " => numero(resto),
+                " + " => e_acrescimo(resto),
+                _ => true,
+            }
+        });
+        if let Some(at) = achado.filter(|at| *at < cut) { (cut, acrescimo) = (at, matches!(marker, " + " | " dlc")); }
+    }
+    // A versão ("v1.01", "v612342"). "Micro Machines V4" e "NBA Street V3" são nomes.
+    for (at, _) in lower.match_indices(" v").chain(lower.match_indices(" -v")) {
+        let palavra = lower[at + 1..].split(' ').next().unwrap_or("").trim_start_matches('-');
+        let digitos = palavra[1..].bytes().take_while(u8::is_ascii_digit).count();
+        // Com um algarismo só, a versão vem em minúscula e fecha o nome: "Quake II v2 [VPK]".
+        let fecha = title[at + 1..].starts_with('v') && lower[at + 1 + palavra.len()..].trim_start().chars().next().is_none_or(|c| matches!(c, '[' | '('));
+        if digitos > 0 && !palavra.contains(':') && (digitos >= 3 || palavra.contains('.') || fecha) && at < cut { (cut, acrescimo) = (at, false); }
+    }
+    // O nome traduzido colado: "Earthworm Jim HD(Червяк Джим)".
+    if let Some((at, _)) = title.match_indices('(').find(|(at, _)| title[at + 1..].starts_with(|c: char| c as u32 >= 0x370 && c.is_alphabetic())) {
+        if at > 0 && at < cut { (cut, acrescimo) = (at, false); }
+    }
+    // A etiqueta colada no nome ("Deluxe Edition[RUS]"); "ExeLate[st]" é nome.
+    for (at, _) in title.match_indices('[') {
+        let antes = title[..at].chars().next_back().is_some_and(|c| !c.is_whitespace());
+        if antes && at < cut && title[at + 1..].starts_with(|c: char| c.is_uppercase() || c.is_ascii_digit()) { (cut, acrescimo) = (at, false); }
+    }
+    let limpo = |t: &str| t.trim().trim_end_matches(['-', '–', '—', ':', ',', '.', '/']).trim_end().len();
+    let mut nome = title[..cut].trim_start();
+    nome = &nome[..limpo(nome)];
+    // "Resident Evil 7 - Gold Edition - ALL DLC", "Dead Space 2 Русская озвучка", "Grandia UNDUB".
+    const DA_TRADUCAO: [&str; 9] = ["русск", "озвучк", "перевод", "текстур", "верси", "раздач", "коллекционн", "исправленн", "undub"];
+    while let Some((antes, ultima)) = nome.rsplit_once(' ') {
+        let palavra = ultima.to_lowercase();
+        let sai = (acrescimo && matches!(palavra.as_str(), "all" | "full" | "mega" | "все")) || DA_TRADUCAO.iter().any(|t| palavra.starts_with(t));
+        let resta = &antes[..limpo(antes)];
+        if !sai || !resta.chars().any(char::is_alphanumeric) { break; }
+        nome = resta;
+    }
+    nome.to_string()
+}
+
+/// Nenhuma letra que `normalize` jogaria fora (cirílico, japonês…).
+pub fn so_latino(nome: &str) -> bool {
+    nome.chars().any(char::is_alphanumeric) && !nome.chars().any(|c| c as u32 >= 0x370 && c.is_alphabetic())
+}
+
+/// Os nomes de um título que traz mais de um: "Cars 2 / Тачки 2", "G-Force/Миссия Дарвина". A
+/// barra sem espaço só separa duas escritas: "Rugby League/Union" é um nome.
+pub fn partes_do_nome(nome: &str) -> Vec<String> {
+    let mut saida = Vec::new();
+    for parte in nome.split(" / ") {
+        let duas = parte.split_once('/').filter(|(a, b)| so_latino(a) != so_latino(b));
+        for p in duas.map_or([Some(parte), None], |(a, b)| [Some(a), Some(b)]).into_iter().flatten() {
+            let p = p.trim();
+            if !p.is_empty() { saida.push(artigo_na_frente(p).unwrap_or_else(|| p.to_string())); }
+        }
+    }
+    saida
+}
+
+/// As palavras de um nome de console, sem acento e com as letras de qualquer escrita.
+fn palavras_de_console(nome: &str) -> Vec<String> {
+    let mut palavras = vec![String::new()];
+    for c in nome.to_lowercase().chars() {
+        let c = if c.is_ascii_alphanumeric() { Some(c) }
+            else if matches!(c, ' ' | '_' | '.') { None }
+            else if c.is_ascii() || matches!(c, '\u{2019}' | '\u{2018}' | '\u{b4}' | '\u{2bc}') { continue }
+            else if fold(c) != ' ' { Some(fold(c)) }
+            else { Some(c).filter(|c| c.is_alphanumeric()) };
+        match c {
+            Some(c) => if let Some(p) = palavras.last_mut() { p.push(c); },
+            None => if palavras.last().is_some_and(|p| !p.is_empty()) { palavras.push(String::new()); },
+        }
+    }
+    palavras.retain(|p| !p.is_empty());
+    palavras
+}
+
+/// A chave de um jogo de console: o nome inteiro, sem caixa nem pontuação. NÃO É `normalize`, que
+/// larga as letras que não são latinas (vinte e um jogos russos de PS1 num cartão só) e o ano da
+/// edição ("Family Feud - 2010 Edition" e "2012 Edition"). A palavra "Edition" no fim não conta:
+/// "Resident Evil 2 - Dual Shock" e "Resident Evil 2: DualShock Edition" são o mesmo disco.
+pub fn chave_de_console(nome: &str) -> String {
+    let mut palavras = palavras_de_console(nome);
+    if palavras.len() > 1 && palavras.last().is_some_and(|p| p == "edition") { palavras.pop(); }
+    let chave = palavras.concat();
+    if chave.is_empty() { nome.trim().to_lowercase() } else { chave }
+}
+
+/// O nome sem a edição do mesmo jogo: "Stranglehold: Collectors Edition". Coleção, pacote e
+/// remaster são outros jogos, e o ano faz parte do nome.
+pub fn sem_edicao(nome: &str) -> Option<String> {
+    let palavras: Vec<&str> = nome.split_whitespace().collect();
+    let (ultima, resto) = palavras.split_last()?;
+    let russa = ultima.to_lowercase().starts_with("издани");
+    if !russa && !ultima.eq_ignore_ascii_case("edition") { return None; }
+    let mut fim = resto.len();
+    if fim > 4 && resto[fim - 4..].join(" ").eq_ignore_ascii_case("game of the year") { fim -= 4; }
+    const RUSSOS: [&str; 6] = ["золот", "полн", "расширенн", "специальн", "юбилейн", "коллекционн"];
+    while fim > 0 {
+        let p = resto[fim - 1].trim_matches(|c: char| !c.is_alphanumeric()).replace(['\'', '\u{2019}'], "").to_lowercase();
+        if e_adjetivo(&p) || matches!(p.as_str(), "collectors" | "reloaded" | "launch" | "delux") || (russa && RUSSOS.iter().any(|r| p.starts_with(r))) { fim -= 1; } else { break; }
+    }
+    if fim == 0 || fim == resto.len() { return None; }
+    let limpo = resto[..fim].join(" ");
+    let limpo = limpo.trim_end_matches([' ', '-', '–', '—', ':', ',']);
+    limpo.chars().any(char::is_alphanumeric).then(|| limpo.to_string())
+}
+
+/// A chave que junta as grafias do mesmo nome: "The Punisher" e "Punisher", "Hit & Run" e "Hit
+/// And Run", "Thunder Force VI" e "6", e as edições. Não prova que é o mesmo jogo: quem usa
+/// confere antes se o LaunchBox não diz que são dois.
+pub fn chave_solta(nome: &str) -> String {
+    let partes = partes_do_nome(nome);
+    let mut latinas = partes.iter().filter(|p| so_latino(p));
+    let nome = match (partes.len() > 1, latinas.next(), latinas.next()) { (true, Some(p), None) => p.as_str(), _ => nome };
+    let sem = sem_edicao(nome);
+    let nome = sem.as_deref().unwrap_or(nome);
+    let mut saida = String::new();
+    for p in palavras_de_console(nome) {
+        saida.push_str(match p.as_str() {
+            "the" | "a" | "an" | "and" => "",
+            "ii" => "2", "iii" => "3", "iv" => "4", "v" => "5", "vi" => "6", "vii" => "7", "viii" => "8", "ix" => "9",
+            outra => outra,
+        });
+    }
+    if saida.is_empty() { chave_de_console(nome) } else { saida }
+}
+
+/// As formas de um nome que provam qual é o jogo numa lista de nomes oficiais: ele mesmo e ele sem
+/// a edição. Vazio quando a comparação perderia letra ou ano.
+pub fn formas_exatas(nome: &str) -> Vec<String> {
+    let ano_da_edicao = nome.split_whitespace().rev().take(2).collect::<Vec<_>>();
+    if let [ultima, ano] = ano_da_edicao[..] {
+        if ultima.eq_ignore_ascii_case("edition") && ano.len() == 4 && ano.bytes().all(|b| b.is_ascii_digit()) { return Vec::new(); }
+    }
+    // "Crash Bandicoot 1" é o primeiro; "Volume 1" e "4 in 1" são outra coisa.
+    let primeiro = nome.strip_suffix(" 1").filter(|n| n.split_whitespace().last().is_some_and(|p| {
+        let p = p.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+        !matches!(p.as_str(), "" | "vol" | "volume" | "part" | "episode" | "chapter" | "disc" | "season" | "pack" | "in" | "hen" | "stage" | "no") && !p.ends_with(|c: char| c.is_ascii_digit())
+    })).map(str::to_string);
+    std::iter::once(nome.to_string()).chain(sem_edicao(nome)).chain(primeiro)
+        .filter(|n| so_latino(n)).map(|n| chave(&n)).filter(|c| !c.is_empty()).collect()
 }
 
 /// "Legend of Zelda, The - Majora's Mask" -> "The Legend of Zelda - Majora's Mask". O artigo
@@ -421,8 +662,9 @@ fn candidatos_com(titulo: &str, corta_traco: bool) -> Vec<String> {
         let fim = [base.find('['), base.find(" / ")].into_iter().flatten().min().unwrap_or(base.len());
         base[..fim].trim().to_string()
     };
-    let mut bases = vec![cortar(titulo, false), cortar(titulo, true), cortado(cortar(titulo, false)), cortado(cortar(titulo, true))];
-    if !corta_traco { bases.truncate(3); bases.remove(1); }
+    let bases = if corta_traco { vec![cortar(titulo, false), cortar(titulo, true), cortado(cortar(titulo, false)), cortado(cortar(titulo, true))] }
+        // O de console já vem cortado (`nome_de_console`).
+        else { vec![titulo.to_string(), cortado(titulo.to_string())] };
     for base in bases {
         let curto = sem_versao(&base).map(str::to_string);
         let fase = curto.as_deref().and_then(sem_fase).map(str::to_string);
@@ -432,7 +674,9 @@ fn candidatos_com(titulo: &str, corta_traco: bool) -> Vec<String> {
         for extra in nomes.iter().filter_map(|n| sem_repeticao(n)).collect::<Vec<_>>() { nomes.push(extra); }
         for extra in nomes.iter().filter_map(|n| goty_por_extenso(n)).collect::<Vec<_>>() { nomes.push(extra); }
         for nome in nomes {
-            let pacotes = sem_pacote(&nome);
+            // De console, a coletânea é outro jogo: "Metroid Prime Collection" não leva a capa do primeiro.
+            let coletanea = !corta_traco && ["collection", "bundle", "pack"].iter().any(|f| nome.rsplit(' ').next().is_some_and(|u| u.eq_ignore_ascii_case(f)));
+            let pacotes = if coletanea { Vec::new() } else { sem_pacote(&nome) };
             for forma in std::iter::once(nome).chain(pacotes) {
                 if !saida.contains(&forma) {
                     saida.push(forma);
@@ -785,6 +1029,11 @@ impl Index {
         self.by_name.is_empty()
     }
 
+    /// O identificador de quem tem este nome, inteiro.
+    pub fn exato(&self, nome: &str) -> Option<u32> {
+        self.exatos.get(&normalize(nome)).or_else(|| self.by_name.get(&chave(nome)))
+    }
+
     /// O identificador de um título de fonte, se houver um que case.
     pub fn find(&self, title: &str) -> Option<u32> {
         candidatos(title).iter().find_map(|nome| {
@@ -1115,6 +1364,65 @@ mod tests {
         // Ano no começo com subtítulo não é número de lista.
         assert!(sem_prefixo("1942: Joint Strike").is_none());
         assert!(sem_prefixo("2064: Read Only Memories").is_none());
+    }
+
+    /// O nome do cartão de console: o que é do jogo fica, o que a fonte pendurou sai.
+    #[test]
+    fn o_nome_de_console_nao_perde_o_que_e_do_jogo() {
+        for (da_fonte, nome) in [
+            ("Hissatsu Pachinko Station V2 (Japan)", "Hissatsu Pachinko Station V2"),
+            ("NBA Street V3 [ENG]", "NBA Street V3"),
+            ("Pop'n Music Portable [JAP]", "Pop'n Music Portable"),
+            ("2 Games in 1 - Sonic Advance + Sonic Battle (Europe)", "2 Games in 1 - Sonic Advance + Sonic Battle"),
+            ("Shadow of the Colossus + Ico [RUS]", "Shadow of the Colossus + Ico"),
+            ("ExeLate[st] (Japan)", "ExeLate[st]"),
+            ("Dishonored + 3 DLC [RUS]", "Dishonored"),
+            ("Bayonetta v1.01 [EUR]", "Bayonetta"),
+            ("Diablo III Deluxe Edition[RUS]", "Diablo III Deluxe Edition"),
+            ("Legend of Zelda, The - Majora's Mask (USA)", "The Legend of Zelda - Majora's Mask"),
+            ("Legend of Dragoon,The [SCUS-94491] [RUS]", "The Legend of Dragoon"),
+            ("Quake II v2 [VPK] [ENG]", "Quake II"), ("Sniper Elite v2 Remastered [EUR/RUS] [v1.06]", "Sniper Elite v2 Remastered"),
+            ("Spintires MudRunner American Wilds + 3DLC [EUR]", "Spintires MudRunner American Wilds"),
+            ("1970 / Animal Crossing Happy Home Designer [E]", "Animal Crossing Happy Home Designer"), ("0056 / 0022 - Super Mario 64 [RUS]", "Super Mario 64"),
+            ("Earthworm Jim HD(Червяк Джим) [FREEBOOT]", "Earthworm Jim HD"),
+            // O que os sites de tradução põem no fim.
+            ("Alundra - PTBR - PS1 - Download em Português Traduzido ISO", "Alundra"),
+            ("Ace Combat Zero: The Belkan War - PTBR - PS2 - Download - ROMs Português", "Ace Combat Zero: The Belkan War"),
+            ("Aladdin - LEGENDADO PTBR - SNES", "Aladdin"), ("Aladdin - DUBLADO (MSU1) PTBR - SNES", "Aladdin"), ("Animaniacs PTBR - SNES - Download", "Animaniacs"),
+            ("The Legend of Zelda – A Link to the Past - VERSÃO MONKEY PTBR - SNES", "The Legend of Zelda – A Link to the Past"),
+            ("Persona 3 Portable - VOZES JAPONÊS PTBR - PSP", "Persona 3 Portable"), ("Shadow Hearts - ROMs Português", "Shadow Hearts"),
+            ("Alone in The Dark - The New Nightmare (PS2) (Dublado) - PTBR", "Alone in The Dark - The New Nightmare"), ("Alcahest (PTBR) - Baixar em Português", "Alcahest"),
+            ("Winning Eleven 3 - PT-BR - PS1", "Winning Eleven 3"), ("Baixar Advance Wars 2 - PTBR - GBA - Traduzido", "Advance Wars 2"),
+            ("Resident Evil 2 – Dual Shock Edition - DUBLADO – LEON PTBR - PS1", "Resident Evil 2 – Dual Shock Edition"), ("Celeste Advance - PTBR - GBA - Baixar em Português - Demake", "Celeste Advance"),
+            ("Final Fantasy XII - PTBR - PS2 - International - Download", "Final Fantasy XII"), ("Jumper: Griffin's Story - Wii - Download - ROMs Português", "Jumper: Griffin's Story"), ("Sonic Mega Collection - Wii", "Sonic Mega Collection - Wii"),
+        ] { assert_eq!(nome_de_console(da_fonte), nome, "{da_fonte}"); }
+    }
+
+    #[test]
+    fn a_chave_de_console_separa_jogos_e_junta_grafias() {
+        let (exata, solta) = (chave_de_console, chave_solta);
+        // Letra de outra escrita e ano contam: sem eles, vinte e um jogos russos eram um cartão.
+        assert_ne!(exata("Тачки 2"), exata("Шрек 2"));
+        assert_ne!(solta("Тачки 2"), solta("Шрек 2"));
+        assert_ne!(solta("Family Feud - 2010 Edition"), solta("Family Feud - 2012 Edition"));
+        assert_ne!(solta("Metroid Prime"), solta("Metroid Prime Collection"));
+        assert_ne!(solta("Rugby League"), solta("Rugby League/Union"));
+        assert_eq!(exata("Pokémon: Ruby"), exata("POKEMON - Ruby"));
+        assert_eq!(exata("Resident Evil 2 - Dual Shock"), exata("Resident Evil 2: DualShock Edition"));
+        assert_ne!(exata("Family Feud - 2010 Edition"), exata("Family Feud"));
+        for (a, b) in [("The Punisher", "Punisher"), ("The Simpsons - Hit & Run", "The Simpsons: Hit And Run"), ("Thunder Force VI", "Thunder Force 6"),
+            ("Stranglehold", "Stranglehold: Collectors Edition"), ("Cars 2", "Тачки 2 / Cars 2")] { assert_eq!(solta(a), solta(b), "{a} | {b}"); }
+        // Nome sem letra latina não procura capa só pelo número.
+        assert!(candidatos_de_console("Коллекция. Часть 1").is_empty(), "{:?}", candidatos_de_console("Коллекция. Часть 1"));
+        assert_eq!(formas_exatas("Crash Bandicoot 1"), ["crashbandicoot1", "crashbandicoot"]);
+        assert_eq!((formas_exatas("Mafia II: Расширенное издание"), formas_exatas("Arcade Classics Volume 1").len(), formas_exatas("4 in 1").len()), (vec!["mafia2".to_string()], 1, 1));
+        // O começo que se lê serve para achar a capa, mas não para dizer que é o mesmo jogo.
+        assert_eq!(candidatos_de_console("Gray Matter: Призраки подсознания"), ["Gray Matter"]);
+        assert!(candidatos_de_console("Buzz!: Сокровища нации").is_empty() && formas_exatas("Gray Matter: Призраки подсознания").is_empty());
+        assert!(formas_exatas("Шрек 2").is_empty() && formas_exatas("Family Feud - 2010 Edition").is_empty());
+        for torto in ["", " ", "/", " / ", "[", "v", " v", " -v", "Edition", "The", "+ ", " + ", "é/", "Ⅷ", "\u{200b}"] {
+            let _ = (nome_de_console(torto), exata(torto), solta(torto), formas_exatas(torto), partes_do_nome(torto), candidatos_de_console(torto));
+        }
     }
 
     /// Casar mais não pode virar casar errado: capa de outro jogo é pior que nenhuma.

@@ -47,6 +47,8 @@ mod stats_vtable {
 
 /// `ISteamUtils`, so pra confirmar que o processo pegou o AppID certo.
 mod utils_vtable {
+    /// O pais da conta, em duas letras: ha contrato que so vale em alguns.
+    pub const GET_IP_COUNTRY: usize = 4;
     pub const GET_APP_ID: usize = 9;
 }
 /// Le um ponteiro de funcao da vtable de um objeto no estilo COM.
@@ -379,8 +381,36 @@ impl Drop for SteamClient {
 /// `IClientEngine`, a interface INTERNA do cliente. O AppManager e o 43 (achado por
 /// RTTI: `.?AVIClientAppManagerMap@@`).
 mod engine_vtable {
+    pub const GET_ICLIENT_REMOTE_STORAGE: usize = 24;
     pub const GET_ICLIENT_APP_MANAGER: usize = 43;
+    pub const GET_ICLIENT_CONFIG_STORE: usize = 44;
 }
+
+/// `IClientConfigStore`: onde a Steam guarda, por conta, a versao de cada contrato aceito
+/// (`Software\\Valve\\Steam\\Apps\\<jogo>\\<contrato>`). Lido no codigo da tela dela em 27/12/2026.
+mod config_store_vtable {
+    pub const GET_INT: (&str, usize) = ("GetInt", 2);
+    pub const SET_INT: (&str, usize) = ("SetInt", 10);
+    /// `EConfigStore`: o da conta neste PC (`localconfig.vdf`).
+    pub const USER_LOCAL: u32 = 3;
+}
+
+/// `IClientRemoteStorage`: os saves na nuvem.
+mod remote_storage_vtable {
+    pub const ENABLED_FOR_ACCOUNT: (&str, usize) = ("IsCloudEnabledForAccount", 23);
+    pub const ENABLED_FOR_APP: (&str, usize) = ("IsCloudEnabledForApp", 24);
+    pub const GET_SYNC_STATE: (&str, usize) = ("GetRemoteStorageSyncState", 73);
+    pub const SYNCHRONIZE_APP: (&str, usize) = ("SynchronizeApp", 78);
+    pub const IS_SYNC_IN_PROGRESS: (&str, usize) = ("IsAppSyncInProgress", 79);
+    /// `ERemoteStorageSyncDirection`: trazer da nuvem.
+    pub const DOWN: u32 = 1;
+    /// "AC Launch": a sincronizacao de quem vai abrir o jogo.
+    pub const BEFORE_LAUNCH: u64 = 2;
+    /// O save daqui e o da nuvem mudaram os dois: so a pessoa sabe qual vale.
+    pub const CONFLICT: u32 = 7;
+}
+/// Quanto esperar o save chegar antes de deixar a Steam decidir pela tela dela.
+const CLOUD_WAIT: std::time::Duration = std::time::Duration::from_secs(45);
 
 /// `IClientAppManager`, o que a propria Steam usa quando voce clica "Instalar".
 ///
@@ -475,6 +505,8 @@ enum AppOutput {
         downloading_app_id: u32,
         downloads_enabled: bool,
     },
+    /// Resposta de `eula` e `eula-accept`: a versao aceita de cada contrato, na ordem pedida (-1: nenhuma).
+    Eula { app_id: u32, country: String, accepted: Vec<i32> },
     /// Uma amostra do modo `watch`.
     Tick {
         at: u64,
@@ -489,6 +521,19 @@ fn print_app(output: &AppOutput) {
     use std::io::Write;
     println!("{}", serde_json::to_string(output).unwrap_or_default());
     let _ = std::io::stdout().flush();
+}
+
+/// O lugar de um contrato na loja de configuracoes da Steam. So letra, numero e `_`: o nome vem da
+/// ficha do jogo, e uma barra nele apontaria para outra configuracao.
+fn eula_key(app_id: u32, id: &str) -> Result<CString, String> {
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') { return Err(format!("contrato invalido: {id}")); }
+    CString::new(format!("Software\\Valve\\Steam\\Apps\\{app_id}\\{id}")).map_err(|e| e.to_string())
+}
+
+/// `<contrato> <versao>`, aos pares.
+fn accepted_list(args: &[String]) -> Result<Vec<(String, i32)>, String> {
+    if args.is_empty() || args.len() % 2 != 0 { return Err("diga o contrato e a versao".into()); }
+    args.chunks(2).map(|p| Ok((p[0].clone(), p[1].parse::<i32>().ok().filter(|v| *v >= 0).ok_or("versao invalida")?))).collect()
 }
 
 fn now_ms() -> u64 {
@@ -574,6 +619,7 @@ fn locate(wanted: (&str, usize), name_at: impl Fn(usize) -> Option<String>) -> O
 /// `SteamClientLaunch=1` e obrigatorio: sem ele o processo tenta virar servidor de
 /// IPC e o `ConnectToGlobalUser` devolve um handle morto.
 struct SteamAppManager {
+    engine: *mut c_void,
     module: Module,
     manager: *mut c_void,
     client: *mut c_void,
@@ -650,7 +696,7 @@ impl SteamAppManager {
         let Some(image) = Module::of(module as *mut c_void) else {
             return Err("a steamclient64.dll nao tem o formato esperado".into());
         };
-        let mut this = Self { module: image, manager: std::ptr::null_mut(), client, pipe, user };
+        let mut this = Self { engine: std::ptr::null_mut(), module: image, manager: std::ptr::null_mut(), client, pipe, user };
 
         // A PROVA de que conectou na Steam de verdade.
         let get_user: unsafe extern "C" fn(*mut c_void, i32, i32, *const c_char) -> *mut c_void =
@@ -679,7 +725,82 @@ impl SteamAppManager {
             return Err("nao consegui abrir o IClientAppManager".into());
         }
         this.manager = manager;
+        this.engine = engine;
         Ok(this)
+    }
+
+    /// Outra interface interna. Os metodos dela tambem so sao chamados com o nome conferido.
+    unsafe fn interface(&self, index: usize, name: &str) -> Result<*mut c_void, String> {
+        let get: unsafe extern "C" fn(*mut c_void, i32, i32, *const c_char) -> *mut c_void =
+            std::mem::transmute(vtable_fn(self.engine, index));
+        let version = CString::new(name).unwrap();
+        let object = get(self.engine, self.user, self.pipe, version.as_ptr());
+        if object.is_null() { return Err(format!("nao consegui abrir o {name}")); }
+        Ok(object)
+    }
+
+    unsafe fn method_of(&self, object: *mut c_void, wanted: (&str, usize)) -> Result<*const c_void, String> {
+        locate(wanted, |i| method_name(self.module, object, i))
+            .map(|i| vtable_fn(object, i))
+            .ok_or_else(|| format!("esta versao da Steam nao tem mais {}", wanted.0))
+    }
+
+    unsafe fn country(&self) -> String {
+        let get_utils: unsafe extern "C" fn(*mut c_void, i32, *const c_char) -> *mut c_void =
+            std::mem::transmute(vtable_fn(self.client, client_vtable::GET_ISTEAM_UTILS));
+        let utils = get_utils(self.client, self.pipe, c"SteamUtils005".as_ptr());
+        if utils.is_null() { return String::new(); }
+        let country: unsafe extern "C" fn(*mut c_void) -> *const c_char =
+            std::mem::transmute(vtable_fn(utils, utils_vtable::GET_IP_COUNTRY));
+        let text = country(utils);
+        if text.is_null() { return String::new(); }
+        std::ffi::CStr::from_ptr(text).to_string_lossy().chars().filter(char::is_ascii_alphabetic).take(2).collect()
+    }
+
+    /// A versao aceita de cada contrato deste jogo; -1 no que nunca foi aceito.
+    unsafe fn eulas(&self, app_id: u32, ids: &[String]) -> Result<Vec<i32>, String> {
+        let store = self.interface(engine_vtable::GET_ICLIENT_CONFIG_STORE, "IClientConfigStore")?;
+        let get_int: unsafe extern "C" fn(*mut c_void, u32, *const c_char, i32) -> i32 =
+            std::mem::transmute(self.method_of(store, config_store_vtable::GET_INT)?);
+        ids.iter().map(|id| Ok(get_int(store, config_store_vtable::USER_LOCAL, eula_key(app_id, id)?.as_ptr(), -1))).collect()
+    }
+
+    /// Anota os contratos que a PESSOA aceitou, com a mesma chamada do botao da Steam, e le de volta.
+    unsafe fn accept_eulas(&self, app_id: u32, list: &[(String, i32)]) -> Result<Vec<i32>, String> {
+        let store = self.interface(engine_vtable::GET_ICLIENT_CONFIG_STORE, "IClientConfigStore")?;
+        let set_int: unsafe extern "C" fn(*mut c_void, u32, *const c_char, i32) -> bool =
+            std::mem::transmute(self.method_of(store, config_store_vtable::SET_INT)?);
+        for (id, version) in list { set_int(store, config_store_vtable::USER_LOCAL, eula_key(app_id, id)?.as_ptr(), *version); }
+        let ids: Vec<String> = list.iter().map(|(id, _)| id.clone()).collect();
+        let now = self.eulas(app_id, &ids)?;
+        if now.iter().zip(list).any(|(have, (_, want))| have < want) { return Err("a Steam nao guardou o aceite".into()); }
+        Ok(now)
+    }
+
+    /// O SAVE DA NUVEM VEM ANTES DO JOGO. Quem abre pela tela da Steam passa por isto; o pedido direto
+    /// nao passava, e o jogo abria com o save velho deste PC (visto no `cloud_log.txt` em 27/12/2026).
+    /// Conflito, ou demora demais: erro, e o pedido vai pela tela dela, que pergunta.
+    unsafe fn bring_cloud_save(&self, app_id: u32) -> Result<(), String> {
+        let cloud = self.interface(engine_vtable::GET_ICLIENT_REMOTE_STORAGE, "IClientRemoteStorage")?;
+        let for_account: unsafe extern "C" fn(*mut c_void) -> bool =
+            std::mem::transmute(self.method_of(cloud, remote_storage_vtable::ENABLED_FOR_ACCOUNT)?);
+        let for_app: unsafe extern "C" fn(*mut c_void, u32) -> bool =
+            std::mem::transmute(self.method_of(cloud, remote_storage_vtable::ENABLED_FOR_APP)?);
+        if !for_account(cloud) || !for_app(cloud, app_id) { return Ok(()); }
+        let synchronize: unsafe extern "C" fn(*mut c_void, u32, u32, u64) -> bool =
+            std::mem::transmute(self.method_of(cloud, remote_storage_vtable::SYNCHRONIZE_APP)?);
+        let in_progress: unsafe extern "C" fn(*mut c_void, u32) -> bool =
+            std::mem::transmute(self.method_of(cloud, remote_storage_vtable::IS_SYNC_IN_PROGRESS)?);
+        let state: unsafe extern "C" fn(*mut c_void, u32) -> u32 =
+            std::mem::transmute(self.method_of(cloud, remote_storage_vtable::GET_SYNC_STATE)?);
+        synchronize(cloud, app_id, remote_storage_vtable::DOWN, remote_storage_vtable::BEFORE_LAUNCH);
+        let start = std::time::Instant::now();
+        while in_progress(cloud, app_id) {
+            if start.elapsed() > CLOUD_WAIT { return Err("o save da nuvem demorou demais".into()); }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        if state(cloud, app_id) == remote_storage_vtable::CONFLICT { return Err("o save da nuvem esta em conflito".into()); }
+        Ok(())
     }
 
     /// A funcao com este nome, ou o erro que diz que a Steam mudou. Nada e chamado pelo
@@ -710,6 +831,7 @@ impl SteamAppManager {
         let launch: unsafe extern "C" fn(*mut c_void, *const u64, u32, u32, *const c_char) -> u64 =
             std::mem::transmute(self.method(app_manager_vtable::LAUNCH_APP)?);
         let args = CString::new(args).map_err(|_| "parametros invalidos".to_string())?;
+        self.bring_cloud_save(app_id)?;
         let game = app_id as u64;
         launch(self.manager, &game, option, LAUNCH_FROM_LIBRARY, args.as_ptr());
         Ok(0)
@@ -909,7 +1031,7 @@ fn main() {
 
     // Instalar, desinstalar e o progresso usam uma conexao PROPRIA (IClientAppManager)
     // e precisam funcionar para jogo que ainda nem esta instalado.
-    if matches!(command.as_str(), "install" | "uninstall" | "launch" | "pause" | "resume" | "cancel" | "state" | "progress" | "watch-install") {
+    if matches!(command.as_str(), "install" | "uninstall" | "launch" | "pause" | "resume" | "cancel" | "state" | "progress" | "watch-install" | "eula" | "eula-accept") {
         let manager = match unsafe { SteamAppManager::connect(&steam_path, app_id) } {
             Ok(manager) => manager,
             Err(message) => fail(message),
@@ -917,6 +1039,18 @@ fn main() {
         if command == "watch-install" {
             let interval = args.get(3).and_then(|v| v.parse::<u64>().ok()).unwrap_or(1000).clamp(250, 10_000);
             unsafe { watch(&manager, app_id, interval) };
+            return;
+        }
+        if command.starts_with("eula") {
+            let list = &args[3..];
+            let answer = unsafe {
+                if command == "eula" { manager.eulas(app_id, list) }
+                else { accepted_list(list).and_then(|list| manager.accept_eulas(app_id, &list)) }
+            };
+            match answer {
+                Ok(accepted) => print_app(&AppOutput::Eula { app_id, country: unsafe { manager.country() }, accepted }),
+                Err(message) => { drop(manager); fail(message) }
+            }
             return;
         }
         let result = unsafe {
@@ -1014,6 +1148,15 @@ mod tests {
     /// `lea reg, [rip+x]` para um texto que esta `ahead` bytes depois do fim da instrucao.
     fn lea(rex: u8, modrm: u8, ahead: i32) -> Vec<u8> {
         [&[rex, 0x8D, modrm][..], &ahead.to_le_bytes()].concat()
+    }
+
+    #[test]
+    fn o_contrato_so_aponta_para_o_lugar_dele() {
+        assert_eq!(eula_key(391540, "391540_eula_0").unwrap().to_str().unwrap(), r"Software\Valve\Steam\Apps\391540\391540_eula_0");
+        for ruim in ["", r"..\outro", "a b", "x/y"] { assert!(eula_key(1, ruim).is_err(), "{ruim}"); }
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(accepted_list(&a(&["a_eula_0", "0", "a_eula_1", "3"])).unwrap(), [("a_eula_0".to_string(), 0), ("a_eula_1".to_string(), 3)]);
+        for ruim in [&[][..], &["a"], &["a", "x"], &["a", "-1"]] { assert!(accepted_list(&a(ruim)).is_err()); }
     }
 
     #[test]

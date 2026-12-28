@@ -12,6 +12,9 @@
 #pragma once
 #include <dxgi1_2.h>
 #include <d3d11.h>
+#include <intrin.h>
+#include "bare.h"
+#include "swap_table.h"
 
 static bool virtual_wanted();
 using SwapSetFn = HRESULT (STDMETHODCALLTYPE*)(IDXGISwapChain*, BOOL, IDXGIOutput*);
@@ -24,6 +27,8 @@ static SwapTargetFn swap_target; static SwapFullDescFn swap_full_desc;
 using SwapPresentFn = HRESULT (STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
 using SwapPresent1Fn = HRESULT (STDMETHODCALLTYPE*)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
 static SwapPresentFn swap_present; static SwapPresent1Fn swap_present1;
+using SwapBufferFn = HRESULT (STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, REFIID, void**);
+static SwapBufferFn swap_buffer;
 // The game is in the real exclusive mode right now: the dashboard waits before covering it.
 static std::atomic<bool> really_exclusive{false};
 // It asked for fullscreen, whoever answered.
@@ -59,7 +64,42 @@ static bool cover(HWND window, IDXGIOutput* target, bool above) {
     return SetWindowPos(window, HWND_TOP, to.left, to.top, to.right - to.left, to.bottom - to.top,
         SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOOWNERZORDER | (above ? 0 : SWP_NOZORDER)) != 0;
 }
+/* OUR `Present` IS IN THE GAME'S SWAP CHAIN, NOT IN THE CLASS'S TABLE. Steam's overlay reads that table
+ * every time a swap chain is made. Finding a stranger there it sets its only "original" to zero and starts
+ * to hook the stranger; a frame that goes out meanwhile jumps to zero (Hades and Sekiro died on the first
+ * frame, 28/12/2026: read in the dump and in the overlay's own code). An object gets a copy of the table,
+ * with ours in it, after whoever made it has it in hand; new ones are born with the untouched table. */
+static constexpr int TABLE_BEFORE = 4, TABLE_SPAN = 256, TABLE_METHODS = 41, PRESENT = 8, PRESENT1 = 22;
+static void* own_store[TABLE_BEFORE + TABLE_SPAN];
+static void** const own_table = own_store + TABLE_BEFORE;
+static void** class_table = nullptr;
+static std::atomic<unsigned> adopted{0};
+static HMODULE module_of(const void* address) {
+    HMODULE module{};
+    return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCWSTR>(address), &module) ? module : nullptr;
+}
+// The system and the overlays touch a swap chain before its owner sees it: too early.
+static bool not_the_owner(const void* caller) {
+    auto module = module_of(caller);
+    if (!module) return false;
+    if (module == system_dxgi()) return true;
+    for (auto name : {L"d3d11.dll", L"d3d12.dll", L"D3D12Core.dll", L"d3d10.dll", L"d3d10_1.dll", L"d3d10core.dll", L"d3d11on12.dll"})
+        if (module == GetModuleHandleW(name)) return true;
+#ifndef OVERLAY_IS_THE_GAME // the test has everything in one module
+    for (auto slot : {PRESENT, PRESENT1}) if (module == module_of(follow(class_table[slot]))) return true;
+#endif
+    return false;
+}
+static void adopt(IDXGISwapChain* swap, const void* caller) {
+    if (!class_table || *reinterpret_cast<void***>(swap) != class_table || (caller && not_the_owner(caller))) return;
+    if (InterlockedCompareExchangePointer(reinterpret_cast<void**>(swap), own_table, class_table) == class_table) ++adopted;
+}
+static HRESULT STDMETHODCALLTYPE quiet_swap_buffer(IDXGISwapChain* swap, UINT index, REFIID iid, void** out) {
+    adopt(swap, _ReturnAddress());
+    return swap_buffer(swap, index, iid, out);
+}
 static HRESULT STDMETHODCALLTYPE quiet_swap_set(IDXGISwapChain* swap, BOOL full, IDXGIOutput* target) {
+    adopt(swap, _ReturnAddress());
     auto v = virtual_of(swap); auto window = swap_window(swap);
     if (full) asked_fullscreen.store(true);
     if (full && virtual_wanted() && window) {
@@ -121,13 +161,39 @@ static void before_present(IDXGISwapChain* swap, UINT flags) {
     if (asked_now) leave_exclusive(swap);
     else if (((asked() & 4) || just_arrived()) && early.load() < 2 && leave_exclusive(swap)) ++early;
 }
+/* THE OVERLAY THAT CAME BACK FOR MORE (only while `find_running` shows it). Steam's (inside the game even when it is turned off) looks at
+ * the table again on every swap chain. Finding our function there, it hooks that too, and keeps one
+ * single "original" for both: DXGI's `Present` leads to it, it leads to us, we lead to DXGI's, and
+ * round again until the stack ends. Games opened by the dashboard died seconds in (Hollow Knight,
+ * Resident Evil 2). The second time round within one frame leaves by the bare entry. */
+static SwapPresentFn bare_present; static SwapPresent1Fn bare_present1;
+template<typename T, typename Call> static HRESULT one_lap(IDXGISwapChain* swap, UINT flags, T mine, T next, T bare, Call call) {
+    static thread_local IDXGISwapChain* inside = nullptr;
+    static std::atomic<bool> loops{false};
+    if (inside == swap) { loops.store(true); return call(bare); }
+    auto outer = inside; inside = swap;
+    before_present(swap, flags);
+    // The one that hooked both has already run for this frame: once is enough.
+    bool ran = loops.load() && follow(reinterpret_cast<const void*>(mine)) == follow(reinterpret_cast<const void*>(next));
+    auto result = call(ran ? bare : next);
+    inside = outer;
+    return result;
+}
+// What the class has now: an overlay may have put its own there since.
+template<typename T> static T class_method(int slot, T mine, T system) {
+    auto now = reinterpret_cast<T>(class_table[slot]);
+    return now == mine ? system : now;
+}
 static HRESULT STDMETHODCALLTYPE quiet_present(IDXGISwapChain* swap, UINT interval, UINT flags) {
-    before_present(swap, flags); return swap_present(swap, interval, flags);
+    adopt(swap, nullptr);
+    return one_lap<SwapPresentFn>(swap, flags, quiet_present, class_method<SwapPresentFn>(PRESENT, quiet_present, swap_present), bare_present, [&](SwapPresentFn f) { return f(swap, interval, flags); });
 }
 static HRESULT STDMETHODCALLTYPE quiet_present1(IDXGISwapChain1* swap, UINT interval, UINT flags, const DXGI_PRESENT_PARAMETERS* parameters) {
-    before_present(swap, flags); return swap_present1(swap, interval, flags, parameters);
+    adopt(swap, nullptr);
+    return one_lap<SwapPresent1Fn>(swap, flags, quiet_present1, class_method<SwapPresent1Fn>(PRESENT1, quiet_present1, swap_present1), bare_present1, [&](SwapPresent1Fn f) { return f(swap, interval, flags, parameters); });
 }
 static HRESULT STDMETHODCALLTYPE quiet_swap_get(IDXGISwapChain* swap, BOOL* full, IDXGIOutput** target) {
+    adopt(swap, _ReturnAddress());
     auto result = swap_get(swap, full, target);
     if (FAILED(result) || !virtual_of(swap).on) return result;
     if (full) *full = TRUE;
@@ -135,6 +201,7 @@ static HRESULT STDMETHODCALLTYPE quiet_swap_get(IDXGISwapChain* swap, BOOL* full
     return result;
 }
 static HRESULT STDMETHODCALLTYPE quiet_swap_desc(IDXGISwapChain* swap, DXGI_SWAP_CHAIN_DESC* desc) {
+    adopt(swap, _ReturnAddress());
     auto result = swap_desc(swap, desc);
     if (SUCCEEDED(result) && desc && virtual_of(swap).on) desc->Windowed = FALSE;
     return result;
@@ -149,55 +216,79 @@ static HRESULT STDMETHODCALLTYPE quiet_swap_target(IDXGISwapChain* swap, const D
     return virtual_of(swap).on ? S_OK : swap_target(swap, mode);
 }
 // EVERY OVERLAY WANTS `Present`. Some write their jump over its first bytes again whenever a swap
-// chain is created, and a jump of ours there is simply gone (seen on this PC). Its place in the
-// class's table is nobody's: whatever they do to the code still runs, after ours.
-template<typename T> static bool quiet_slot(void** slot, T replacement, T* original) {
+// chain is created, and a jump of ours there is simply gone (seen on this PC). A table is nobody's:
+// whatever they do to the code still runs, after ours.
+static bool change_slot(void** slot, void* from, void* to) {
     DWORD before = 0;
-    if (!pin(slot) || !VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &before)) return false;
-    *original = reinterpret_cast<T>(*slot);
-    InterlockedExchangePointer(slot, reinterpret_cast<void*>(replacement));
+    if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &before)) return false;
+    bool done = InterlockedCompareExchangePointer(slot, to, from) == from;
     DWORD ignored = 0; VirtualProtect(slot, sizeof(void*), before, &ignored);
-    return true;
+    return done;
 }
-// The methods are found through a swap chain of our own, on the software device and with no window
-// (one made before the game's would settle the process's DPI awareness for it); it shares its
-// table with the ones games make (checked, 32 and 64 bits). Only code of the system's DXGI is
-// ever hooked (never another overlay's).
+static void show_in_class(bool on) {
+    auto mine = reinterpret_cast<void*>(&quiet_present), mine1 = reinterpret_cast<void*>(&quiet_present1);
+    auto system = reinterpret_cast<void*>(swap_present), system1 = reinterpret_cast<void*>(swap_present1);
+    if (system) change_slot(&class_table[PRESENT], on ? system : mine, on ? mine : system);
+    if (system1) change_slot(&class_table[PRESENT1], on ? system1 : mine1, on ? mine1 : system1);
+}
+/* A SWAP CHAIN OLDER THAN US says nothing but `Present`: ours goes into the class's table for the one frame
+ * that brings it. Only when the game is well past its start, or somebody is waiting for the menu. */
+static void find_running(ULONGLONG process_age, bool waiting) {
+    static ULONGLONG next = 0, last = 0; static unsigned tries = 0;
+    if (!class_table) return;
+    // An overlay that writes in the class's table after us is still heard.
+    for (int i = 0; i < TABLE_METHODS; ++i) if (i != PRESENT && i != PRESENT1) own_table[i] = class_table[i];
+    if (adopted.load()) return;
+    auto now = GetTickCount64();
+    if (!next) next = now + (process_age > 8000 ? 0 : 3000);
+    if (now < next && !(waiting && now - last >= 1000)) return;
+    show_in_class(true);
+    for (int i = 0; i < 20 && !adopted.load(); ++i) Sleep(2);
+    show_in_class(false);
+    last = GetTickCount64();
+    next = last + (++tries < 10 ? 5000 : 30000);
+}
+// The methods are found in the class's table, at the place the helper read (see `swap_table.h`); the
+// class is the one of every swap chain games make (checked, 32 and 64 bits). Only code of the system's
+// DXGI is ever hooked (never another overlay's), and nothing is created inside the game.
 static bool swap_done = false;
+static const SwapTable* known_table = nullptr;
 static void swap_hooks() {
-    if (swap_done || !GetModuleHandleW(L"dxgi.dll")) return;
+    if (swap_done || !known_table || !known_table->ready) return;
+    auto module = system_dxgi();
+    if (!module) return;
     swap_done = true;
-    wchar_t system[MAX_PATH]{}, path[MAX_PATH]{}; GetSystemDirectoryW(system, MAX_PATH);
-    auto module = LoadLibraryW((std::wstring(system) + L"\\d3d11.dll").c_str());
-    auto create = module ? reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(module, "D3D11CreateDevice")) : nullptr;
-    ID3D11Device* device = nullptr; IDXGIDevice* dxgi = nullptr; IDXGIAdapter* adapter = nullptr; IDXGIFactory2* factory = nullptr; IDXGISwapChain1* swap = nullptr;
-    if (!create || FAILED(create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, nullptr))) return;
-    DXGI_SWAP_CHAIN_DESC1 desc{}; desc.Width = desc.Height = 8; desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM; desc.SampleDesc.Count = 1;
-    desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; desc.BufferCount = 2; desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
-    if (SUCCEEDED(device->QueryInterface(&dxgi)) && SUCCEEDED(dxgi->GetAdapter(&adapter)) && SUCCEEDED(adapter->GetParent(IID_PPV_ARGS(&factory)))
-        && SUCCEEDED(factory->CreateSwapChainForComposition(device, &desc, nullptr, &swap)) && swap) {
-        auto ours = [&](void* address) {
-            HMODULE owner{};
-            if (!pin(address) || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(address), &owner)
-                || !GetModuleFileNameW(owner, path, MAX_PATH)) return false;
-            // In a 32-bit process the path comes back as System32 or as SysWOW64.
-            wchar_t wow[MAX_PATH]{}; GetSystemWow64DirectoryW(wow, MAX_PATH);
-            return _wcsicmp(path, (std::wstring(system) + L"\\dxgi.dll").c_str()) == 0 || (wow[0] && _wcsicmp(path, (std::wstring(wow) + L"\\dxgi.dll").c_str()) == 0);
-        };
-        auto table = *reinterpret_cast<void***>(swap);
-        if (ours(table[10]) && ours(table[11]) && ours(table[12]) && ours(table[14])
-            && quiet_hook<SwapDescFn>(table[12], quiet_swap_desc, &swap_desc) && quiet_hook<SwapGetFn>(table[11], quiet_swap_get, &swap_get)
-            && quiet_hook<SwapTargetFn>(table[14], quiet_swap_target, &swap_target)) {
-            if (ours(table[19])) quiet_hook<SwapFullDescFn>(table[19], quiet_swap_full_desc, &swap_full_desc);
-            quiet_hook<SwapSetFn>(table[10], quiet_swap_set, &swap_set);
-            // Last: they need the others.
-            if (swap_set) {
-                quiet_slot<SwapPresentFn>(&table[8], quiet_present, &swap_present);
-                quiet_slot<SwapPresent1Fn>(&table[22], quiet_present1, &swap_present1);
+    auto image = image_of(module);
+    if (image->FileHeader.TimeDateStamp != known_table->stamp || image->OptionalHeader.SizeOfImage != known_table->size || !pin(module)) return;
+    auto table = reinterpret_cast<void**>(reinterpret_cast<BYTE*>(module) + known_table->place);
+    auto ours = [&](void* address) { return address && module_of(address) == module; };
+    if (ours(table[10]) && ours(table[11]) && ours(table[12]) && ours(table[14])
+        && quiet_hook<SwapDescFn>(table[12], quiet_swap_desc, &swap_desc) && quiet_hook<SwapGetFn>(table[11], quiet_swap_get, &swap_get)
+        && quiet_hook<SwapTargetFn>(table[14], quiet_swap_target, &swap_target)) {
+        if (ours(table[19])) quiet_hook<SwapFullDescFn>(table[19], quiet_swap_full_desc, &swap_full_desc);
+        quiet_hook<SwapSetFn>(table[10], quiet_swap_set, &swap_set);
+        // Last: they need the others.
+        // And never without the way out (see `one_lap`).
+        MEMORY_BASIC_INFORMATION area{};
+        auto first = table - TABLE_BEFORE;
+        if (swap_set && VirtualQuery(table, &area, sizeof(area)) && static_cast<void*>(first) >= area.BaseAddress) {
+            // The class has private methods past the public ones, and what names it is just before.
+            auto until = reinterpret_cast<void**>(static_cast<BYTE*>(area.BaseAddress) + area.RegionSize);
+            for (int i = 0; i < TABLE_BEFORE + TABLE_SPAN && first + i < until; ++i) own_store[i] = first[i];
+            auto place = [&](int slot, auto replacement, auto* original, auto* bare) {
+                using T = decltype(replacement);
+                if (!ours(table[slot]) || (*bare = reinterpret_cast<T>(bare_entry(table[slot]))) == nullptr) return false;
+                *original = reinterpret_cast<T>(table[slot]);
+                own_table[slot] = reinterpret_cast<void*>(replacement);
+                return true;
+            };
+            bool one = place(PRESENT, &quiet_present, &swap_present, &bare_present);
+            bool two = place(PRESENT1, &quiet_present1, &swap_present1, &bare_present1);
+            if (one || two) {
+                MemoryBarrier();
+                class_table = table;
+                if (ours(table[9])) quiet_hook<SwapBufferFn>(table[9], quiet_swap_buffer, &swap_buffer);
             }
         }
-        swap->Release();
     }
-    if (factory) factory->Release(); if (adapter) adapter->Release(); if (dxgi) dxgi->Release();
-    device->Release();
 }

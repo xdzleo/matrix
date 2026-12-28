@@ -5771,7 +5771,7 @@ mod testes_download_e_instalacao {
 
     /// O instalador que continuou com a Tungsten fechada: na abertura seguinte a linha volta
     /// como "instalando" (e o A não abre outro), e quando ele sai, o código de saída dele
-    /// fecha a conta: o jogo entra na biblioteca. O "instalador" aqui é o `ping` do Windows,
+    /// fecha a conta: o jogo entra na biblioteca. O "instalador" aqui é o `cmd` do Windows,
     /// copiado como `setup.exe`: um programa que roda uns segundos e sai com 0.
     #[test]
     fn instalador_que_continuou_rodando_volta_para_a_tela() {
@@ -5783,7 +5783,7 @@ mod testes_download_e_instalacao {
         std::fs::create_dir_all(&destino).unwrap();
         let setup = repack.join("setup.exe");
         let sistema = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-        std::fs::copy(sistema.join("System32").join("PING.EXE"), &setup).unwrap();
+        std::fs::copy(sistema.join("System32").join("cmd.exe"), &setup).unwrap();
         let exe = destino.join("Jogo.exe");
         std::fs::write(&exe, [b"MZ".as_slice(), &[7u8; 1024 * 1024]].concat()).unwrap();
         std::fs::write(repack.join("vitrine.jogo"), format!("titulo=Jogo\nuri=\nalvo={}\nestado=instalar\n{TENTOU}\n", setup.display()))
@@ -5800,7 +5800,7 @@ mod testes_download_e_instalacao {
         .unwrap();
         use std::os::windows::process::CommandExt;
         let mut rodando = std::process::Command::new(&setup)
-            .args(["-n", "6", "127.0.0.1"])
+            .raw_arg("/d /c ping -n 6 127.0.0.1 >nul & exit 0")
             .stdout(std::process::Stdio::null())
             .creation_flags(0x0800_0000)
             .spawn()

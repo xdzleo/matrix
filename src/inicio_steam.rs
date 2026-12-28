@@ -33,17 +33,17 @@ const RESUMO: usize = 20;
 const MAIOR: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, PartialEq)]
-enum Valor { Texto(String), Numero(u64), Grupo(Vec<(String, Valor)>) }
+pub(crate) enum Valor { Texto(String), Numero(u64), Grupo(Vec<(String, Valor)>) }
 
 impl Valor {
     /// A Steam não liga para maiúsculas nas chaves ("BetaKey", "betakey").
-    fn em(&self, chave: &str) -> Option<&Valor> {
+    pub(crate) fn em(&self, chave: &str) -> Option<&Valor> {
         match self { Valor::Grupo(g) => g.iter().find(|(k, _)| k.eq_ignore_ascii_case(chave)).map(|(_, v)| v), _ => None }
     }
     fn texto(&self) -> String {
         match self { Valor::Texto(t) => t.trim().to_string(), Valor::Numero(n) => n.to_string(), Valor::Grupo(_) => String::new() }
     }
-    fn dito(&self, chave: &str) -> String { self.em(chave).map(Valor::texto).unwrap_or_default() }
+    pub(crate) fn dito(&self, chave: &str) -> String { self.em(chave).map(Valor::texto).unwrap_or_default() }
 }
 
 fn u32_em(d: &[u8], p: usize) -> Option<u32> { Some(u32::from_le_bytes(d.get(p..p.checked_add(4)?)?.try_into().ok()?)) }
@@ -100,7 +100,7 @@ fn no_arquivo(arquivo: &Path, appid: u32) -> Option<Valor> {
     grupo(&dados, &mut 0, &chaves, 0)
 }
 
-fn ficha(steam: &Path, appid: u32) -> Option<Valor> {
+pub(crate) fn ficha(steam: &Path, appid: u32) -> Option<Valor> {
     let pasta = steam.join("appcache").join("appinfo");
     std::fs::read_dir(pasta).ok()?.flatten().map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|e| e == "vdf"))
@@ -179,6 +179,23 @@ pub fn opcoes(appid: u32, jogo: &str) -> Vec<Opcao> {
     if v.len() > 1 { v } else { Vec::new() }
 }
 
+/// O executável do jogo no disco, pelo jeito `numero` (ou o primeiro). O que está em outro PC não conta:
+/// lê-lo inteiro pela rede custa mais do que vale.
+pub fn executavel(appid: u32, numero: Option<u32>) -> Option<PathBuf> {
+    let ficha = ficha(&crate::installed::steam_root()?, appid)?;
+    let n = numero.or_else(|| filtrar(&ficha, "", |_| false).first().map(|o| o.numero))?;
+    let raiz = ficha.em("appinfo").unwrap_or(&ficha);
+    let exe = raiz.em("config")?.em("launch")?.em(&n.to_string())?.dito("executable").replace('/', "\\");
+    let pasta = crate::installed::steam_games().into_iter().find(|g| g.app_id == appid)?.install_dir;
+    if exe.is_empty() || crate::jogos_no_disco::em_outro_pc(&pasta) { return None; }
+    Some(pasta.join(exe.trim_start_matches('\\'))).filter(|p| p.is_file())
+}
+
+/// O jeito que a Steam usaria sem perguntar: o primeiro da ficha. Lê o disco.
+pub fn primeiro(appid: u32) -> u32 {
+    crate::installed::steam_root().and_then(|s| ficha(&s, appid)).and_then(|f| filtrar(&f, "", |_| false).first().map(|o| o.numero)).unwrap_or(0)
+}
+
 /* ------------------------------------------------------------------------ */
 /* A resposta guardada                                                       */
 /* ------------------------------------------------------------------------ */
@@ -223,15 +240,19 @@ pub fn resolver(alvo: &str, jogo: &str) -> Resolve {
 
 /// A Steam fechada abre e entra na conta neste tempo, ou o pedido vai pelo caminho de sempre.
 const STEAM_ABRE: Duration = Duration::from_secs(60);
-/// Depois de aceitar o pedido, ela anota o primeiro passo neste tempo.
-const ANDA: Duration = Duration::from_secs(10);
+/// Depois de aceitar o pedido, ela anota o primeiro passo neste tempo. Com folga (o save na nuvem vem
+/// antes do processo): pedir de novo cedo demais põe a pergunta dela por cima do jogo.
+const ANDA: Duration = Duration::from_secs(32);
+/// ENQUANTO ELA NÃO NOTA QUE O JOGO FECHOU (uns 10 s), o pedido é aceito e não dá em nada. Pedido outra
+/// vez pelo mesmo caminho ele abre, e com o jogo já aberto não faz nada (medido em 28/12/2026).
+const DE_NOVO: Duration = Duration::from_secs(5);
 static VEZ: AtomicU64 = AtomicU64::new(0);
 
 /// O pedido que ainda espera a Steam abrir não vale mais: a pessoa fechou ou abriu outro.
 pub fn desistir() { VEZ.fetch_add(1, Ordering::AcqRel); }
 
 /// A Steam ainda não está pronta para receber pedidos (fechada, abrindo ou sem conta).
-fn ainda_nao(erro: &str) -> bool { ["nao abriu o canal", "nao ha usuario", "nao esta logado"].iter().any(|t| erro.contains(t)) }
+pub(crate) fn ainda_nao(erro: &str) -> bool { ["nao abriu o canal", "nao ha usuario", "nao esta logado"].iter().any(|t| erro.contains(t)) }
 
 /// Pede o jogo à Steam com o jeito escolhido, sem janela dela. Volta na hora.
 pub fn abrir(appid: u32, numero: u32) {
@@ -268,8 +289,13 @@ fn pedir(appid: u32, numero: u32, vale: &dyn Fn() -> bool) -> Result<(), String>
         }
     }
     let limite = Instant::now() + ANDA;
+    let mut pedido = Instant::now();
     while Instant::now() < limite {
         if !vale() || registro.andou() { return Ok(()); }
+        if pedido.elapsed() >= DE_NOVO {
+            let _ = crate::steam_loja::ordem(&raiz, appid, &["launch", &numero, extras]);
+            pedido = Instant::now();
+        }
         std::thread::sleep(Duration::from_millis(150));
     }
     Err("a Steam aceitou o pedido e não andou".into())

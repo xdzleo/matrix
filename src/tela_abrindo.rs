@@ -28,6 +28,8 @@ const DEMORA: f32 = 15.0;
 const SOBRA: Duration = Duration::from_secs(3);
 /// Descoberta depois disto (o jogo foi minimizado), ela já não é de quem está abrindo: dá lugar à Home.
 const ATRAS: Duration = Duration::from_secs(20);
+/// O motivo de não ter aberto fica na tela este tempo, ou até a pessoa apertar um botão.
+const MOTIVO: Duration = Duration::from_secs(45);
 
 #[derive(Clone, Debug)]
 pub struct Abrindo {
@@ -47,11 +49,15 @@ pub struct Abrindo {
     pub launcher: bool,
     /// O jogo tem mais de um jeito de abrir, e a pessoa ainda não disse qual (ver `inicio_steam`).
     pub escolha: Option<Escolha>,
+    /// O contrato de uso ou o aviso da Steam que espera a pessoa (ver `quadro_abrindo`).
+    pub quadro: Option<crate::quadro_abrindo::Quadro>,
     /// Quando o jogo apareceu.
     pub abriu: Option<Instant>,
     /// Desde quando a janela do jogo está por cima.
     coberta: Option<Instant>,
     saindo: Option<Instant>,
+    /// Por que não abriu, e desde quando isso está na tela.
+    falha: Option<(Instant, String)>,
 }
 
 /// A pergunta "como você quer jogar?", na tela do jogo.
@@ -100,23 +106,51 @@ impl Escolha {
 
 impl Abrindo {
     pub fn nova(nome: String, appid: u32, capa: i32) -> Self {
-        Self { nome, appid, capa, desde: Instant::now(), dispensada: false, confirmada: false, na_loja: false, launcher: false, escolha: None, abriu: None, coberta: None, saindo: None }
+        Self { nome, appid, capa, desde: Instant::now(), dispensada: false, confirmada: false, na_loja: false, launcher: false, escolha: None, quadro: None, abriu: None, coberta: None, saindo: None, falha: None }
     }
     /// Não abriu: a tela some de uma vez, mas esmaecendo, e a mensagem fica no menu de trás.
     pub fn sair(&mut self) { self.saindo.get_or_insert_with(Instant::now); }
+    /* NÃO ABRIU, E O MOTIVO FICA AQUI. Ele só ia para o recado do menu, que a tela inicial do PS5 não
+     * mostra: faltando o arquivo de um emulador, o Jogar parecia não fazer nada (visto em 27/12/2026). */
+    pub fn falhou(&mut self, motivo: &str) {
+        if self.abriu.is_some() || motivo.trim().is_empty() { self.sair(); return; }
+        self.escolha = None;
+        self.quadro = None;
+        self.dispensada = false;
+        self.falha = Some((Instant::now(), motivo.trim().to_string()));
+    }
+    /// Ele tinha dado sinal de vida e não abriu (a janela de carregar apareceu, e o Windows recusou o jogo):
+    /// a tela volta a ser de quem está abrindo.
+    pub fn voltar(&mut self) { (self.abriu, self.coberta, self.saindo, self.falha, self.dispensada) = (None, None, None, None, false); }
+    pub fn com_motivo(&self) -> bool { self.falha.is_some() }
+    pub fn motivo(&self) -> Option<&str> { self.falha.as_ref().map(|f| f.1.as_str()) }
+    /// Há quantos segundos ela está indo embora.
+    fn partindo(&self) -> Option<f32> {
+        let do_motivo = self.falha.as_ref().and_then(|(t, _)| t.elapsed().checked_sub(MOTIVO));
+        self.saindo.map(|t| t.elapsed()).or(do_motivo).map(|d| d.as_secs_f32())
+    }
     /// O jogo está na frente. Ela fica pronta atrás dele, inteira, mesmo que ainda estivesse entrando.
     pub fn cobrir(&mut self) { self.coberta.get_or_insert_with(Instant::now); }
     /// Não há mais o que mostrar. `a_vista`: a janela do Tungsten é a da frente.
     pub fn acabou(&self, voltando: bool, a_vista: bool) -> bool {
-        if let Some(t) = self.saindo { return t.elapsed().as_secs_f32() >= SAIDA; }
-        if self.escolha.is_some() { return false; }
+        if let Some(t) = self.partindo() { return t >= SAIDA; }
+        if self.falha.is_some() { return false; }
+        if self.perguntando() { return false; }
         if let Some(t) = self.coberta { return a_vista && t.elapsed() >= ATRAS; }
         !voltando && self.abriu.is_some_and(|t| t.elapsed() > SOBRA)
     }
     /// De quanto em quanto tempo um quadro novo: cheio na entrada e na saída, e depois só o bastante
     /// para a espera andar. O jogo está carregando, e a placa é dele.
     pub fn ritmo(&self) -> Duration {
-        Duration::from_millis(if self.saindo.is_some() || self.desde.elapsed().as_secs_f32() < ASSENTA + 0.3 || self.escolha.as_ref().is_some_and(Escolha::anda) { 16 } else { 66 })
+        Duration::from_millis(if self.partindo().is_some() || self.desde.elapsed().as_secs_f32() < ASSENTA + 0.3 || self.escolha.as_ref().is_some_and(Escolha::anda) || self.quadro.as_ref().is_some_and(|q| q.anda()) { 16 } else { 66 })
+    }
+    /// Há uma pergunta para a pessoa: o jogo ainda não foi pedido, ou espera por ela.
+    pub fn perguntando(&self) -> bool { self.escolha.is_some() || self.quadro.is_some() }
+    /// Respondido o quadro: a espera começa a contar agora.
+    pub fn respondeu(&mut self) -> Option<crate::quadro_abrindo::Quadro> {
+        let q = self.quadro.take()?;
+        self.desde = Instant::now().checked_sub(Duration::from_secs_f32(ASSENTA)).unwrap_or_else(Instant::now);
+        Some(q)
     }
     /// Já escolheu: a arte fica como está e a espera começa a contar agora.
     pub fn escolheu(&mut self) -> Option<Escolha> {
@@ -126,7 +160,7 @@ impl Abrindo {
     }
     fn opacidade(&self) -> f32 {
         let entra = if self.coberta.is_some() { 1.0 } else { suave(self.desde.elapsed().as_secs_f32() / ENTRADA) };
-        entra * (1.0 - self.saindo.map_or(0.0, |t| suave(t.elapsed().as_secs_f32() / SAIDA)))
+        entra * (1.0 - self.partindo().map_or(0.0, |t| suave(t / SAIDA)))
     }
 }
 
@@ -136,7 +170,7 @@ fn assenta(t: f32) -> f32 { 1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(4) }
 
 /// `recado`: o que está sendo feito antes de abrir (o save vindo da nuvem). Vazio: só abrindo.
 pub fn desenhar(a: &Abrindo, list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, w: f32, h: f32, recado: &str) {
-    let o = if ui.motion.reduced && a.saindo.is_none() { 1.0 } else { a.opacidade() };
+    let o = if ui.motion.reduced && a.partindo().is_none() { 1.0 } else { a.opacidade() };
     if o <= 0.001 { return; }
     let t = a.desde.elapsed().as_secs_f32();
     let s = (w / 1920.0).min(h / 1080.0);
@@ -160,6 +194,8 @@ pub fn desenhar(a: &Abrindo, list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, 
         }
         if !ui.motion.reduced { list.scale_from(marca, w * 0.5, h * 0.5, 1.0 + 0.07 * (1.0 - assenta(t / ASSENTA))); }
 
+        if let Some(q) = &a.quadro { crate::quadro_abrindo::desenhar(q, list, atlas, fonts, ui, w, h, o); return; }
+
         // O pé escurece para o logotipo e a espera se lerem sobre qualquer arte.
         list.shade(0.0, h * 0.42, w, h * 0.58, [0.0, 0.0, 0.0, 0.82 * o], 0.0);
         // Com a pergunta, o logotipo sobe para cima dela.
@@ -180,6 +216,15 @@ pub fn desenhar(a: &Abrindo, list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, 
 
         if let (Some(e), Some(topo)) = (&a.escolha, topo) {
             perguntar(e, list, atlas, fonts, ui, w, h, topo, o);
+            return;
+        }
+
+        if let Some((_, motivo)) = &a.falha {
+            let f = atlas.font(fonts.sub);
+            for (n, l) in f.wrap(motivo, w * 0.66, 3).iter().enumerate() {
+                list.text(f, x, h - 150.0 * s + n as f32 * f.line_height * 1.15, l, [1.0, 0.83, 0.36, depois]);
+            }
+            list.prompt(f, ui, w - x - f.measure("BB  Voltar ao menu") - 20.0 * s, h - 118.0 * s - f.line_height * 0.5, "[B]  Voltar ao menu", [1.0, 1.0, 1.0, 0.80 * o]);
             return;
         }
 
@@ -267,6 +312,21 @@ mod tests {
         assert!((a.opacidade() - 1.0).abs() < 1e-6 && !a.acabou(false, true));
         a.sair();
         assert_eq!(a.ritmo().as_millis(), 16);
+    }
+    #[test]
+    fn o_motivo_de_nao_abrir_fica_na_tela() {
+        let mut a = Abrindo::nova("Jogo".into(), 0, -1);
+        a.desde = Instant::now() - Duration::from_secs(5);
+        a.dispensada = true;
+        a.falhou("Falta o prod.keys");
+        assert!(a.com_motivo() && !a.dispensada && !a.acabou(false, true) && a.opacidade() == 1.0);
+        a.falha.as_mut().unwrap().0 = Instant::now() - MOTIVO - Duration::from_secs(1);
+        assert!(a.acabou(false, true), "passado o tempo, sai sozinha");
+        // Com o jogo já aberto, ou sem o que dizer, é a saída de sempre.
+        let mut b = Abrindo::nova("Jogo".into(), 0, -1);
+        b.abriu = Some(Instant::now());
+        b.falhou("Outra coisa");
+        assert!(!b.com_motivo() && b.saindo.is_some());
     }
     #[test]
     fn sai_quando_nao_abre_e_nao_sobra_depois_que_abre() {

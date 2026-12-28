@@ -32,6 +32,17 @@ pub(crate) unsafe fn topmost(hwnd:HWND)->bool{GetWindowLongPtrW(hwnd,GWL_EXSTYLE
 /// quando o jogo a perdia (o menu abrindo), aparecia a tela velha do Tungsten por cima do jogo.
 pub(crate) unsafe fn logo_atras(janela:HWND)->HWND{if topmost(janela){HWND_NOTOPMOST}else{janela}}
 
+/// Tira o Tungsten do "sempre no topo" SEM COBRIR O QUE ESTÁ NA FRENTE.
+///
+/// QUEM SAI DO TOPO FICA POR CIMA DE TODAS AS JANELAS COMUNS: é regra do Windows. A janelinha
+/// "Iniciando…" da Steam fechava com o jogo já na frente, e o Tungsten, largando o topo, parava
+/// por cima dele: o jogo tinha o foco e o som, e a tela mostrava a moldura vazia (visto no Sekiro).
+pub(crate) unsafe fn sair_do_topo(minha:HWND,frente:HWND){
+    let flags=SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE;
+    let _=SetWindowPos(minha,HWND_NOTOPMOST,0,0,0,0,flags);
+    if !frente.0.is_null()&&frente!=minha{let _=SetWindowPos(minha,logo_atras(frente),0,0,0,0,flags);}
+}
+
 /// `source` está por cima de `dashboard` na ordem das janelas do Windows.
 ///
 /// Sobe a partir da dashboard: o que está por cima dela são poucas janelas (as
@@ -365,6 +376,12 @@ mod testes_da_ordem {
             SetWindowPos(minha, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE).unwrap();
             ir(jogo);
             assert!(!topmost(minha) && above(jogo, minha));
+            // Largar o topo não cobre o jogo que está na frente, seja ele comum ou "sempre no topo".
+            for frente in [comum, jogo] {
+                SetWindowPos(minha, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE).unwrap();
+                sair_do_topo(minha, frente);
+                assert!(!topmost(minha) && above(frente, minha));
+            }
             for j in [jogo, comum, minha] { let _ = DestroyWindow(j); }
         }
     }

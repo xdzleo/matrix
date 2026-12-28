@@ -247,6 +247,11 @@ pub enum Acerto {
     Depois,
 }
 
+/// Há quanto tempo a tela tem de estar do outro tamanho para valer a pena reabrir nela.
+pub fn paciencia(na_frente: bool) -> std::time::Duration {
+    std::time::Duration::from_millis(if na_frente { 1000 } else { 10_000 })
+}
+
 /// `medida`: o retângulo da janela vale (minimizada, ele é o do ícone). `ocupada`: há um jogo
 /// aberto ou a Tungsten está escondida, e reabrir agora a poria por cima do que a pessoa usa.
 pub fn acerto(janela: RECT, tela: RECT, medida: bool, ocupada: bool) -> Acerto {

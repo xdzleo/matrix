@@ -175,7 +175,7 @@ pub fn dia_br(segundos: u64) -> String {
     dia_br_no_fuso(segundos, None)
 }
 
-fn hora_local(segundos: u64, fuso: Fuso) -> Option<windows::Win32::Foundation::SYSTEMTIME> {
+pub(crate) fn hora_local(segundos: u64, fuso: Fuso) -> Option<windows::Win32::Foundation::SYSTEMTIME> {
     use windows::Win32::{Foundation::FILETIME, System::Time::FileTimeToSystemTime};
     let ticks = segundos.saturating_add(11_644_473_600).saturating_mul(10_000_000);
     let mut utc = Default::default();

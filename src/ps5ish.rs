@@ -806,9 +806,10 @@ impl<'c> Tela<'_, '_, 'c> {
         }
     }
 
-    /// A etiqueta branca de onde o jogo é, do jeito da "PS5" do console. Devolve a largura.
-    pub(crate) fn etiqueta(&mut self, fonte: Source, x: f32, cy: f32, alto: f32) -> f32 {
-        let nome = match fonte { Source::Steam => "STEAM", Source::Xbox => "XBOX", Source::Classics => "RETRO", Source::Catalogue => "PC", Source::Recomp => "RECOMP", Source::Local => "PC" };
+    /// A etiqueta branca de onde o jogo é, do jeito da "PS5" do console. Devolve a largura. O
+    /// clássico leva o console dele: os das fontes diziam "PC", e os instalados, só "RETRO".
+    pub(crate) fn etiqueta(&mut self, lib: &Library, i: usize, x: f32, cy: f32, alto: f32) -> f32 {
+        let nome = &*etiqueta_do_jogo(lib, i);
         let k = if alto > 28.0 { L18 } else { N15 };
         let w = (self.mede(k, nome) + alto * 0.8).max(alto * 2.35);
         self.ret(x, cy - alto * 0.5, w, alto, 4.0, BRANCO);
@@ -818,7 +819,7 @@ impl<'c> Tela<'_, '_, 'c> {
     }
     /// A etiqueta e o nome do jogo, na linha de `cy`.
     pub(crate) fn nome_com_etiqueta(&mut self, lib: &Library, i: usize, x: f32, cy: f32, max: f32) {
-        let w = self.etiqueta(lib.source[i], x, cy - 1.0, 32.0);
+        let w = self.etiqueta(lib, i, x, cy - 1.0, 32.0);
         self.diz_ate(F30, x + w + 9.0, cy, lib.title(i), max - w, TEXTO);
     }
     /// O preço do jogo do catálogo, com o desconto na etiqueta e o cheio apagado ao lado; o
@@ -1567,7 +1568,7 @@ fn rodape_do_bloco(t: &mut Tela, lib: &Library, i: usize, x: f32, y: f32, d: f32
     if foco {
         let at = t.list.mark();
         let linha = if preco || !estado.is_empty() { 0.0 } else { 30.0 };
-        t.etiqueta(lib.source[i], x + 16.0, y + d - 100.0 + linha, 28.0);
+        t.etiqueta(lib, i, x + 16.0, y + d - 100.0 + linha, 28.0);
         t.diz_ate(F21, x + 16.0, y + d - 63.0 + linha, lib.title(i), d - 32.0, BRANCO);
         t.list.shift_fade(at, 0.0, (1.0 - p) * 12.0 * s, p);
         t.clarao(x, y, d, d, 0.0);
@@ -1721,6 +1722,13 @@ fn ficha_exata(t: &mut Tela, lib: &Library, jogo: usize, w: f32, h: f32) {
     }
 }
 
+/// O que a etiqueta de um jogo diz.
+fn etiqueta_do_jogo(lib: &Library, i: usize) -> std::borrow::Cow<'static, str> {
+    let console = lib.plataforma[i];
+    if !console.is_empty() && matches!(lib.source[i], Source::Classics | Source::Catalogue) { return console.to_uppercase().into(); }
+    match lib.source[i] { Source::Steam => "STEAM", Source::Xbox => "XBOX", Source::Classics => "RETRO", Source::Recomp => "RECOMP", Source::Catalogue | Source::Local => "PC" }.into()
+}
+
 /// O menu dos três pontos: o resto do que se faz com o jogo.
 fn mais_da_ficha(t: &mut Tela, lib: &Library, jogo: usize, x: f32, y: f32, w: f32, h: f32) {
     use layout::DetailAction as D;
@@ -1835,6 +1843,18 @@ fn paineis(t: &mut Tela, lib: &Library, jogo: usize, y: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// O clássico das fontes dizia "PC", e o instalado, "RETRO".
+    #[test]
+    fn a_etiqueta_diz_o_console_do_jogo() {
+        let mut lib = Library::default();
+        for (fonte, console, diz) in [(Source::Catalogue, "PlayStation 2", "PLAYSTATION 2"), (Source::Classics, "Xbox 360", "XBOX 360"), (Source::Classics, "", "RETRO"),
+            (Source::Catalogue, "", "PC"), (Source::Steam, "", "STEAM"), (Source::Recomp, "", "RECOMP")] {
+            let i = lib.push("Jogo", fonte, 0, 0);
+            lib.plataforma[i] = console;
+            assert_eq!(etiqueta_do_jogo(&lib, i), diz);
+        }
+    }
 
     #[test]
     fn o_micro_trailer_vai_e_volta_como_no_original() {

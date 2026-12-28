@@ -222,7 +222,7 @@ fn cabecalho(t: &mut Tela, lib: &Library, jogo: usize) {
     t.menor(D48, 1.0, 79.0, 135.0, lib.title(jogo), t.r.w - 160.0, BRANCO);
     let mut partes: Vec<&str> = Vec::new();
     if let Some(i) = info { partes.extend([i.publishers.as_str(), i.year.as_str()]); }
-    partes.extend([ui.detail_tamanho.as_str(), ui.detail_api.as_str(), lib.source[jogo].label()]);
+    partes.extend([ui.detail_tamanho.as_str(), ui.detail_api.as_str(), lib.origem(jogo)]);
     let linha = partes.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" • ");
     for (n, l) in t.quebra(R20, &linha, 710.0, 2).iter().enumerate() { t.fala(R20, 79.0, 191.0 + 27.0 * n as f32, l, ROTULO); }
 
@@ -479,9 +479,11 @@ fn colunas(ui: &UiState) -> Colunas {
     for (i, l) in layout::ajustes_linhas(ui).into_iter().enumerate() {
         let nome = match l {
             AjusteLinha::Save(_) | AjusteLinha::SemSave | AjusteLinha::AvisoXbox | AjusteLinha::XboxConsultando | AjusteLinha::Nuvem => "Dados salvos",
-            AjusteLinha::RenoDx | AjusteLinha::Dlss5 | AjusteLinha::Mods => "Imagem e mods",
+            AjusteLinha::RenoDx | AjusteLinha::Dlss5 | AjusteLinha::Dlss5Ligado | AjusteLinha::Mods => "Imagem e mods",
+            AjusteLinha::Desinstalar => "Armazenamento",
             AjusteLinha::SyncXbox => "Conquistas",
             AjusteLinha::Vodka => "Emulador",
+            AjusteLinha::OutraVersao => "Versões",
             AjusteLinha::Inicio => "Início",
             AjusteLinha::FichaSteam => "Steam",
             AjusteLinha::Ficha(_) => "Ficha na Steam",
@@ -586,13 +588,13 @@ mod tests {
         let mut u = ui();
         u.save_opcoes = (0..7).map(|i| format!("Save {i}")).collect();
         let c = colunas(&u);
-        assert_eq!(c.iter().map(|c| c.1.len()).collect::<Vec<_>>(), [5, 2, 3]);
+        assert_eq!(c.iter().map(|c| c.1.len()).collect::<Vec<_>>(), [5, 2, 3, 1]);
         u.ajuste_linha = 4;
         u.ajuste_linha = andar_nos_ajustes(&u, &Pending { right: 1, ..Default::default() });
         assert_eq!(u.ajuste_linha, 6, "a coluna curta segura na última");
         u.ajuste_linha = andar_nos_ajustes(&u, &Pending { right: 1, ..Default::default() });
         assert_eq!(layout::ajustes_linhas(&u)[u.ajuste_linha], AjusteLinha::Dlss5);
-        u.ajuste_linha = andar_nos_ajustes(&u, &Pending { down: 5, right: 5, ..Default::default() });
+        u.ajuste_linha = andar_nos_ajustes(&u, &Pending { down: 5, ..Default::default() });
         assert_eq!(layout::ajustes_linhas(&u)[u.ajuste_linha], AjusteLinha::Mods);
     }
 

@@ -94,6 +94,9 @@ impl Switch2 {
     }
 }
 
+/// O endereço de um arquivo da base.
+pub fn endereco(arquivo: &str) -> String { format!("{IMAGES}{arquivo}") }
+
 /// As caixas de cada console, pelo nome do jogo NAQUELE console.
 ///
 /// O ÍNDICE GERAL NÃO SERVE PARA ELES: prefere a caixa de PC e a de console atual, e o
@@ -113,6 +116,12 @@ impl Consoles {
         }
         (!plataformas.is_empty()).then_some(Self { caixas, plataformas })
     }
+    /// QUEM É O JOGO: o arquivo da caixa dele, só pelo nome exato (oficial ou alternativo) naquele
+    /// console. Os nomes de um jogo levam à mesma caixa, e "Biohazard 4" e "Resident Evil 4" são um só.
+    pub fn quem_e(&self, nome: &str, console: &str) -> Option<&str> {
+        let plataforma = crate::launchbox_fichas::plataforma_do_codigo(console)?;
+        quem_e(nome, |k| Some(self.caixas.get(&format!("{plataforma}\t{k}"))?.split('\t').next().unwrap_or_default()))
+    }
     /// A caixa do jogo no console (código da fonte ou nome da Biblioteca). O console que
     /// roda o jogo do outro vale como segunda opção: o de Game Boy Color na caixa do Game
     /// Boy, o PS1 convertido para PSP.
@@ -131,7 +140,7 @@ impl Consoles {
             "WonderSwan Color" => "WonderSwan",
             _ => "",
         };
-        let ordem = if console.trim().eq_ignore_ascii_case("psx_psp") { ["Sony Playstation", plataforma] } else { [plataforma, parente] };
+        let ordem = if console.trim().eq_ignore_ascii_case("psx_psp") { [plataforma, "Sony PSP"] } else { [plataforma, parente] };
         // O console sem caixa nenhuma sai antes de o nome ser limpo, que é o que custa.
         let ordem: Vec<&str> = ordem.into_iter().filter(|p| self.plataformas.iter().any(|x| x == p)).collect();
         if ordem.is_empty() { return None; }
@@ -141,6 +150,25 @@ impl Consoles {
     }
 }
 
+/// O arquivo da caixa de um nome (ver `Consoles::quem_e`). Com dois nomes no título ("Disaster
+/// Report / SOS"), todos têm de dar no mesmo: senão são vários jogos num pacote.
+fn quem_e<'a>(nome: &str, achar: impl Fn(&str) -> Option<&'a str>) -> Option<&'a str> {
+    let exata = |n: &str| crate::steam::formas_exatas(n).iter().find_map(|k| achar(k));
+    let partes = crate::steam::partes_do_nome(nome);
+    if partes.len() < 2 { return exata(nome); }
+    let (mut achado, mut nomes, mut sem) = (None, Vec::new(), Vec::new());
+    for p in &partes {
+        let chave = crate::steam::chave_de_console(p);
+        match exata(p) {
+            Some(a) if achado.is_some_and(|b| b != a) => return None,
+            Some(a) => { achado = Some(a); nomes.push(chave); }
+            None if crate::steam::so_latino(p) => sem.push(chave),
+            None => {}
+        }
+    }
+    sem.iter().all(|s| nomes.iter().any(|n| n.starts_with(s.as_str()))).then_some(achado).flatten()
+}
+
 /// O endereço da caixa de um título que a Steam não casou.
 pub struct Index(Tabela);
 impl Index {
@@ -148,6 +176,8 @@ impl Index {
         let tabela = ler_tsv(&index_path(root));
         (!tabela.onde.is_empty()).then_some(Self(tabela))
     }
+    /// Como `Consoles::quem_e`, sem o console: para o jogo que o LaunchBox só tem noutro.
+    pub fn quem_e(&self, nome: &str) -> Option<&str> { quem_e(nome, |k| self.0.get(k)) }
     /// Um jogo de console que não tem caixa no console dele: a do mesmo nome noutro, sem
     /// cortar o subtítulo.
     pub fn cover_de_console(&self, titulo: &str) -> Option<String> {

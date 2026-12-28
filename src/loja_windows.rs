@@ -20,18 +20,12 @@
 //! Como no app Xbox: sem os Serviços de Jogos, eles são instalados antes; e o jogo vai para o disco
 //! da pasta de jogos escolhida em Downloads.
 //!
-//! PELO POWERSHELL DO WINDOWS, ESCONDIDO: o `windows` 0.58 que a Vitrine usa não traz o
-//! `Windows.ApplicationModel.Store.Preview.InstallControl`, e o PowerShell 5.1 de todo
-//! Windows o projeta sozinho. Um processo acompanha o item na fila da Loja e escreve uma
-//! linha JSON por segundo; pausar, retomar e cancelar são outro processo curto, que acha o
-//! item de novo pelo produto. Nenhum objeto da Loja fica guardado deste lado.
+//! DIRETO NA API DELA (`loja_api`), sem PowerShell. Pausar, retomar e cancelar acham o item de novo
+//! pelo produto: nenhum objeto da Loja fica guardado deste lado.
 
-use std::io::BufRead;
-use std::os::windows::process::CommandExt;
+use crate::loja_api::{Andamento, Item, Loja, Recusa, SEM_RESPOSTA};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Onde o pedido está, do jeito que a barra mostra.
 #[derive(Clone, Debug, PartialEq)]
@@ -72,10 +66,10 @@ impl From<&str> for Falha { fn from(motivo: &str) -> Self { motivo.to_string().i
 
 /// A recusa é da conta? Os códigos de "não tem o jogo" são certos; os de quando não há conta
 /// nenhuma variam com o Windows, então vale tudo o que não tem outro motivo conhecido: disco,
-/// rede, produto, sem código, e os do próprio script (0x8013xxxx, do .NET).
+/// rede, produto e sem código.
 fn por_conta(codigo: i32) -> bool {
     let c = codigo as u32;
-    !matches!(c, 0 | 0x8007_0070 | 0x8019_0194 | 0x8024_0438 | 0x8024_402C | 0x8007_2EE7) && c >> 16 != 0x8013
+    !matches!(c, 0 | 0x8007_0070 | 0x8019_0194 | 0x8024_0438 | 0x8024_402C | 0x8007_2EE7)
 }
 
 /// O jogo instalado pela Loja: o alvo de abrir (`shell:appsFolder\...`) e a pasta.
@@ -83,94 +77,12 @@ pub fn instalado(familia: &str) -> Option<(String, PathBuf)> {
     crate::installed_package::instalado(familia)
 }
 
-/// O começo comum: carrega a API da Loja e acha o item do produto `$p` na fila.
-const PREAMBULO: &str = r#"
-$ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.Runtime.WindowsRuntime
-$null = [Windows.ApplicationModel.Store.Preview.InstallControl.AppInstallManager, Windows.ApplicationModel.Store.Preview, ContentType = WindowsRuntime]
-$asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
-function Await($op, $t) { $task = $asTask.MakeGenericMethod($t).Invoke($null, @($op)); if (-not $task.Wait(120000)) { throw 'a Loja do Windows não respondeu em dois minutos' }; $task.Result }
-$m = New-Object Windows.ApplicationModel.Store.Preview.InstallControl.AppInstallManager
-function Item { $m.AppInstallItems | Where-Object { $_.ProductId -eq $p } | Select-Object -First 1 }
-"#;
-
-/// O volume de pacotes do disco `$disco` ("D:"), criado se o Windows ainda não guarda jogos lá: é o
-/// que as Configurações do Windows e o app Xbox fazem quando se escolhe outro disco.
-const VOLUME: &str = r#"
-function Volume {
-    $null = [Windows.Management.Deployment.PackageManager, Windows.Management.Deployment, ContentType = WindowsRuntime]
-    $pm = New-Object Windows.Management.Deployment.PackageManager
-    $v = $pm.FindPackageVolumes() | Where-Object { $_.MountPoint -and $_.MountPoint.TrimEnd('\') -eq $disco } | Select-Object -First 1
-    if (-not $v) {
-        try { $v = Await ($pm.AddPackageVolumeAsync($disco + '\')) ([Windows.Management.Deployment.PackageVolume]) }
-        catch { throw ('o Windows não aceita jogos no disco ' + $disco + '; escolha a pasta de jogos em outro disco, em Downloads') }
-    }
-    if ($v.IsOffline) { throw ('o disco ' + $disco + ' está desligado para os jogos do Windows') }
-    $v
-}
-function Pedir {
-    if (-not $disco) { return Await ($m.StartAppInstallAsync($p, '', $false, $false)) ([Windows.ApplicationModel.Store.Preview.InstallControl.AppInstallItem]) }
-    $null = [Windows.ApplicationModel.Store.Preview.InstallControl.AppInstallOptions, Windows.ApplicationModel.Store.Preview, ContentType = WindowsRuntime]
-    $o = New-Object Windows.ApplicationModel.Store.Preview.InstallControl.AppInstallOptions
-    $o.TargetVolume = Volume
-    $lista = Await ($m.StartProductInstallAsync($p, '', '', '', $o)) ([System.Collections.Generic.IReadOnlyList[Windows.ApplicationModel.Store.Preview.InstallControl.AppInstallItem]])
-    # O jogo e os extras dele vêm juntos: a barra segue o jogo.
-    $i = Item; if ($i) { $i } else { $lista | Select-Object -First 1 }
-}
-"#;
-
-/// Pede (se ainda não está na fila) e escreve o andamento até o fim.
-const ACOMPANHAR: &str = r#"
-# O motivo da recusa vem na língua do Windows ("não"): em UTF-8 (sem BOM), e não na página do console.
-try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false } catch {}
-function Linha($o) { [Console]::Out.WriteLine(($o | ConvertTo-Json -Compress)); [Console]::Out.Flush() }
-try {
-    $item = Item
-    # Já na fila e parado (uma atualização à espera, um download pausado ou que falhou): pedir é mandar seguir.
-    if ($item -and $modo -ne 'acompanhar' -and [string]$item.GetCurrentStatus().InstallState -match '^(Paused|ReadyToDownload|Error)') { try { $item.Restart(); Start-Sleep -Milliseconds 1500 } catch {} }
-    if (-not $item -and $modo -eq 'acompanhar') { Linha @{ estado = 'SaiuDaFila' }; exit }
-    if (-not $item -and $modo -eq 'atualizar') {
-        $item = Await ($m.UpdateAppByPackageFamilyNameAsync($familia)) ([Windows.ApplicationModel.Store.Preview.InstallControl.AppInstallItem])
-        if (-not $item) { Linha @{ estado = 'SemVersaoNova' }; exit }
-    }
-    if (-not $item) {
-        if (-not (Await ($m.GetIsAppAllowedToInstallAsync($p)) ([bool]))) { Linha @{ estado = 'NaoPermitido' }; exit }
-        $item = Pedir
-    }
-    while ($true) {
-        $s = $item.GetCurrentStatus()
-        Linha @{ estado = [string]$s.InstallState; familia = [string]$item.PackageFamilyName; pct = [double]$s.PercentComplete; feito = [uint64]$s.BytesDownloaded; total = [uint64]$s.DownloadSizeInBytes; erro = $(if ($s.ErrorCode) { [int]$s.ErrorCode.HResult } else { 0 }) }
-        if ([string]$s.InstallState -in 'Completed', 'Canceled', 'Error') { exit }
-        if (-not (Item)) { Linha @{ estado = 'SaiuDaFila'; familia = [string]$item.PackageFamilyName }; exit }
-        Start-Sleep -Milliseconds 1000
-    }
-} catch {
-    # O erro da Loja vem embrulhado (tarefa → agregado → COM): o de dentro é o que diz algo.
-    $e = $_.Exception; while ($e.InnerException) { $e = $e.InnerException }
-    Linha @{ estado = 'Recusado'; motivo = $e.Message; erro = [int]$e.HResult }
-}
-"#;
-
-fn powershell(produto: &str, corpo: &str) -> std::process::Command {
-    use base64::Engine;
-    let script = format!("$p = '{produto}'\n{PREAMBULO}\n{corpo}");
-    let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    let raiz = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| "C:\\Windows".into());
-    let mut c = std::process::Command::new(raiz.join("System32").join("WindowsPowerShell").join("v1.0").join("powershell.exe"));
-    c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand"])
-        .arg(base64::engine::general_purpose::STANDARD.encode(utf16))
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    c
-}
-
-/// Só letras e números: o id vai dentro do script.
+/// Só letras e números.
 fn produto_valido(produto: &str) -> bool {
     !produto.is_empty() && produto.len() <= 32 && produto.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
-/// `Nome.Do.Pacote_8wekyb3d8bbwe`, que também vai dentro do script. Vazia: ainda não se sabe.
+/// `Nome.Do.Pacote_8wekyb3d8bbwe`, o nome do pacote sem a versão. Vazia: ainda não se sabe.
 fn familia_valida(familia: &str) -> bool {
     familia.len() <= 160 && familia.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
 }
@@ -186,19 +98,15 @@ fn disco_de(pasta: &std::path::Path, do_windows: &str) -> Option<String> {
 
 /// Os produtos na fila da Loja agora: (produto, é uma atualização, está parado).
 pub fn fila() -> Vec<(String, bool, bool)> {
-    let corpo = "try { $m.AppInstallItems | ForEach-Object { '{0}|{1}|{2}' -f $_.ProductId, $_.InstallType, $_.GetCurrentStatus().InstallState } } catch {}";
-    let Ok(s) = powershell("0", corpo).stdout(std::process::Stdio::piped()).output() else { return Vec::new() };
-    ler_fila(&String::from_utf8_lossy(&s.stdout))
+    let Ok(itens) = Loja::nova().and_then(|l| l.itens()) else { return Vec::new() };
+    itens.iter().filter_map(|i| na_fila(i.produto(), i.atualiza(), i.agora().ok()?.estado)).collect()
 }
 
-fn ler_fila(texto: &str) -> Vec<(String, bool, bool)> {
-    texto.lines().filter_map(|l| {
-        let mut p = l.trim().split('|');
-        let (id, tipo, estado) = (p.next()?, p.next()?, p.next()?);
-        if !produto_valido(id) || matches!(estado, "Completed" | "Canceled" | "Error") { return None; }
-        Some((id.to_string(), tipo == "Update", estado == "ReadyToDownload" || pausado(estado)))
-    }).collect()
+fn na_fila(id: String, atualiza: bool, estado: &str) -> Option<(String, bool, bool)> {
+    (produto_valido(&id) && !acabou(estado)).then(|| (id, atualiza, estado == "ReadyToDownload" || pausado(estado)))
 }
+
+fn acabou(estado: &str) -> bool { matches!(estado, "Completed" | "Canceled" | "Error") }
 
 fn etapa(estado: &str) -> &'static str {
     match estado {
@@ -262,87 +170,103 @@ fn pedir(produto: &str, familia: &str, pedido: Pedido, disco: Option<&str>, pass
     if !produto_valido(produto) || !familia_valida(familia) {
         return Err("produto inválido".into());
     }
-    let modo = match pedido { Pedido::Instalar => "instalar", Pedido::Atualizar => "atualizar", Pedido::Acompanhar => "acompanhar" };
-    let corpo = format!("$familia = '{familia}'\n$disco = '{}'\n$modo = '{modo}'\n{VOLUME}\n{ACOMPANHAR}", disco.unwrap_or_default());
-    let mut filho = powershell(produto, &corpo).stdout(std::process::Stdio::piped()).spawn()
-        .map_err(|e| format!("não consegui falar com a Loja do Windows: {e}"))?;
-    let saida = filho.stdout.take().ok_or("a Loja do Windows não respondeu")?;
-    let mut anterior: Option<(Instant, u64)> = None;
-    let mut taxa = 0u64;
-    let mut ultimo: Option<serde_json::Value> = None;
+    let loja = Loja::nova().map_err(|e| format!("não consegui falar com a Loja do Windows: {}", e.message()))?;
     let mut achada = familia.to_string();
-    for linha in std::io::BufReader::new(saida).split(b'\n').map_while(Result::ok).map(|b| String::from_utf8_lossy(&b).into_owned()) {
-        if !ativo() {
-            let _ = filho.kill();
-            let _ = filho.wait();
-            return Err("".into());
+    let terminou = |familia: String| esperar_registro(&familia).map(|pasta| Pronto { familia, pasta })
+        .ok_or_else(|| Falha::from("a Loja do Windows terminou, mas o jogo não apareceu instalado"));
+    let item = match achar_ou_pedir(&loja, produto, familia, pedido, disco) {
+        Ok(Some(i)) => i,
+        Ok(None) => return if ativo() { terminou(achada) } else { Err("".into()) },
+        Err(_) if !ativo() => return Err("".into()),
+        Err(Recusa::Nossa(motivo)) => return Err(motivo.into()),
+        Err(Recusa::Dela(e)) => return Err(recusado(&e)),
+    };
+    let (mut anterior, mut taxa) = (None::<(Instant, u64)>, 0u64);
+    loop {
+        if !ativo() { return Err("".into()); }
+        let a = item.agora().map_err(|e| recusado(&e))?;
+        if achada.is_empty() {
+            let f = item.familia();
+            if familia_valida(&f) { achada = f; }
         }
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(linha.trim()) else { continue };
-        let estado = v["estado"].as_str().unwrap_or_default().to_string();
-        if let Some(f) = v["familia"].as_str().filter(|f| achada.is_empty() && !f.is_empty() && familia_valida(f)) { achada = f.into(); }
-        if !matches!(estado.as_str(), "Completed" | "Canceled" | "Error" | "SaiuDaFila" | "SemVersaoNova" | "Recusado" | "NaoPermitido") {
-            let feito = v["feito"].as_u64().unwrap_or(0);
-            let agora = Instant::now();
-            if let Some((t, b)) = anterior {
-                let dt = agora.duration_since(t).as_secs_f64();
-                if dt > 0.0 && feito >= b {
-                    // Média curta: a Loja entrega em rajadas.
-                    let instante = ((feito - b) as f64 / dt) as u64;
-                    taxa = if taxa == 0 { instante } else { (taxa * 2 + instante) / 3 };
-                }
-            }
-            anterior = Some((agora, feito));
-            if pausado(&estado) { taxa = 0; }
-            let pct = v["pct"].as_f64().unwrap_or(0.0) as f32;
-            passo(Passo { pct: pct.clamp(0.0, 100.0), etapa: etapa(&estado), bytes_por_segundo: taxa, pausado: pausado(&estado) });
+        match a.estado {
+            "Completed" => return terminou(achada),
+            "Canceled" => return Err("cancelado na Loja do Windows".into()),
+            "Error" => return Err(Falha { motivo: motivo(a.erro), conta: por_conta(a.erro) }),
+            _ => {}
         }
-        ultimo = Some(v);
-    }
-    let _ = filho.wait();
-    if !ativo() {
-        return Err("".into());
-    }
-    let fim = ultimo.unwrap_or_default();
-    match fim["estado"].as_str().unwrap_or_default() {
-        "Completed" | "SaiuDaFila" | "SemVersaoNova" => esperar_registro(&achada).map(|pasta| Pronto { familia: achada, pasta })
-            .ok_or_else(|| "a Loja do Windows terminou, mas o jogo não apareceu instalado".into()),
-        "Error" => {
-            let codigo = fim["erro"].as_i64().unwrap_or(0) as i32;
-            Err(Falha { motivo: motivo(codigo), conta: por_conta(codigo) })
+        passo(andar(&a, &mut anterior, &mut taxa));
+        // Saiu da fila sem dizer o fim: ele já se instalou.
+        if matches!(loja.item(produto), Ok(None)) { return terminou(achada); }
+        // Uma linha por segundo; o cancelamento não espera por ela.
+        for _ in 0..10 {
+            if !ativo() { return Err("".into()); }
+            std::thread::sleep(Duration::from_millis(100));
         }
-        "Canceled" => Err("cancelado na Loja do Windows".into()),
-        "NaoPermitido" => Err("a Loja do Windows não deixa instalar este jogo neste PC".into()),
-        "Recusado" => {
-            let codigo = fim["erro"].as_i64().unwrap_or(0) as i32;
-            let texto = fim["motivo"].as_str().unwrap_or_default().trim();
-            // Sem conta, a Loja pode ficar esperando um login que ninguém vê.
-            let conta = por_conta(codigo) || texto.contains("não respondeu em dois minutos");
-            let motivo = match codigo as u32 {
-                0x803F_8001 | 0x803F_6107 | 0x8007_0070 | 0x8019_0194 | 0x8024_0438 | 0x8024_402C | 0x8007_2EE7 => motivo(codigo),
-                _ if !texto.is_empty() => format!("a Loja do Windows recusou o pedido: {texto} (0x{:08X})", codigo as u32),
-                _ => motivo(codigo),
-            };
-            Err(Falha { motivo, conta })
-        }
-        _ => Err("a Loja do Windows parou de responder".into()),
     }
 }
 
-fn no_item(produto: &str, acao: &str) -> bool {
-    produto_valido(produto)
-        && powershell(produto, &format!("try {{ $i = Item; if ($i) {{ $i.{acao}(); 'ok' }} }} catch {{}}"))
-            .stdout(std::process::Stdio::piped()).output()
-            .is_ok_and(|s| String::from_utf8_lossy(&s.stdout).contains("ok"))
+/// O item na fila da Loja, pedido agora se ainda não estava. `None`: não há o que baixar.
+fn achar_ou_pedir(loja: &Loja, produto: &str, familia: &str, pedido: Pedido, disco: Option<&str>) -> Result<Option<Item>, Recusa> {
+    if let Some(i) = loja.item(produto)? {
+        // Já na fila e parado (uma atualização à espera, um download pausado ou que falhou): pedir é mandar seguir.
+        if pedido != Pedido::Acompanhar && i.agora().is_ok_and(|a| pausado(a.estado) || matches!(a.estado, "ReadyToDownload" | "Error")) && i.seguir() {
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+        return Ok(Some(i));
+    }
+    match pedido {
+        Pedido::Acompanhar => return Ok(None),
+        Pedido::Atualizar => return Ok(loja.atualizar(familia)?),
+        Pedido::Instalar => {}
+    }
+    if !loja.permitido(produto)? { return Err(Recusa::Nossa("a Loja do Windows não deixa instalar este jogo neste PC".into())); }
+    loja.instalar(produto, disco).map(Some)
+}
+
+/// O andamento para a barra. A Loja entrega em rajadas: a velocidade é uma média curta.
+fn andar(a: &Andamento, anterior: &mut Option<(Instant, u64)>, taxa: &mut u64) -> Passo {
+    let agora = Instant::now();
+    if let Some((t, b)) = *anterior {
+        let dt = agora.duration_since(t).as_secs_f64();
+        if dt > 0.0 && a.feito >= b {
+            let instante = ((a.feito - b) as f64 / dt) as u64;
+            *taxa = if *taxa == 0 { instante } else { (*taxa * 2 + instante) / 3 };
+        }
+    }
+    *anterior = Some((agora, a.feito));
+    let pausado = pausado(a.estado);
+    if pausado { *taxa = 0; }
+    Passo { pct: (a.pct as f32).clamp(0.0, 100.0), etapa: etapa(a.estado), bytes_por_segundo: *taxa, pausado }
+}
+
+/// A Loja não aceitou o pedido: o motivo em palavras, e se é por causa da conta.
+fn recusado(e: &windows::core::Error) -> Falha {
+    if e.code() == SEM_RESPOSTA {
+        // Sem conta, a Loja pode ficar esperando um login que ninguém vê.
+        return Falha { motivo: "a Loja do Windows não respondeu em dois minutos".into(), conta: true };
+    }
+    let (codigo, texto) = (e.code().0, e.message());
+    let motivo = match codigo as u32 {
+        0x803F_8001 | 0x803F_6107 | 0x8007_0070 | 0x8019_0194 | 0x8024_0438 | 0x8024_402C | 0x8007_2EE7 => motivo(codigo),
+        _ if !texto.trim().is_empty() => format!("a Loja do Windows recusou o pedido: {} (0x{:08X})", texto.trim(), codigo as u32),
+        _ => motivo(codigo),
+    };
+    Falha { motivo, conta: por_conta(codigo) }
+}
+
+fn no_item(produto: &str, acao: impl Fn(&Item) -> bool) -> bool {
+    produto_valido(produto) && Loja::nova().and_then(|l| l.item(produto)).ok().flatten().is_some_and(|i| acao(&i))
 }
 
 /// Pausa ou retoma o download do produto na Loja. `false` quando ele não está lá.
 pub fn pausar(produto: &str, pausar: bool) -> bool {
-    no_item(produto, if pausar { "Pause" } else { "Restart" })
+    no_item(produto, |i| if pausar { i.pausar() } else { i.seguir() })
 }
 
 /// Cancela o download do produto na Loja. `false` quando ele não está lá.
 pub fn cancelar(produto: &str) -> bool {
-    no_item(produto, "Cancel")
+    no_item(produto, Item::cancelar)
 }
 
 #[cfg(test)]
@@ -357,7 +281,7 @@ mod tests {
         // Só a recusa da conta oferece o outro caminho.
         let c = |c: u32| por_conta(c as i32);
         assert!(c(0x803F_8001) && c(0x803F_6107) && c(0x8007_0520));
-        assert!(!c(0) && !c(0x8007_0070) && !c(0x8019_0194) && !c(0x8007_2EE7) && !c(0x8013_1501));
+        assert!(!c(0) && !c(0x8007_0070) && !c(0x8019_0194) && !c(0x8007_2EE7));
     }
 
     #[test]
@@ -368,7 +292,7 @@ mod tests {
     }
 
     #[test]
-    fn o_produto_vai_limpo_para_o_script() {
+    fn so_aceita_um_produto_de_verdade() {
         assert!(produto_valido("9N4PT8HGCDHQ"));
         assert!(!produto_valido("9N4'; rm"));
         assert!(!produto_valido(""));
@@ -384,7 +308,8 @@ mod tests {
 
     #[test]
     fn a_fila_da_loja_vira_linhas() {
-        let v = ler_fila("9N4PT8HGCDHQ|Install|Downloading\r\n9MV0B5HZVK9Z|Update|ReadyToDownload\n9P5Z076K079H|Install|Completed\nlixo\n9A|Update|Paused");
+        let v: Vec<_> = [("9N4PT8HGCDHQ", false, "Downloading"), ("9MV0B5HZVK9Z", true, "ReadyToDownload"), ("9P5Z076K079H", false, "Completed"), ("", false, "Pending"), ("9A", true, "Paused")]
+            .into_iter().filter_map(|(id, nova, e)| na_fila(id.into(), nova, e)).collect();
         assert_eq!(v, [("9N4PT8HGCDHQ".to_string(), false, false), ("9MV0B5HZVK9Z".into(), true, true), ("9A".into(), true, true)]);
     }
 
@@ -407,11 +332,20 @@ mod tests {
     #[test]
     #[ignore = "fala com a Loja do Windows deste PC"]
     fn a_fila_da_loja_responde() {
-        let saida = powershell("9N4PT8HGCDHQ", "'itens: ' + @($m.AppInstallItems).Count")
-            .stdout(std::process::Stdio::piped()).output().unwrap();
-        let texto = String::from_utf8_lossy(&saida.stdout);
-        println!("{texto} {:?}", fila());
-        assert!(texto.contains("itens: "), "{texto}");
+        // Como era: um PowerShell por pergunta.
+        let script = "$null = [Windows.ApplicationModel.Store.Preview.InstallControl.AppInstallManager, Windows.ApplicationModel.Store.Preview, ContentType = WindowsRuntime]; $m = New-Object Windows.ApplicationModel.Store.Preview.InstallControl.AppInstallManager; 'itens: ' + @($m.AppInstallItems).Count";
+        for vez in 1..=3 {
+            let t = Instant::now();
+            let s = std::process::Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", script]).output().unwrap();
+            let antes = t.elapsed();
+            let deles: usize = String::from_utf8_lossy(&s.stdout).trim().strip_prefix("itens: ").unwrap().parse().unwrap();
+            let t = Instant::now();
+            let nossos = Loja::nova().unwrap().itens().unwrap();
+            println!("{vez}: PowerShell {antes:.0?}, API {:.1?}, {deles} itens, {:?}", t.elapsed(), fila());
+            assert_eq!(nossos.len(), deles);
+        }
+        // Em dia, e fora da fila: não há o que acompanhar.
+        assert!(Loja::nova().unwrap().item("9ZZZZZZZZZZZ").unwrap().is_none());
     }
 
     /// Um produto que não existe: a Loja recusa e o motivo chega em palavras (nada instala).

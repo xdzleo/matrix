@@ -294,6 +294,21 @@ pub fn mudou_pela_ficha(dir: &Path) {
     crate::renodx::ini_mexer(&ini, |t| Some(if tem { crate::renodx::ini_com(t, "Uplift", "MatrixLigado", "1") } else { ini_sem(t, "Uplift", "MatrixLigado") }));
 }
 
+impl Achado {
+    /// O mod abre ligado? `None`: ele não guarda isso no arquivo.
+    pub fn ligado(&self) -> Option<bool> {
+        self.tem.contains(&Id::Ligado).then(|| Partida::nova(self.clone(), &texto_de(&self.ini)).vale(Id::Ligado) > 0.5)
+    }
+
+    /// Liga ou desliga com o jogo fechado: o mod continua na pasta e lê isto ao abrir. Devolve se ficou.
+    pub fn ligar(&self, liga: bool) -> bool {
+        let mut p = Partida::nova(self.clone(), &texto_de(&self.ini));
+        p.por(Id::Ligado, liga as u8 as f32);
+        p.gravar();
+        self.ligado() == Some(liga)
+    }
+}
+
 /// A pasta dos add-ons: o ReShade aceita outra que não a do jogo.
 pub(crate) fn pasta_dos_addons(dir: &Path) -> PathBuf {
     ini_ler(&texto_de(&dir.join("ReShade.ini")), "ADDON", "AddonPath").filter(|v| !v.is_empty()).map(|v| dir.join(v)).filter(|p| p.is_dir()).unwrap_or_else(|| dir.to_path_buf())
@@ -1120,6 +1135,32 @@ mod tests {
         // O mod saiu: a nossa DLL sai junto.
         std::fs::remove_file(host.join("renodx-dlss5.addon64")).unwrap();
         assert!(preparar(&dir).is_none() && !host.join(ADDON).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Pela ficha, com o jogo fechado: liga e desliga em cada mod, sem tirar nada da pasta nem do arquivo.
+    #[test]
+    fn a_ficha_liga_e_desliga_sem_tirar_o_mod() {
+        let dir = std::env::temp_dir().join(format!("matrix-dlss5-ligar-{}", std::process::id()));
+        for (mod_, corpo, ini, desligado) in [
+            ("GITC-Uplift.addon64", &b"DLSSNR.Intensity\0StartEnabled\0Uplift\0Intensity\0"[..], "[Uplift]\r\nMatrixLigado=1\r\nStartEnabled=1\r\nIntensity=0.7\r\n", "MatrixLigado=0"),
+            ("renodx-dlss5.addon64", &b"DLSSNR.Intensity\0RenoDX.DLSS5\0NeuralUplift\0NRIntensity\0"[..], "[RenoDX.DLSS5]\r\nNRIntensity=0.7\r\n", "NeuralUplift=0"),
+        ] {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(mod_), corpo).unwrap();
+            std::fs::write(dir.join("ReShade.ini"), ini).unwrap();
+            let a = achar(&dir).unwrap();
+            assert_eq!(a.ligado(), Some(true), "{mod_}");
+            assert!(a.ligar(false));
+            let t = texto_de(&a.ini);
+            assert!(t.contains(desligado) && t.contains("Intensity=0.7") && !t.contains("StartEnabled=1"), "{t}");
+            assert_eq!(achar(&dir).unwrap().ligado(), Some(false));
+            assert!(a.ligar(true) && achar(&dir).unwrap().ligado() == Some(true) && dir.join(mod_).is_file());
+        }
+        // Um mod que não guarda isso não ganha a linha.
+        std::fs::write(dir.join("renodx-dlss5.addon64"), b"DLSSNR.Intensity\0").unwrap();
+        assert_eq!(achar(&dir).unwrap().ligado(), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

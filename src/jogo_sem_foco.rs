@@ -124,9 +124,51 @@ fn anotar_queda(exe: &str) {
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) { let _ = writeln!(f, "{exe}"); }
     eprintln!("componente do jogo: o jogo caiu logo depois; da próxima vez ele entra mais tarde ou não entra");
 }
-/// Um erro do Windows (0xC...), e não um jogo que a pessoa fechou.
+/// Um erro do Windows (0xC...), e não um jogo que a pessoa fechou. O 0xFFFFFFFF é de quem foi encerrado
+/// à força por outro programa: contado como queda, tirava o menu rápido de jogos que nunca caíram.
 pub(crate) fn caiu(codigo: u32, depois: std::time::Duration) -> bool {
-    codigo >= 0xC000_0000 && codigo != 0xC000_013A && depois.as_secs() < 90
+    codigo >= 0xC000_0000 && codigo != 0xC000_013A && codigo != u32::MAX && depois.as_secs() < 90
+}
+/// O QUE O MATRIX MANDOU FECHAR NÃO CAIU. Há jogo que dá erro ao fechar (o Batman: Arkham Knight, sempre):
+/// contado como queda, ele perdia o menu rápido e o quick resume na segunda vez.
+static FECHADOS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+pub(crate) fn mandado_fechar(pid: u32) {
+    let mut v = FECHADOS.lock().unwrap_or_else(|e| e.into_inner());
+    // O Windows repete os números: só os últimos valem.
+    if v.len() >= 32 { v.remove(0); }
+    v.push(pid);
+}
+/// O processo `p` caiu sozinho logo depois de abrir.
+pub(crate) unsafe fn caiu_sozinho(p: HANDLE, codigo: u32, depois: std::time::Duration) -> bool {
+    let pid = windows::Win32::System::Threading::GetProcessId(p);
+    let mandado = FECHADOS.lock().unwrap_or_else(|e| e.into_inner()).contains(&pid);
+    !mandado && caiu(codigo, depois)
+}
+/// O título da caixa em que um jogo diz que caiu (a da Unreal: "The UE4-LiesofP Game has crashed and will close").
+fn titulo_de_queda(titulo: &str) -> bool {
+    let t = titulo.to_lowercase();
+    ["has crashed", "fatal error"].iter().any(|q| t.contains(q))
+}
+/// O jogo caiu e está parado na caixa que avisa isso. Ele não sai enquanto ninguém a fecha, e pelo
+/// código de saída a queda nunca era vista: o Lies of P caía em toda abertura pelo Matrix.
+fn caixa_de_queda(pid: u32) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    struct Busca { pid: u32, achou: bool }
+    unsafe extern "system" fn cada(h: HWND, l: LPARAM) -> BOOL {
+        let b = &mut *(l.0 as *mut Busca);
+        let mut dono = 0;
+        GetWindowThreadProcessId(h, Some(&mut dono));
+        if dono != b.pid || !IsWindowVisible(h).as_bool() { return BOOL(1); }
+        let (mut classe, mut titulo) = ([0u16; 16], [0u16; 256]);
+        let c = GetClassNameW(h, &mut classe).max(0) as usize;
+        if String::from_utf16_lossy(&classe[..c]) != "#32770" { return BOOL(1); }
+        let n = GetWindowTextW(h, &mut titulo).max(0) as usize;
+        b.achou = titulo_de_queda(&String::from_utf16_lossy(&titulo[..n]));
+        BOOL((!b.achou) as i32)
+    }
+    let mut b = Busca { pid, achou: false };
+    unsafe { let _ = EnumWindows(Some(cada), LPARAM(&mut b as *mut _ as isize)); }
+    b.achou
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Frente { Nenhuma, Tungsten, Jogo, Outra, OutraTela }
@@ -222,6 +264,7 @@ struct Conexao {
     /// A janela do jogo e desde quando é a mesma.
     janela_desde: (u64, Instant),
     exe: String, processo: HANDLE,
+    queda_anotada: bool,
 }
 impl Conexao {
     fn state(&self) -> &Shared { unsafe { &*self.view } }
@@ -236,7 +279,7 @@ impl Conexao {
             let view = MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, 64).Value.cast::<Shared>();
             if view.is_null() { let _ = CloseHandle(handle); return Err("não foi possível criar a conexão".into()); }
             let mut connection = Self { handle, view, key: (target.pid, target.born), child: None, began: Instant::now(), announced: false, owns: false, so_menu, cedo, refazer: false, sem_janela: target.hwnd == 0, janela_desde: (target.hwnd, Instant::now()),
-                exe: target.exe.clone(), processo: OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, target.pid).unwrap_or_default() };
+                exe: target.exe.clone(), queda_anotada: false, processo: OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, target.pid).unwrap_or_default() };
             let state = connection.state();
             // An existing DLL keeps the mapping alive across dashboard restarts. A live
             // owner cannot be replaced; creation time guards against recycled PIDs.
@@ -354,7 +397,7 @@ impl Drop for Conexao {
         if let Some(child) = self.child.as_mut() { let _ = child.kill(); let _ = child.wait(); }
         if !self.processo.is_invalid() {
             let mut codigo = 0;
-            if self.state().status.load(Ordering::Acquire) != 0 && GetExitCodeProcess(self.processo, &mut codigo).is_ok() && caiu(codigo, self.began.elapsed()) { anotar_queda(&self.exe); }
+            if !self.queda_anotada && self.state().status.load(Ordering::Acquire) != 0 && GetExitCodeProcess(self.processo, &mut codigo).is_ok() && caiu_sozinho(self.processo, codigo, self.began.elapsed()) { anotar_queda(&self.exe); }
             let _ = CloseHandle(self.processo);
         }
         let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.view.cast() });
@@ -418,6 +461,16 @@ impl Sessao {
             Err(e) => Some(format!("Modo sem foco indisponível: {e}.")),
         }
     }
+    /// O jogo caiu com o componente dentro e parou na caixa de erro: a queda fica anotada, e abri-lo de
+    /// novo já vai de outro jeito (mais tarde, e na segunda queda sem o componente). Por isso quem
+    /// reabre não fica nisso para sempre.
+    pub fn caiu_na_caixa(&mut self) -> bool {
+        let Some(c) = self.connection.as_mut().filter(|c| c.owns && !c.queda_anotada && c.began.elapsed().as_secs() < 90) else { return false };
+        if c.state().status.load(Ordering::Acquire) == 0 || !caixa_de_queda(c.key.0) { return false; }
+        c.queda_anotada = true;
+        anotar_queda(&c.exe);
+        true
+    }
     /// O jogo é o mesmo e a janela também: só o sinal de vida do componente.
     pub fn bater(&mut self, janela: u64) -> Option<String> { self.connection.as_mut().filter(|c| !c.refazer)?.tick(janela) }
     pub fn suspender(&mut self) {
@@ -428,6 +481,34 @@ impl Sessao {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// O overlay da Steam se pendura também na nossa função e a chamada volta para nós: sem a saída
+    /// por baixo dele, a pilha estoura (Hollow Knight e Resident Evil 2 caíam ao abrir).
+    #[test]
+    fn o_overlay_que_volta_nao_da_outra_volta() {
+        for arq in ["x64", "x86"] {
+            for cena in 0..5 {
+                let s = Command::new(Path::new(env!("OUT_DIR")).join("background").join(arq).join("laco.exe")).arg(cena.to_string()).creation_flags(0x0800_0000).output().unwrap();
+                assert!(s.status.success(), "{arq}, cena {cena}: {:?} {}", s.status.code(), String::from_utf8_lossy(&s.stdout));
+            }
+        }
+    }
+    #[test]
+    fn a_caixa_de_queda_e_vista_no_processo_certo() {
+        use windows::{core::w, Win32::UI::WindowsAndMessaging::*};
+        for sim in ["The UE4-LiesofP Game has crashed and will close", "Fatal error!", "FATAL ERROR"] { assert!(titulo_de_queda(sim), "{sim}"); }
+        for nao in ["", "Quit game?", "Launching...", "Sekiro"] { assert!(!titulo_de_queda(nao), "{nao}"); }
+        let eu = std::process::id();
+        assert!(!caixa_de_queda(eu));
+        unsafe {
+            // De 1 por 1, fora da tela e sem tomar a frente.
+            let h = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, w!("#32770"), w!("The Jogo Game has crashed and will close"), WS_POPUP, -30000, -30000, 1, 1, None, None, None, None).unwrap();
+            assert!(!caixa_de_queda(eu), "escondida não conta");
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            let (minha, de_outro) = (caixa_de_queda(eu), caixa_de_queda(4));
+            let _ = DestroyWindow(h);
+            assert_eq!((minha, de_outro), (true, false));
+        }
+    }
     #[test]
     fn cala_com_o_menu_e_devolve_ao_jogo() {
         let ms = std::time::Duration::from_millis;
@@ -446,7 +527,7 @@ mod tests {
         let s = std::time::Duration::from_secs;
         assert!(caiu(0xC000_0005, s(8)) && caiu(0xC000_0409, s(40)));
         assert!(!caiu(0, s(8)) && !caiu(1, s(8)) && !caiu(0xC000_0005, s(600)), "fechado pela pessoa, ou caiu muito depois");
-        assert!(!caiu(259, s(8)) && !caiu(0xC000_013A, s(8)), "ainda aberto, ou encerrado por fora");
+        assert!(!caiu(259, s(8)) && !caiu(0xC000_013A, s(8)) && !caiu(u32::MAX, s(8)), "ainda aberto, ou encerrado por fora");
         assert_eq!(quedas_em("C:\\A\\jogo.exe\nc:\\a\\JOGO.exe\nD:\\outro.exe\n", "C:\\a\\jogo.exe"), 2);
     }
     #[test]

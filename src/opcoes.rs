@@ -177,6 +177,11 @@ impl Juntando {
         self.rascunho = b;
     }
 
+    /// Os jogos mudaram de número (dois viraram um): `novo[n]` é o de agora do jogo `n`.
+    pub fn renumerar(&mut self, novo: &[u32]) {
+        for (jogo, _) in &mut self.linhas { *jogo = novo[*jogo as usize]; }
+    }
+
     /// As opções de cada jogo, de 0 a `jogos`, na ordem em que vieram.
     pub fn pronto(self, jogos: usize) -> Vec<Opcoes> {
         let Self { mut textos, linhas, .. } = self;

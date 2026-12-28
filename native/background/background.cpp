@@ -530,6 +530,11 @@ static bool watch_modules() {
     // The callback lives here: this DLL must never leave.
     return watch && pin(reinterpret_cast<void*>(&on_module)) && watch(0, on_module, nullptr, &cookie) >= 0;
 }
+static ULONGLONG process_age(uint64_t born) {
+    FILETIME now{}; GetSystemTimeAsFileTime(&now);
+    auto ticks = (uint64_t(now.dwHighDateTime) << 32) | now.dwLowDateTime;
+    return ticks > born ? (ticks - born) / 10000 : 0;
+}
 static DWORD WINAPI worker(void*) {
     auto pid = GetCurrentProcessId(); auto born = creation_time(GetCurrentProcess());
     wchar_t name[100]{}; mapping_name(name, pid, born);
@@ -544,6 +549,9 @@ static DWORD WINAPI worker(void*) {
         MH_Uninitialize(); InterlockedExchange(&state->status, -1); return 0;
     }
     arrived = GetTickCount64();
+    // Made by the helper before this DLL came, filled by it any moment now. Never closed.
+    wchar_t place[100]{}; table_name(place, pid, born);
+    if (auto told = OpenFileMappingW(FILE_MAP_READ, FALSE, place)) known_table = static_cast<const SwapTable*>(MapViewOfFile(told, FILE_MAP_READ, 0, 0, sizeof(SwapTable)));
     ready.store(true);
     if (whole.load()) adopt_clip();
     HANDLE owner = nullptr; DWORD owner_pid = 0; uint64_t owner_born = 0;
@@ -579,6 +587,7 @@ static DWORD WINAPI worker(void*) {
         InterlockedExchange(&state->error, readers.load() | 0x100 | (whole.load() ? 0x200 : 0) | (really_exclusive.load() ? 0x400 : 0) | (asked_fullscreen.load() ? 0x800 : 0));
         // After the answer above: building the probe takes a moment, and the dashboard is waiting.
         if (tick % 5 == 0 && !blocked && whole.load()) swap_hooks();
+        if ((tick % 5 == 0 || menu_flag()) && !blocked && whole.load()) find_running(process_age(born), menu_flag());
         bool full = hands_off();
         if (full && !was_full) release_game_clip();
         was_full = full;
@@ -602,7 +611,7 @@ static DWORD WINAPI worker(void*) {
         if (!((asked() & 8) && !swap_done && GetTickCount64() - arrived < 60000) && !(state->error & 0x400)) { Sleep(100); continue; }
         for (int i = 0; i < 10; ++i) {
             Sleep(10);
-            if ((asked() & 8) && !swap_done && GetModuleHandleW(L"dxgi.dll")) break;
+            if ((asked() & 8) && !swap_done && known_table && known_table->ready && system_dxgi()) break;
             if (!(state->error & 0x400) || really_exclusive.load()) continue;
             InterlockedAnd(&state->error, ~0x400L); break;
         }

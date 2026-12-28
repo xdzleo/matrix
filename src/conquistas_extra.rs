@@ -68,6 +68,7 @@ pub(crate) fn percent(text: &str) -> String {
 fn dir() -> PathBuf {
     crate::emulators::directory().join("conquistas-dados")
 }
+pub(crate) fn pasta_dos_dados() -> PathBuf { dir() }
 
 /* ------------------------------------------------------------------ */
 /* Repacks: onde cada emulador grava                                  */
@@ -87,7 +88,18 @@ enum Format {
     CreamApi,
     /// Linhas `NOME 1 tempo`.
     Razor,
+    /// `[ACHIEVEMENTS] "NOME" = {unlocked = true, time = 1700000000}`.
+    Tenoke,
+    /// `[State] NOME=0101` e `[Time] NOME=<hexadecimal>` (3DM).
+    Estados,
+    /// `[NOME]` com alguma das chaves de "obtida" (`HaveAchieved=1`, `Unlocked=true`...).
+    Secoes,
+    /// `stats.bin` do SmartSteamEmu: binário, com o CRC-32 do nome no lugar do nome.
+    Binario,
 }
+
+/// No lugar do nome, quando o arquivo só guarda o CRC-32 dele (ver `nome_certo`).
+const CRC: &str = "crc32:";
 
 /// No lugar desta parte do caminho vai o appid de novo.
 const APPID: &str = "<appid>";
@@ -99,7 +111,8 @@ fn locations() -> Vec<(PathBuf, &'static [&'static str], Format)> {
     let local = env("LOCALAPPDATA");
     let programdata = std::env::var_os("PROGRAMDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\ProgramData"));
     let public = std::env::var_os("PUBLIC").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\Users\\Public")).join("Documents");
-    let documents = env("USERPROFILE").join("Documents");
+    // Onde o Windows diz que fica: com o OneDrive, não é `%USERPROFILE%\Documents`.
+    let documents = crate::conquistas_emu::documentos().unwrap_or_else(|| env("USERPROFILE").join("Documents"));
     use Format::*;
     vec![
         (public.join("Steam").join("CODEX"), &["achievements.ini"], Default),
@@ -119,8 +132,13 @@ fn locations() -> Vec<(PathBuf, &'static [&'static str], Format)> {
         (documents.join("SKIDROW"), &["SteamEmu", "UserStats", "achiev.ini"], Skidrow),
         (documents.join("Player"), &["SteamEmu", "UserStats", "achiev.ini"], Skidrow),
         (local.join("SKIDROW"), &["SteamEmu", "UserStats", "achiev.ini"], Skidrow),
+        (documents.join("SKIDROW"), &["SteamEmu", "stats.ini"], Skidrow),
         (appdata.join("CreamAPI"), &["stats", "CreamAPI.Achievements.cfg"], CreamApi),
         (appdata.join("SmartSteamEmu"), &["User", "Achievements.ini"], Default),
+        (appdata.join("SmartSteamEmu"), &["User", "stats.bin"], Binario),
+        (appdata.join("RLE"), &["achievements.ini"], Secoes),
+        // Jogos da EA com o emulador do anadius, que guarda pelo appid da Steam.
+        (local.join("anadius").join("LSX emu").join("achievement_watcher"), &["achievements.ini"], Secoes),
         (appdata.join(".1911"), &["achievement"], Razor),
     ]
 }
@@ -146,6 +164,106 @@ fn arquivos_em(lugares: Vec<(PathBuf, &'static [&'static str], Format)>) -> Vec<
         }
     }
     out
+}
+
+/* ------------------------------------------------------------------ */
+/* Os que gravam na pasta do próprio jogo                             */
+/* ------------------------------------------------------------------ */
+
+/* SÓ AS PASTAS DO WINDOWS ERAM OLHADAS, e muito crack grava ao lado do jogo: SKIDROW com
+ * `UserDataFolder=.` (visto no Attack on Titan 2), TENOKE, 3DM, ALI213 e o Goldberg portátil.
+ * O jogo destrancava, o arquivo mudava, e ninguém via. Aqui o que decide é o TIPO DO CRACK,
+ * nunca o nome do jogo: vale para qualquer um que grave assim. */
+
+/// Pastas que os cracks criam ao lado do jogo, e que dizem de quem é o lugar.
+const PASTAS_DE_CRACK: [&str; 4] = ["SteamEmu", "SteamData", "3DMGAME", "steam_settings"];
+
+/// Onde o crack deste jogo pode gravar dentro da pasta dele.
+#[derive(Default)]
+struct NoJogo {
+    appid: u32,
+    bases: Vec<PathBuf>,
+    /// Arquivos que a configuração do Goldberg aponta.
+    apontados: Vec<PathBuf>,
+}
+
+impl NoJogo {
+    fn de(exe: &Path) -> Self {
+        let mut bases: Vec<PathBuf> = Vec::new();
+        let Some(dir) = exe.parent().filter(|d| d.is_absolute() && d.parent().is_some()) else { return Self::default() };
+        let mut por = |p: PathBuf| if !bases.contains(&p) { bases.push(p) };
+        por(dir.to_path_buf());
+        let dll = steam_api_dir(exe).and_then(|d| Some(d.parent()?.to_path_buf()));
+        if let Some(d) = &dll { por(d.clone()); }
+        // O jogo que abre outro executável mais abaixo (Unreal) grava na pasta deste.
+        let mut fila = std::collections::VecDeque::from([(dir.to_path_buf(), 0)]);
+        while let Some((d, fundo)) = fila.pop_front() {
+            for e in std::fs::read_dir(&d).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).take(200) {
+                if PASTAS_DE_CRACK.iter().any(|n| e.file_name().eq_ignore_ascii_case(n)) { por(d.clone()); }
+                else if fundo < 3 { fila.push_back((e.path(), fundo + 1)); }
+            }
+        }
+        let appid = dll.as_deref().and_then(appid_ao_lado).unwrap_or(0);
+        let apontados = dll.as_deref().map(|d| goldberg_portatil(d, appid)).unwrap_or_default();
+        Self { appid, bases, apontados }
+    }
+
+    /// Os que existem agora. Barato: chamado a cada volta do vigia.
+    fn arquivos(&self) -> Vec<(PathBuf, u32, Format)> {
+        let mut out: Vec<(PathBuf, u32, Format)> = Vec::new();
+        let mut por = |p: PathBuf, f: Format| if p.is_file() && !out.iter().any(|(o, _, _)| *o == p) { out.push((p, self.appid, f)) };
+        for b in &self.bases {
+            por(b.join("SteamEmu").join("stats.ini"), Format::Skidrow);
+            por(b.join("SteamEmu").join("UserStats").join("achiev.ini"), Format::Skidrow);
+            por(b.join("SteamData").join("user_stats.ini"), Format::Tenoke);
+            por(b.join("user_stats.ini"), Format::Tenoke);
+            if self.appid != 0 { por(b.join("steam_settings").join(self.appid.to_string()).join("achievements.json"), Format::Goldberg); }
+            // Uma pasta por jogador.
+            for (pasta, resto, formato) in [("3DMGAME", ["stats", "achievements.ini"], Format::Estados), ("Profile", ["Stats", "Achievements.Bin"], Format::Secoes)] {
+                for e in std::fs::read_dir(b.join(pasta)).into_iter().flatten().flatten().take(50) {
+                    por(e.path().join(resto[0]).join(resto[1]), formato);
+                }
+            }
+        }
+        for p in &self.apontados { por(p.clone(), Format::Goldberg); }
+        out
+    }
+}
+
+/// O Goldberg que não grava em `%APPDATA%\GSE Saves`: a pasta que a configuração dele diz.
+fn goldberg_portatil(dll_dir: &Path, appid: u32) -> Vec<PathBuf> {
+    let mut pastas = Vec::new();
+    if let Ok(t) = std::fs::read_to_string(dll_dir.join("local_save.txt")) {
+        if let Some(l) = t.trim_start_matches('\u{feff}').lines().map(str::trim).find(|l| !l.is_empty()) { pastas.push(dll_dir.join(l)); }
+    }
+    let dito = std::fs::read(dll_dir.join("steam_settings").join("configs.user.ini")).map(|b| ini(&String::from_utf8_lossy(&b))).unwrap_or_default();
+    if let Some(s) = dito.get("user::saves") {
+        if let Some(l) = s.get("local_save_path").filter(|l| !l.is_empty()) { pastas.push(dll_dir.join(l)); }
+        if let (Some(n), Some(a)) = (s.get("saves_folder_name").filter(|n| !n.is_empty()), std::env::var_os("APPDATA")) { pastas.push(PathBuf::from(a).join(n)); }
+    }
+    pastas.into_iter().flat_map(|p| [p.join(appid.to_string()).join("achievements.json"), p.join("achievements.json")]).collect()
+}
+
+/// Todos os arquivos com as conquistas deste jogo: os das pastas do Windows e os da pasta dele.
+fn arquivos_do_jogo(exe: &Path, appid: u32) -> Vec<(PathBuf, u32, Format)> {
+    achievement_files().into_iter().filter(|(_, id, _)| *id == appid).chain(NoJogo::de(exe).arquivos()).collect()
+}
+
+/// O nome da conquista quando o arquivo só trouxe o CRC-32 dele; `None` se a lista não o tem.
+fn nome_certo(esquema: &HashMap<String, Info>, api: &str) -> Option<String> {
+    let Some(crc) = api.strip_prefix(CRC) else { return Some(api.to_string()) };
+    let crc = u32::from_str_radix(crc, 16).ok()?;
+    esquema.keys().find(|n| [n.to_string(), n.to_uppercase(), n.to_lowercase()].iter().any(|n| crate::atalhos::crc32(n.as_bytes()) == crc)).cloned()
+}
+
+/// Os CRC-32 dos nomes das obtidas num `stats.bin` do SmartSteamEmu: a quantidade, e 24 bytes
+/// por conquista (o CRC no começo, a obtida no fim). `None` se o tamanho não fecha.
+fn obtidas_do_binario(b: &[u8]) -> Option<HashSet<String>> {
+    let u = |b: &[u8], i: usize| b.get(i..i + 4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+    let n = u(b, 0)? as usize;
+    let corpo = &b[4..];
+    if n > 10_000 || corpo.len() != n * 24 { return None; }
+    Some(corpo.chunks_exact(24).filter(|c| u(c, 20) == Some(1)).filter_map(|c| Some(format!("{CRC}{:08x}", u(c, 0)?))).collect())
 }
 
 fn ini(text: &str) -> HashMap<String, HashMap<String, String>> {
@@ -193,6 +311,7 @@ fn ler_obtidas(path: &Path, format: Format) -> Option<HashSet<String>> {
     if bytes.len() > 8 * 1024 * 1024 {
         return None;
     }
+    if format == Format::Binario { return obtidas_do_binario(&bytes); }
     let text = String::from_utf8_lossy(&bytes);
     /* O ARQUIVO PEGO NO MEIO DA GRAVAÇÃO (o emulador trunca e escreve): vazio, ou um
      * JSON pela metade. Isso é "não li". Como "li e está vazio", virava a linha de
@@ -211,9 +330,16 @@ fn ler_obtidas(path: &Path, format: Format) -> Option<HashSet<String>> {
 /// intervalo no meio. Um `.ini` lido pela metade é texto válido (só faltam seções), e
 /// como linha de base faria as conquistas que faltavam saírem como novas. Fora da
 /// linha de base não precisa: o que já foi visto obtido nunca mais é novidade.
+///
+/// O ARQUIVO QUE COMEÇA VAZIO: o repack do SKIDROW traz o `stats.ini` com 0 bytes. Como "vazio"
+/// é "não li", ele ficava sem linha de base, e a primeira conquista do jogo virava a base em vez
+/// de aviso. Vazio e parado há mais de dez segundos não é gravação no meio: é nenhuma obtida.
 fn ler_estavel(path: &Path, format: Format) -> Option<(Option<SystemTime>, HashSet<String>)> {
     let data = |p: &Path| p.metadata().and_then(|m| m.modified()).ok();
     let antes = data(path);
+    if path.metadata().is_ok_and(|m| m.len() == 0) && antes.and_then(|a| a.elapsed().ok()).is_some_and(|t| t > Duration::from_secs(10)) {
+        return Some((antes, HashSet::new()));
+    }
     let primeira = ler_obtidas(path, format)?;
     std::thread::sleep(Duration::from_millis(120));
     let depois = data(path);
@@ -256,6 +382,27 @@ fn obtidas_do_texto(text: &str, format: Format) -> HashSet<String> {
                 }
             }
         }
+        Format::Tenoke => {
+            for (secao, chaves) in ini(&text) {
+                if !secao.eq_ignore_ascii_case("ACHIEVEMENTS") { continue; }
+                for (nome, valor) in chaves {
+                    if campo_da_tenoke(&valor, "unlocked") == Some("true") { out.insert(nome.trim_matches('"').to_string()); }
+                }
+            }
+        }
+        Format::Estados => {
+            for (nome, valor) in ini(&text).remove("State").unwrap_or_default() {
+                if valor == "0101" { out.insert(nome); }
+            }
+        }
+        Format::Secoes => {
+            for (nome, chaves) in ini(&text) {
+                let obtida = chaves.iter().any(|(k, v)| ["achieved", "haveachieved", "unlocked", "earned", "unlock"].contains(&k.to_ascii_lowercase().as_str())
+                    && ["1", "true", "yes"].contains(&v.to_ascii_lowercase().as_str()));
+                if obtida { out.insert(nome); }
+            }
+        }
+        Format::Binario => {}
         Format::Goldberg => {
             let Ok(value) = serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}')) else {
                 return out;
@@ -288,6 +435,11 @@ fn obtidas_do_texto(text: &str, format: Format) -> HashSet<String> {
     }
     out.retain(|n| !n.trim().is_empty());
     out
+}
+
+/// O valor de um campo de `{unlocked = true, time = 1700000000}`.
+fn campo_da_tenoke<'a>(valor: &'a str, campo: &str) -> Option<&'a str> {
+    valor.trim_matches(['{', '}', ' ']).split(',').filter_map(|p| p.split_once('=')).find(|(k, _)| k.trim().eq_ignore_ascii_case(campo)).map(|(_, v)| v.trim())
 }
 
 /* ------------------------------------------------------------------ */
@@ -478,7 +630,10 @@ fn pretty(api: &str) -> String {
 
 const GOLDBERG_MARKERS: [&[u8]; 3] = [b"GSE Saves", b"Goldberg SteamEmu Saves", b"GseSavePath"];
 
-fn is_goldberg(dll: &Path) -> bool {
+fn is_goldberg(dll: &Path) -> bool { tem_marca(dll, &GOLDBERG_MARKERS) }
+
+/// Alguma destas marcas (até 32 bytes) está dentro do arquivo.
+fn tem_marca(dll: &Path, marcas: &[&[u8]]) -> bool {
     use std::io::Read;
     let Ok(mut file) = std::fs::File::open(dll) else { return false };
     let mut buffer = vec![0u8; 1024 * 1024 + 32];
@@ -490,7 +645,7 @@ fn is_goldberg(dll: &Path) -> bool {
             return false;
         }
         let filled = carried + n;
-        if GOLDBERG_MARKERS.iter().any(|m| buffer[..filled].windows(m.len()).any(|w| w == *m)) {
+        if marcas.iter().any(|m| buffer[..filled].windows(m.len()).any(|w| w == *m)) {
             return true;
         }
         let tail = filled.min(32);
@@ -576,6 +731,72 @@ fn goldberg_schema_json(schema: &HashMap<String, Info>) -> String {
     serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into())
 }
 
+/// Antes de abrir um jogo do PC: a lista de conquistas do emulador da Steam dele, quando o
+/// crack a usa e veio sem ela. Reconhece o crack, não o jogo. Devolve o que escreveu.
+pub fn preparar_lista(exe: &Path) -> Option<PathBuf> {
+    prepare_goldberg(exe).or_else(|| prepare_skidrow(exe, steam_schema))
+}
+
+/// O `stats.ini` do SKIDROW (a versão de 2017 em diante) e o appid, pelo `steam_api.ini` ao lado
+/// da DLL. Medido com a DLL do Attack on Titan 2 numa pasta à parte: `UserDataFolder=.` é a
+/// pasta DE ONDE O JOGO FOI ABERTO (não a da DLL); qualquer outro valor, até um caminho
+/// inteiro, é `Documentos\SKIDROW\<appid>`.
+fn skidrow_stats(exe: &Path, dll: &Path) -> Option<(PathBuf, u32)> {
+    let texto = std::fs::read(dll.parent()?.join("steam_api.ini")).ok()?;
+    let jogo = ini(&String::from_utf8_lossy(&texto)).remove("GameSettings")?;
+    let pasta = jogo.get("UserDataFolder")?;
+    let appid = jogo.get("AppId")?.parse::<u32>().ok().filter(|n| *n > 0 && *n != SPACEWAR)?;
+    let base = if pasta == "." { exe.parent()?.to_path_buf() } else { crate::conquistas_emu::documentos()?.join("SKIDROW").join(appid.to_string()) };
+    Some((base.join("SteamEmu").join("stats.ini"), appid))
+}
+
+const SECOES_DO_SKIDROW: [&str; 5] = ["Achievements", "AchievementsName", "AchievementsDescription", "AchievementsHidden", "AchievementsUnlockTimes"];
+
+/* O SKIDROW SEM LISTA: o desbloqueio direto (`SetAchievement`) ele grava, mas responde que o jogo
+ * tem 0 conquistas, sem nome nenhum, e o jogo que pergunta antes não pede nenhuma. Com a lista, a
+ * resposta é a certa. NUNCA com alguma conquista já no arquivo; as outras seções ficam. */
+fn prepare_skidrow(exe: &Path, esquema: impl FnOnce(u32) -> HashMap<String, Info>) -> Option<PathBuf> {
+    let dll = steam_api_dir(exe)?;
+    let (alvo, appid) = skidrow_stats(exe, &dll)?;
+    let havia = match std::fs::read(&alvo) {
+        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => return None,
+    };
+    if ini(&havia).get("Achievements").is_some_and(|c| !c.is_empty()) || !tem_marca(&dll, &[b"AchievementsUnlockTimes"]) { return None; }
+    let esquema = esquema(appid);
+    if esquema.is_empty() { return None; }
+    std::fs::create_dir_all(alvo.parent()?).ok()?;
+    if !havia.trim().is_empty() { let _ = std::fs::copy(&alvo, alvo.with_extension("ini.matrix-backup")); }
+    let novo = alvo.with_extension("ini.matrix-novo");
+    std::fs::write(&novo, lista_do_skidrow(&havia, &esquema)).ok()?;
+    if std::fs::rename(&novo, &alvo).is_err() { let _ = std::fs::remove_file(&novo); return None; }
+    Some(alvo)
+}
+
+/// O `stats.ini` com a lista toda trancada, depois das seções que já havia e não são dela.
+fn lista_do_skidrow(havia: &str, esquema: &HashMap<String, Info>) -> String {
+    let mut out = String::new();
+    let mut fica = true;
+    for l in havia.trim_start_matches('\u{feff}').lines() {
+        let t = l.trim();
+        if t.starts_with('[') && t.ends_with(']') { fica = !SECOES_DO_SKIDROW.contains(&&t[1..t.len() - 1]); }
+        if fica { out.push_str(l); out.push_str("\r\n"); }
+    }
+    let mut nomes: Vec<&String> = esquema.keys().filter(|n| !n.contains(['=', '[', ']', '\r', '\n'])).collect();
+    nomes.sort();
+    let linha = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    for secao in SECOES_DO_SKIDROW {
+        out.push_str(&format!("[{secao}]\r\n"));
+        for n in &nomes {
+            let i = &esquema[*n];
+            let v = match secao { "AchievementsName" => linha(&i.title), "AchievementsDescription" => linha(&i.description), "AchievementsHidden" => u8::from(i.hidden).to_string(), _ => "0".into() };
+            out.push_str(&format!("{n}={v}\r\n"));
+        }
+    }
+    out
+}
+
 /// Antes de abrir um jogo do PC: se é um repack com Goldberg sem a lista de
 /// conquistas, escreve a lista. Devolve o caminho escrito, quando escreveu.
 pub fn prepare_goldberg(exe: &Path) -> Option<PathBuf> {
@@ -641,6 +862,11 @@ pub fn conquistas_funcionam(alvo: &str, nome: &str, steam_id: u32, xbox: bool) -
     if crate::emulador_aberto::sistema(exe).is_some() {
         return Err("não descobri qual jogo está aberto neste emulador".into());
     }
+    match crate::conquistas_ea::funciona(exe) {
+        Some(true) => return Ok(()),
+        Some(false) => return Err("o crack deste jogo da EA não avisa as conquistas".into()),
+        None => {}
+    }
     let Some(dll) = steam_api_dir(exe) else { return Err("este jogo não tem emulador da Steam".into()) };
     let dir = dll.parent().unwrap_or(Path::new("."));
     let settings = dir.join("steam_settings");
@@ -691,7 +917,11 @@ pub fn lista_do_aberto(alvo: &str, nome: &str, tempo: crate::trofeus_switch::Tem
 
 /// O appid de um repack: o que o emulador ao lado da DLL da Steam diz.
 pub fn appid_do_repack(exe: &Path) -> Option<u32> {
-    appid_ao_lado(steam_api_dir(exe)?.parent()?)
+    match steam_api_dir(exe) {
+        Some(dll) => appid_ao_lado(dll.parent()?),
+        // Jogo da EA: o crack não diz, mas o jogo diz o nome dele.
+        None => crate::conquistas_ea::appid(exe),
+    }
 }
 
 /// A lista inteira de conquistas de um repack (a da Steam) com as já obtidas
@@ -699,13 +929,12 @@ pub fn appid_do_repack(exe: &Path) -> Option<u32> {
 /// secretas por último. Lê a rede só na primeira vez da semana (`steam_schema`).
 pub fn lista_do_repack(exe: &Path) -> Option<(u32, Vec<Linha>)> {
     let appid = appid_do_repack(exe)?;
+    let esquema = steam_schema(appid);
     let mut obtidas = HashSet::new();
-    for (path, id, format) in achievement_files() {
-        if id == appid {
-            obtidas.extend(unlocked(&path, format));
-        }
+    for (path, _, format) in arquivos_do_jogo(exe, appid) {
+        obtidas.extend(unlocked(&path, format).iter().filter_map(|n| nome_certo(&esquema, n)));
     }
-    Some((appid, juntar(&steam_schema(appid), &obtidas)))
+    Some((appid, juntar(&esquema, &obtidas)))
 }
 
 /// Quando cada conquista foi obtida (segundos desde 1970), nos formatos que guardam a hora.
@@ -732,6 +961,19 @@ fn horas_do_texto(text: &str, format: Format) -> HashMap<String, u64> {
             let p: Vec<&str> = l.split(' ').collect();
             if let [nome, "1", hora, ..] = p[..] { por(nome, hora.trim().parse().ok()); }
         },
+        Format::Skidrow => {
+            let mut dito = ini(text);
+            // `1@...@hora` nas versões antigas; uma seção só das horas nas novas.
+            for (n, v) in dito.remove("Achievements").unwrap_or_default() { if v.contains('@') { por(&n, v.rsplit('@').next().and_then(|h| h.parse().ok())); } }
+            for (n, v) in dito.remove("AchievementsUnlockTimes").unwrap_or_default() { por(&n, v.parse().ok()); }
+        }
+        Format::Tenoke => for (_, chaves) in ini(text).into_iter().filter(|(s, _)| s.eq_ignore_ascii_case("ACHIEVEMENTS")) {
+            for (n, v) in chaves { por(n.trim_matches('"'), campo_da_tenoke(&v, "time").and_then(|h| h.parse().ok())); }
+        },
+        Format::Estados => for (n, v) in ini(text).remove("Time").unwrap_or_default() { por(&n, hex_le_u32(&v).map(u64::from)); },
+        Format::Secoes => for (nome, chaves) in ini(text) {
+            por(&nome, chaves.iter().find(|(k, _)| ["haveachievedtime", "unlocktime", "unlock_time", "earned_time", "timestamp", "time"].contains(&k.to_ascii_lowercase().as_str())).and_then(|(_, v)| v.parse().ok()));
+        },
         _ => {}
     }
     out
@@ -745,10 +987,10 @@ pub type ComHora = (String, Info, Option<u64>);
 /// internos (sempre a mesma, para quem compara com a leitura anterior).
 pub fn repack_com_hora(exe: &Path) -> Option<(u32, Vec<ComHora>)> {
     let appid = appid_do_repack(exe)?;
+    let esquema = steam_schema(appid);
     let mut obtidas: HashMap<String, u64> = HashMap::new();
-    for (path, id, format) in achievement_files() {
-        if id != appid { continue; }
-        let nomes = unlocked(&path, format);
+    for (path, _, format) in arquivos_do_jogo(exe, appid) {
+        let nomes: Vec<String> = unlocked(&path, format).iter().filter_map(|n| nome_certo(&esquema, n)).collect();
         let horas = if nomes.is_empty() { HashMap::new() } else { std::fs::read(&path).map(|b| horas_do_texto(&String::from_utf8_lossy(&b), format)).unwrap_or_default() };
         for n in nomes {
             let hora = horas.get(&n).copied().unwrap_or(0);
@@ -757,7 +999,7 @@ pub fn repack_com_hora(exe: &Path) -> Option<(u32, Vec<ComHora>)> {
             if *guardada == 0 || (hora != 0 && hora < *guardada) { *guardada = hora; }
         }
     }
-    let mut lista: Vec<ComHora> = steam_schema(appid).into_iter().map(|(api, mut i)| {
+    let mut lista: Vec<ComHora> = esquema.into_iter().map(|(api, mut i)| {
         if i.title.is_empty() { i.title = pretty(&api); }
         let quando = obtidas.get(&api.to_ascii_lowercase()).copied();
         (api, i, quando)
@@ -837,14 +1079,22 @@ pub struct RepackWatch {
 }
 
 impl RepackWatch {
-    pub fn start() -> Self {
+    /// `alvo`: o que a Biblioteca abre. Sendo um `.exe`, a pasta dele também é vigiada.
+    pub fn start(alvo: &str) -> Self {
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let quit = stop.clone();
+        let exe = PathBuf::from(alvo);
         let _ = std::thread::Builder::new().name("vitrine-conquistas-repack".into()).spawn(move || {
+            let no_jogo = if exe.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) { NoJogo::de(&exe) } else { NoJogo::default() };
+            let todos = || { let mut t = achievement_files(); t.extend(no_jogo.arquivos()); t };
+            // O que o jogo da EA pede vai para um arquivo, que já existe quando a linha de base é lida.
+            let mut da_ea = crate::conquistas_ea::Vigia::de(&exe);
+            // A mesma conquista em dois arquivos do mesmo crack é um aviso só.
+            let mut avisadas: HashSet<(u32, String)> = HashSet::new();
             // A linha de base: o que já estava obtido quando o jogo abriu.
             let mut known: HashMap<PathBuf, Base> = HashMap::new();
-            for (path, _, format) in achievement_files() {
+            for (path, _, format) in todos() {
                 // Sem leitura firme, a data fica vazia: a próxima volta tenta de novo.
                 let base = match ler_estavel(&path, format) {
                     Some((stamp, obtidas)) => Base { stamp, lida: true, obtidas },
@@ -855,7 +1105,10 @@ impl RepackWatch {
             let mut schemas: HashMap<u32, HashMap<String, Info>> = HashMap::new();
             while !quit.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(1500));
-                for (path, appid, format) in achievement_files() {
+                if let Some((arquivo, antigas)) = da_ea.as_mut().and_then(|v| v.volta()) {
+                    known.entry(arquivo).or_insert(Base { lida: true, ..Default::default() }).obtidas.extend(antigas);
+                }
+                for (path, appid, format) in todos() {
                     let stamp = path.metadata().and_then(|m| m.modified()).ok();
                     // Arquivo que surgiu depois da abertura: tudo nele é novo.
                     let entry = known.entry(path.clone()).or_insert(Base { lida: true, ..Default::default() });
@@ -871,9 +1124,13 @@ impl RepackWatch {
                     }
                     let fresh = entry.novas(stamp, ler_obtidas(&path, format));
                     for api in fresh {
-                        if schemas.get(&appid).and_then(|m| info_de(m, &api)).is_none() {
+                        let conhecida = |s: &HashMap<u32, HashMap<String, Info>>| s.get(&appid).is_some_and(|m| nome_certo(m, &api).is_some_and(|n| info_de(m, &n).is_some()));
+                        if appid != 0 && !conhecida(&schemas) {
                             schemas.insert(appid, steam_schema(appid));
                         }
+                        let vazio = HashMap::new();
+                        let Some(api) = nome_certo(schemas.get(&appid).unwrap_or(&vazio), &api) else { continue };
+                        if !avisadas.insert((appid, api.to_lowercase())) { continue; }
                         let info = schemas.get(&appid).and_then(|m| info_de(m, &api)).cloned().unwrap_or_default();
                         let event = Earned {
                             key: format!("repack:{appid}:{api}"),
@@ -1423,6 +1680,128 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    fn esquema_de(nomes: &[(&str, &str)]) -> HashMap<String, Info> {
+        nomes.iter().map(|(n, t)| (n.to_string(), Info { title: t.to_string(), description: "linha\r\numa".into(), ..Default::default() })).collect()
+    }
+
+    /// O SKIDROW com `UserDataFolder=.`: a lista entra ao lado do executável, uma vez, sem
+    /// apagar o que havia, e nunca por cima de uma conquista.
+    #[test]
+    fn skidrow_ganha_a_lista_na_pasta_de_onde_o_jogo_abre() {
+        let d = temp("skidrow").join("Jogo");
+        std::fs::create_dir_all(d.join("bin")).unwrap();
+        std::fs::create_dir_all(d.join("SteamEmu")).unwrap();
+        let exe = d.join("Jogo.exe");
+        let stats = d.join("SteamEmu").join("stats.ini");
+        std::fs::write(&exe, b"MZ").unwrap();
+        std::fs::write(d.join("bin").join("steam_api64.dll"), b"MZ AchievementsUnlockTimes").unwrap();
+        std::fs::write(d.join("bin").join("steam_api.ini"), "[GameSettings]\r\nUserDataFolder=.\r\nAppId=77\r\n").unwrap();
+        std::fs::write(&stats, "[Stats]\r\nTIROS=9\r\n[Achievements]\r\n").unwrap();
+        let esquema = |n: u32| { assert_eq!(n, 77); esquema_de(&[("ACH_B", "Bê"), ("ACH_A", "Á")]) };
+        assert_eq!(prepare_skidrow(&exe, |_| HashMap::new()), None, "sem a lista da Steam, nada muda");
+        assert_eq!(prepare_skidrow(&exe, esquema), Some(stats.clone()));
+        let t = std::fs::read_to_string(&stats).unwrap();
+        assert!(t.starts_with("[Stats]\r\nTIROS=9\r\n[Achievements]\r\nACH_A=0\r\nACH_B=0\r\n[AchievementsName]\r\nACH_A=Á\r\n"), "{t}");
+        assert!(t.contains("ACH_A=linha uma\r\n") && t.matches("[Achievements]").count() == 1);
+        assert_eq!(ler_obtidas(&stats, Format::Skidrow), Some(HashSet::new()));
+        assert_eq!(prepare_skidrow(&exe, esquema), None, "já tem lista");
+        std::fs::write(&stats, "[Achievements]\r\nACH_A=1\r\n[AchievementsUnlockTimes]\r\nACH_A=1798372248\r\n").unwrap();
+        assert_eq!(prepare_skidrow(&exe, esquema), None, "conquista obtida nunca é mexida");
+        let t = std::fs::read_to_string(&stats).unwrap();
+        assert_eq!(horas_do_texto(&t, Format::Skidrow).get("ACH_A"), Some(&1_798_372_248));
+        let _ = std::fs::remove_dir_all(d.parent().unwrap());
+    }
+
+    /// Cada crack que grava ao lado do jogo, achado pelo tipo de arquivo, sem o vizinho.
+    #[test]
+    fn o_que_o_crack_grava_na_pasta_do_jogo_e_achado() {
+        let raiz = temp("nojogo");
+        let casos: [(&str, &str, &str, Format); 5] = [
+            ("Skid", "SteamEmu/stats.ini", "[Achievements]\nACH_A=1\nACH_B=0\n", Format::Skidrow),
+            ("Tenoke", "x64/SteamData/user_stats.ini", "[ACHIEVEMENTS]\n\"ACH_A\" = {unlocked = true, time = 1700000000}\n\"ACH_B\" = {unlocked = false, time = 0}\n", Format::Tenoke),
+            ("Tresdm", "3DMGAME/Player/stats/achievements.ini", "[State]\nACH_A=0101\nACH_B=0000\n[Time]\nACH_A=00f15365\n", Format::Estados),
+            ("Ali", "Profile/ALI213/Stats/Achievements.Bin", "[ACH_A]\nHaveAchieved=1\nHaveAchievedTime=1700000000\n[ACH_B]\nHaveAchieved=0\n", Format::Secoes),
+            ("Gse", "saves/88/achievements.json", "{\"ACH_A\":{\"earned\":true,\"earned_time\":1700000000},\"ACH_B\":{\"earned\":false}}", Format::Goldberg),
+        ];
+        for (jogo, arquivo, texto, formato) in &casos {
+            let d = raiz.join(jogo);
+            let f = d.join(arquivo);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(d.join("j.exe"), b"MZ").unwrap();
+            std::fs::write(&f, texto).unwrap();
+            if *jogo == "Gse" {
+                std::fs::create_dir_all(d.join("steam_settings")).unwrap();
+                std::fs::write(d.join("steam_api64.dll"), b"MZ").unwrap();
+                std::fs::write(d.join("steam_settings/steam_appid.txt"), "88").unwrap();
+                std::fs::write(d.join("steam_settings/configs.user.ini"), "[user::saves]\nlocal_save_path=./saves\n").unwrap();
+            }
+            let achados = NoJogo::de(&d.join("j.exe")).arquivos();
+            assert_eq!(achados.len(), 1, "{jogo}: {achados:?}");
+            assert_eq!(achados[0].2, *formato, "{jogo}");
+            assert_eq!(std::fs::canonicalize(&achados[0].0).unwrap(), std::fs::canonicalize(&f).unwrap());
+            assert_eq!(unlocked(&achados[0].0, *formato), HashSet::from(["ACH_A".to_string()]), "{jogo}");
+            if *jogo != "Skid" { assert_eq!(horas_do_texto(texto, *formato).get("ACH_A"), Some(&1_700_000_000), "{jogo}"); }
+        }
+        // Sem crack nenhum: nada, e nada do vizinho.
+        std::fs::create_dir_all(raiz.join("Limpo")).unwrap();
+        assert!(NoJogo::de(&raiz.join("Limpo").join("j.exe")).arquivos().is_empty());
+        assert!(NoJogo::de(Path::new("steam://rungameid/1")).arquivos().is_empty());
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[test]
+    fn o_nome_que_so_veio_como_crc() {
+        let mut b = 2u32.to_le_bytes().to_vec();
+        for (nome, obtida) in [("ACH_A", 1u32), ("ACH_B", 0)] {
+            b.extend(crate::atalhos::crc32(nome.as_bytes()).to_le_bytes());
+            b.extend([0; 16]);
+            b.extend(obtida.to_le_bytes());
+        }
+        let obtidas = obtidas_do_binario(&b).unwrap();
+        assert_eq!(obtidas.len(), 1);
+        let esquema = esquema_de(&[("ACH_A", "a"), ("ACH_B", "b")]);
+        assert_eq!(nome_certo(&esquema, obtidas.iter().next().unwrap()), Some("ACH_A".into()));
+        assert_eq!(nome_certo(&HashMap::new(), "crc32:00000000"), None);
+        assert_eq!(nome_certo(&HashMap::new(), "ACH_X"), Some("ACH_X".into()));
+        assert_eq!(obtidas_do_binario(&b[..b.len() - 1]), None, "cortado no meio");
+        assert_eq!(obtidas_do_binario(&[]), None);
+    }
+
+    /// O vigia de verdade num jogo de mentira do SKIDROW, com o arquivo VAZIO na abertura
+    /// (como o repack vem): a primeira conquista tem de avisar, e só uma vez.
+    #[test]
+    fn a_primeira_conquista_do_arquivo_vazio_avisa() {
+        let d = temp("vazio");
+        std::fs::create_dir_all(d.join("SteamEmu")).unwrap();
+        let f = d.join("SteamEmu").join("stats.ini");
+        std::fs::write(d.join("j.exe"), b"MZ").unwrap();
+        let a = std::fs::File::create(&f).unwrap();
+        a.set_modified(SystemTime::now() - Duration::from_secs(3600)).unwrap();
+        drop(a);
+        let vigia = RepackWatch::start(&d.join("j.exe").to_string_lossy());
+        std::thread::sleep(Duration::from_millis(1200));
+        std::fs::write(&f, "[AchievementsUnlockTimes]\r\nACH_WIN_RACE=1798373009\r\n[Achievements]\r\nACH_WIN_RACE=1\r\n").unwrap();
+        let ate = std::time::Instant::now() + Duration::from_secs(8);
+        let mut vistas = Vec::new();
+        while std::time::Instant::now() < ate {
+            if let Some((e, _)) = vigia.poll() { if e.key.ends_with("ACH_WIN_RACE") { vistas.push(e.title); } }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(vistas, vec!["Win race".to_string()]);
+        drop(vigia);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Escreve a lista de verdade numa CÓPIA do crack (`EXE`), para a sonda da DLL conferir.
+    #[test]
+    #[ignore = "rede; EXE=<executável numa cópia do crack>"]
+    fn lista_real_numa_copia() {
+        let exe = PathBuf::from(std::env::var_os("EXE").unwrap());
+        println!("ESCRITA {:?}", preparar_lista(&exe));
+        println!("ARQUIVOS {:?}", NoJogo::de(&exe).arquivos());
+        if let Some((n, l)) = lista_do_repack(&exe) { println!("LISTA {n}: {} conquistas, {} obtidas: {:?}", l.len(), l.iter().filter(|c| c.obtida).count(), l.first().map(|c| c.titulo.clone())); }
+    }
+
     /// Escreve a lista no crack do Phantom Blade Zero instalado (de propósito).
     #[test]
     #[ignore]
@@ -1711,7 +2090,7 @@ mod tests {
         let ready = saves.join("1144200");
         std::fs::create_dir_all(&ready).unwrap();
         std::fs::write(ready.join("achievements.json"), r#"{"ACHIEVEMENT_A1":{"earned":true,"earned_time":1}}"#).unwrap();
-        let watch = RepackWatch::start();
+        let watch = RepackWatch::start("");
         std::thread::sleep(Duration::from_millis(2000));
         assert!(watch.poll().is_none(), "o histórico não pode virar notificação");
         std::fs::write(

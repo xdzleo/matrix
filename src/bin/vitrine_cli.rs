@@ -11,7 +11,8 @@ use std::time::Duration;
 const HELP: &str = "Vitrine CLI\n\
   vitrine_cli download <URI> --title <TITULO>\n\
   vitrine_cli download --source <URL_JSON> --match <TEXTO_UNICO>\n\
-  vitrine_cli queue\n\n\
+  vitrine_cli queue\n\
+  vitrine_cli classicos [--console ps2] [--busca zelda]\n\n\
 A Vitrine atualizada precisa estar aberta. A resposta é JSON; código 0 confirma\n\
 que a fila gravou o pedido. Repetir o mesmo endereço usa o mesmo download.\n";
 
@@ -84,6 +85,14 @@ async fn command(args: &[String]) -> Result<serde_json::Value, String> {
 
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    // A lista da aba Clássicos quem monta é o próprio Matrix, sem janela; não precisa estar aberto.
+    if args.first().is_some_and(|a| a == "classicos") {
+        let matrix = std::env::current_exe().map(|e| e.with_file_name("vitrine.exe"));
+        match matrix.and_then(|m| std::process::Command::new(m).arg("--listar-classicos").args(&args[1..]).status()) {
+            Ok(fim) => std::process::exit(fim.code().unwrap_or(1)),
+            Err(e) => { eprintln!("Não abri o vitrine.exe ao lado da CLI: {e}"); std::process::exit(1); }
+        }
+    }
     if args.is_empty() || matches!(args[0].as_str(), "--help" | "-h" | "help") {
         print!("{HELP}");
         return;

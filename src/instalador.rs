@@ -605,6 +605,41 @@ pub fn direto_disponivel() -> bool {
     innoextract().is_some() && unarc_host().is_some()
 }
 
+/* A ETAPA QUE SÓ O SETUP FAZ. Alguns repacks deixam no destino um pacote e uma correção (HDiffPatch)
+ * que o instalador deles ainda aplica depois de desempacotar. O caminho direto parava antes disso, as
+ * partes já tinham saído e o jogo ia para a biblioteca sem os sons e os carros: o Burnout Paradise
+ * ficava para sempre na tela de carregar. */
+const CORRECAO: &[&[u8]] = &[b"HDIFF13", b"HDIFF19"];
+
+/// Entre as ferramentas do setup há uma que aplica correções: nada do repack sai antes do fim.
+fn traz_etapa_final(ferramentas: &Path) -> bool {
+    std::fs::read_dir(ferramentas).into_iter().flatten().flatten().map(|e| e.path())
+        .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() < 64 << 20))
+        .filter_map(|p| std::fs::read(p).ok())
+        .any(|t| CORRECAO.iter().any(|c| t.windows(c.len()).any(|j| j == *c)))
+}
+
+/// O que ficou por aplicar no jogo desempacotado: a correção, pelo começo dela, ou o pacote, pelo nome.
+fn etapa_por_fazer(destino: &Path) -> Option<PathBuf> {
+    use std::io::Read;
+    let pendente = |p: &Path| {
+        let nome = p.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+        let mut cabeca = [0u8; 7];
+        nome.ends_with(".fgpack") || nome.contains(".fgpack.")
+            || std::fs::File::open(p).and_then(|mut f| f.read_exact(&mut cabeca)).is_ok() && CORRECAO.contains(&&cabeca[..])
+    };
+    let mut pastas = vec![destino.to_path_buf()];
+    for nivel in 0..2 {
+        let mut dentro = Vec::new();
+        for p in pastas.iter().filter_map(|p| std::fs::read_dir(p).ok()).flat_map(|e| e.flatten().map(|e| e.path())) {
+            if p.is_dir() { dentro.push(p); } else if pendente(&p) { return Some(p); }
+        }
+        if nivel == 0 { pastas = dentro; }
+    }
+    None
+}
+const POR_FAZER: &str = "este repack tem uma última etapa que só o instalador dele faz";
+
 /// Instala um repack da DODI ou da FitGirl sem o setup dele.
 ///
 /// CADA `.doi` SAI ASSIM QUE TERMINA DE SER DESEMPACOTADO, e aqui isso é certeza,
@@ -645,6 +680,9 @@ pub fn instalar_direto(setup: &Path, destino: &Path, apagar_partes: bool, progre
     for (pasta, _) in &de_antes {
         let _ = std::fs::remove_dir_all(pasta);
     }
+    if ja_terminou && etapa_por_fazer(destino).is_some() {
+        return falha(format!("{POR_FAZER}, e o jogo ficou incompleto"));
+    }
     if ja_terminou {
         progresso.fase.store(1, Ordering::Release);
         return Resultado { ok: true, codigo: Some(0), pasta: Some(destino.to_path_buf()), ..Default::default() };
@@ -671,11 +709,14 @@ pub fn instalar_direto(setup: &Path, destino: &Path, apagar_partes: bool, progre
         }
         emprestar_runtime(&trabalho.join("tmp"), &pasta_do_sistema());
         let _ = std::fs::create_dir_all(destino);
+        // Com a etapa final à vista, o repack fica inteiro até o fim (ver `traz_etapa_final`).
+        let ate_o_fim = apagar_partes && traz_etapa_final(&trabalho.join("tmp"));
+        let apagar_partes = apagar_partes && !ate_o_fim;
         /* OS OPCIONAIS SAEM QUANDO O CAMINHO DIRETO SE COMPROMETE, na primeira parte
          * liberada, e não antes de o descompactador mostrar que abre o repack: se ele não
          * abrir, quem tenta é o instalador do próprio repack, que precisa de tudo inteiro
          * (ver `instalar_tudo`). */
-        let opcionais_fora = std::cell::Cell::new(!apagar_partes);
+        let opcionais_fora = std::cell::Cell::new(!apagar_partes && !ate_o_fim);
         let tirar_opcionais = || {
             if opcionais_fora.replace(true) {
                 return;
@@ -721,9 +762,14 @@ pub fn instalar_direto(setup: &Path, destino: &Path, apagar_partes: bool, progre
         // disco: aí o "lido" é posição no arquivo, e o que ficou para trás não
         // volta a ser lido.
         let mut confere = vec![false; arquivos.len()];
+        let pronto = std::cell::Cell::new(false);
         let apagar = |i: usize, liberado: &[u64]| {
+            // A sobra pode aparecer sem a ferramenta ter sido reconhecida: daí em diante nada sai.
+            if !pronto.get() && (ate_o_fim || apagar_partes && etapa_por_fazer(destino).is_some()) {
+                return;
+            }
             tirar_opcionais();
-            if apagar_partes && std::fs::remove_file(&arquivos[i]).is_ok() {
+            if (apagar_partes || ate_o_fim) && std::fs::remove_file(&arquivos[i]).is_ok() {
                 progresso.apagadas.fetch_add(1, Ordering::Relaxed);
                 progresso.liberados.fetch_add(tamanhos[i].saturating_sub(liberado[i]), Ordering::Relaxed);
             }
@@ -806,7 +852,13 @@ pub fn instalar_direto(setup: &Path, destino: &Path, apagar_partes: bool, progre
             }
             return Err(match causa { Some(causa) => format!("{geral}: {causa}"), None => geral });
         }
-        apagar(arquivos.len() - 1, &liberado);
+        if etapa_por_fazer(destino).is_some() {
+            return Err(POR_FAZER.into());
+        }
+        pronto.set(true);
+        for i in if ate_o_fim { 0 } else { arquivos.len() - 1 }..arquivos.len() {
+            apagar(i, &liberado);
+        }
         Ok(())
     })();
     let _ = std::fs::remove_dir_all(&trabalho);
@@ -1357,7 +1409,7 @@ pub fn ultimo_extra(log: &str) -> Option<(String, String)> {
 }
 
 /// Os processos que descendem de `raiz`: (pid, nome do executável).
-fn descendentes(raiz: u32) -> Vec<(u32, String)> {
+pub(crate) fn descendentes(raiz: u32) -> Vec<(u32, String)> {
     use windows::Win32::System::Diagnostics::ToolHelp::*;
     let mut todos = Vec::new();
     unsafe {
@@ -1387,7 +1439,7 @@ fn descendentes(raiz: u32) -> Vec<(u32, String)> {
     achados
 }
 
-fn encerrar(pid: u32) {
+pub(crate) fn encerrar(pid: u32) {
     use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
     unsafe {
         if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) {
@@ -2678,16 +2730,17 @@ mod tests {
     }
 
     /// O setup rodando é achado pelo arquivo, e o código de saída dele é lido depois que ele
-    /// sai, mesmo sem ser filho da Tungsten (o `ping` do Windows, copiado como `setup.exe`).
+    /// sai, mesmo sem ser filho da Tungsten (o `cmd` do Windows, copiado como `setup.exe`; o
+    /// `ping` sai com erro no PC em que a própria máquina não responde).
     #[test]
     fn o_de_fora_e_esperado_ate_sair_com_o_codigo() {
         let pasta = pasta_de_teste("de-fora");
         let setup = pasta.join("setup.exe");
         let sistema = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-        std::fs::copy(sistema.join("System32").join("PING.EXE"), &setup).unwrap();
+        std::fs::copy(sistema.join("System32").join("cmd.exe"), &setup).unwrap();
         use std::os::windows::process::CommandExt;
         let mut filho = std::process::Command::new(&setup)
-            .args(["-n", "3", "127.0.0.1"])
+            .raw_arg("/d /c ping -n 3 127.0.0.1 >nul & exit 0")
             .stdout(std::process::Stdio::null())
             .creation_flags(0x0800_0000)
             .spawn()
@@ -2727,6 +2780,28 @@ mod tests {
         // Uma parte que não é FreeArc: o caminho direto não sabe, vale o setup.
         std::fs::write(pasta.join("fg-03.bin"), b"Rar!").unwrap();
         assert!(!e_fitgirl(&setup));
+        let _ = std::fs::remove_dir_all(&pasta);
+    }
+
+    #[test]
+    fn a_etapa_final_do_repack_e_vista_antes_e_depois() {
+        let pasta = pasta_de_teste("etapa-final");
+        std::fs::create_dir_all(pasta.join("tmp")).unwrap();
+        std::fs::write(pasta.join("tmp/unarc.dll"), b"MZ nada demais").unwrap();
+        assert!(!traz_etapa_final(&pasta.join("tmp")));
+        std::fs::write(pasta.join("tmp/hp.exe"), b"MZ....HDIFF13....").unwrap();
+        assert!(traz_etapa_final(&pasta.join("tmp")));
+        // O Burnout Paradise, na forma: o jogo com a sobra na raiz, ou uma pasta abaixo.
+        let jogo = pasta.join("jogo");
+        std::fs::create_dir_all(jogo.join("SOUND")).unwrap();
+        std::fs::write(jogo.join("BurnoutPR.exe"), b"MZ").unwrap();
+        std::fs::write(jogo.join("leia HDIFF13.txt"), b"fala de HDIFF13").unwrap();
+        assert_eq!(etapa_por_fazer(&jogo), None);
+        for (nome, dado) in [("inner.fgpack", &b"som"[..]), ("SOUND/a.x5", b"HDIFF13&\0resto"), ("b.diff", b"HDIFF19&\0")] {
+            std::fs::write(jogo.join(nome), dado).unwrap();
+            assert_eq!(etapa_por_fazer(&jogo), Some(jogo.join(nome)), "{nome}");
+            std::fs::remove_file(jogo.join(nome)).unwrap();
+        }
         let _ = std::fs::remove_dir_all(&pasta);
     }
 

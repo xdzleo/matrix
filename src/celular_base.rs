@@ -94,26 +94,6 @@ pub fn anotar_endereco(chave: &str) {
     let _ = std::fs::write(raiz_vitrine().join("celular-endereco.txt"), texto);
 }
 
-/// A regra do firewall para o celular, quando falta.
-///
-/// O INSTALADOR CRIA A REGRA, MAS A ATUALIZAÇÃO PELO MENU NÃO RODA O INSTALADOR: quem veio
-/// de uma versão anterior pelo Dashboard ficaria com o celular barrado pelo Windows. O
-/// Tungsten abre como administrador (`elevacao.rs`), então ele mesmo cria a regra: porta
-/// 8370, só a sub-rede local, o mesmo nome do instalador (que a apaga ao desinstalar).
-pub fn liberar_no_firewall() {
-    use std::os::windows::process::CommandExt;
-    const NOME: &str = "name=Tungsten (celular)";
-    let netsh = |args: &[&str]| std::process::Command::new("netsh").args(args)
-        .creation_flags(0x0800_0000).stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
-    if netsh(&["advfirewall", "firewall", "show", "rule", NOME]).is_ok_and(|s| s.success()) { return; }
-    let porta = format!("localport={PORTA}");
-    match netsh(&["advfirewall", "firewall", "add", "rule", NOME, "dir=in", "action=allow", "protocol=TCP", &porta, "remoteip=localsubnet", "profile=any"]) {
-        Ok(s) if s.success() => eprintln!("celular: regra do firewall criada"),
-        _ => eprintln!("celular: sem permissão para criar a regra do firewall"),
-    }
-}
-
 /// O código de 6 dígitos que vale pela chave: sai dela, então é o mesmo a cada abertura.
 pub fn codigo(chave: &str) -> String {
     let n = u64::from_str_radix(chave.get(..15).unwrap_or("0"), 16).unwrap_or(0);

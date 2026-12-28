@@ -118,8 +118,7 @@ pub unsafe fn allows_foreground(
     if foreground == dashboard || foreground.0.is_null() {
         return true;
     }
-    let mut pid = 0;
-    GetWindowThreadProcessId(foreground, Some(&mut pid));
+    let pid = crate::bridge_win::dono(foreground);
     if pid == std::process::id() {
         return true;
     }
@@ -134,7 +133,12 @@ pub enum ResumeState {
     Done,
     Failed,
     Cancelled,
+    /// O jogo tem a frente e a janela dele não tem tamanho: a frente volta à dashboard por um
+    /// instante, e o passo seguinte a devolve ao jogo (ver `Resume::vazia_desde`).
+    Acordar,
 }
+/// Quantas vezes acordar a janela vazia antes de deixar o jogo como está.
+const ACORDADAS: u8 = 3;
 pub struct Resume {
     target: crate::bridge_model::Target,
     ticket: u64,
@@ -148,6 +152,16 @@ pub struct Resume {
     na_frente_desde: Option<Instant>,
     /// O último pedido da frente: pedir a cada volta do laço só enche a fila de mensagens do jogo.
     pedida_ao_jogo: Option<Instant>,
+    /// A JANELA DE TAMANHO ZERO. O jogo de tela cheia exclusiva que nasce atrás da dashboard (aberto por
+    /// fora) pede a tela sem ter a frente, o Windows recusa, e a janela fica 0x0: dar a frente a ele
+    /// depois não basta (medido no Attack on Titan 2: 20 s com o foco e a dashboard à vista). Perder
+    /// e ganhar a frente de novo é o que o faz pedir a tela outra vez.
+    vazia_desde: Option<Instant>,
+    acordadas: u8,
+}
+unsafe fn sem_tamanho(janela: HWND) -> bool {
+    let mut r = windows::Win32::Foundation::RECT::default();
+    GetWindowRect(janela, &mut r).is_ok() && (r.right <= r.left || r.bottom <= r.top)
 }
 
 /// Quanto o jogo precisa ficar na frente para a retomada contar.
@@ -172,6 +186,8 @@ impl Resume {
             pedida_em: None,
             na_frente_desde: None,
             pedida_ao_jogo: None,
+            vazia_desde: None,
+            acordadas: 0,
             // Exclusive fullscreen games switch the display mode back on
             // activation; 800 ms reported failure while Lies of P was still
             // coming back.
@@ -196,6 +212,20 @@ impl Resume {
         }
         let game = crate::bridge_win::hwnd(&self.target);
         let foreground = foreground_root();
+        if foreground == game && self.acordadas < ACORDADAS && sem_tamanho(game) {
+            self.na_frente_desde = None;
+            // Uma folga: a janela que está mesmo nascendo ganha tamanho sozinha.
+            if self.vazia_desde.get_or_insert_with(Instant::now).elapsed() < Duration::from_millis(400) {
+                return ResumeState::Waiting;
+            }
+            self.vazia_desde = None;
+            self.acordadas += 1;
+            self.until = Instant::now() + Duration::from_millis(3000);
+            // O jogo precisa perceber que perdeu a frente antes de recebê-la.
+            self.pedida_ao_jogo = Some(Instant::now() + Duration::from_millis(200));
+            return ResumeState::Acordar;
+        }
+        self.vazia_desde = None;
         if foreground == game && !IsIconic(game).as_bool() {
             let desde = *self.na_frente_desde.get_or_insert_with(Instant::now);
             if desde.elapsed() >= FICAR_NA_FRENTE {

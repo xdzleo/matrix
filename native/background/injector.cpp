@@ -1,11 +1,24 @@
 #include "policy.h"
+#include "swap_table.h"
 #include <string>
+#include <thread>
 #include <vector>
 #include <cstdio>
 
 struct Handle {
     HANDLE h{};
     ~Handle() { if (h && h != INVALID_HANDLE_VALUE) CloseHandle(h); }
+};
+// The game's DLL asks for it as soon as it wakes: it is looked for while the game is being checked.
+struct Finder {
+    HANDLE mapping{}; SwapTable* table{}; std::thread thread;
+    Finder(DWORD pid, uint64_t born) {
+        wchar_t name[100]{}; table_name(name, pid, born);
+        mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(SwapTable), name);
+        table = mapping ? static_cast<SwapTable*>(MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SwapTable))) : nullptr;
+        if (table && !table->ready) thread = std::thread([this] { SwapTable t{}; if (find_swap_table(&t)) { table->stamp = t.stamp; table->size = t.size; table->place = t.place; InterlockedExchange(&table->ready, 1); } });
+    }
+    ~Finder() { if (thread.joinable()) thread.join(); if (table) UnmapViewOfFile(table); if (mapping) CloseHandle(mapping); }
 };
 struct View {
     VitrineBackground* data{};
@@ -70,6 +83,7 @@ int wmain(int argc, wchar_t** argv) {
     auto dll = std::filesystem::path(helper_path).parent_path() / L"vitrine_background.dll";
     if (!std::filesystem::is_regular_file(dll)) return fail(L"Background DLL missing", 7);
     if (InterlockedCompareExchange(&state->status, 0, 0) == 1) return 0;
+    Finder finder(pid, born);
     Handle process{OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_CREATE_THREAD
         | PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ | SYNCHRONIZE, FALSE, pid)};
     if (!process.h || creation_time(process.h) != born) return fail(L"Game refused background mode", 8);

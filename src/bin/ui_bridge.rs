@@ -38,6 +38,8 @@ impl Engine {
             UIA_AutomationIdPropertyId,
             UIA_ToggleToggleStatePropertyId,
             UIA_ValueIsReadOnlyPropertyId,
+            UIA_ClassNamePropertyId,
+            UIA_NativeWindowHandlePropertyId,
         ] {
             cache.AddProperty(id)?;
         }
@@ -69,9 +71,9 @@ impl Engine {
                     stack.push(next);
                 }
             }
-            if let Ok(child) = walker.GetFirstChildElementBuildCache(&element, &cache) {
-                stack.push(child);
-            }
+            let child = walker.GetFirstChildElementBuildCache(&element, &cache).ok();
+            let leaf = child.is_none();
+            stack.extend(child);
             if element.CachedProcessId().unwrap_or(0) as u32 != t.pid {
                 continue;
             }
@@ -113,6 +115,8 @@ impl Engine {
                 .is_ok()
             {
                 Some(Action::Expand)
+            } else if visits > 1 && leaf && painted_button(&element, &name) {
+                Some(Action::Invoke)
             } else {
                 None
             };
@@ -201,7 +205,8 @@ impl Engine {
         let result: Result<()> = match self.snapshot.rows[id].action {
             Action::Invoke => e
                 .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
-                .and_then(|p| p.Invoke()),
+                .and_then(|p| p.Invoke())
+                .or_else(|error| click_painted(e).ok_or(error)),
             Action::Toggle => e
                 .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
                 .and_then(|p| p.Toggle()),
@@ -243,6 +248,42 @@ impl Engine {
             "O aplicativo recusou a ação. Atualize ou use o modo teclado/mouse.".into()
         })
     }
+}
+/// A picture that works as a button: old launchers (Batman: Arkham Asylum) paint
+/// their options over child windows that carry the text and answer to the mouse,
+/// but offer no action to accessibility.
+unsafe fn painted_button(e: &IUIAutomationElement, name: &str) -> bool {
+    !name.trim().is_empty()
+        && name.chars().count() <= 40
+        && e.CachedControlType().is_ok_and(|t| t == UIA_PaneControlTypeId)
+        && e.CachedNativeWindowHandle().is_ok_and(|h| !h.0.is_null())
+        && e.CachedClassName().is_ok_and(|c| c.to_string().starts_with("WindowsForms10.Window."))
+}
+/// The click goes to that child window itself, and the pointer does not move.
+/// WinForms only accepts it when nothing covers that point, and the artwork does:
+/// the launcher steps outside the screen for the click and comes back.
+unsafe fn click_painted(e: &IUIAutomationElement) -> Option<()> {
+    use windows::Win32::{Foundation::{HWND, LPARAM, POINT, RECT, WPARAM}, Graphics::Gdi::ClientToScreen, UI::WindowsAndMessaging::*};
+    let h = e.CurrentNativeWindowHandle().ok().filter(|h| !h.0.is_null())?;
+    let mut r = RECT::default();
+    GetClientRect(h, &mut r).ok()?;
+    let at = LPARAM(((r.bottom / 2) << 16 | (r.right / 2) & 0xffff) as isize);
+    let (root, mut place, mut p) = (GetAncestor(h, GA_ROOT), RECT::default(), POINT { x: r.right / 2, y: r.bottom / 2 });
+    let move_to = |x: i32, y: i32| SetWindowPos(root, HWND::default(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    let covered = ClientToScreen(h, &mut p).as_bool() && WindowFromPoint(p) != h;
+    if covered {
+        GetWindowRect(root, &mut place).ok()?;
+        move_to(GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN) + 64, place.top).ok()?;
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+    PostMessageW(h, WM_MOUSEMOVE, WPARAM(0), at).ok()?;
+    PostMessageW(h, WM_LBUTTONDOWN, WPARAM(1), at).ok()?;
+    let sent = PostMessageW(h, WM_LBUTTONUP, WPARAM(0), at).ok();
+    if covered {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let _ = move_to(place.left, place.top);
+    }
+    sent
 }
 fn main() {
     unsafe {

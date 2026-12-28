@@ -483,7 +483,11 @@ fn local(path: &Path) -> Option<Artwork> {
 
 /// Sidecars are tied to a ROM basename. Generic cover.jpg is only used beside
 /// default.xex / PS3_GAME, never for all ROMs in a shared folder.
-pub fn key(game: &crate::emulators::Game) -> String {
+pub fn key(game: &crate::emulators::Game) -> String { key_com(game, "") }
+
+/// `cartao` é o nome do cartão de onde o jogo foi baixado, quando é outro (`baixado_como`): sem
+/// arte pelo código nem pelo nome do arquivo, vale a caixa dele, a mesma que o cartão mostrava.
+pub fn key_com(game: &crate::emulators::Game, cartao: &str) -> String {
     use crate::emulators::System;
     if !game.rom.is_file() {
         return String::new();
@@ -568,6 +572,7 @@ pub fn key(game: &crate::emulators::Game) -> String {
             }
         }
     }
+    if !cartao.is_empty() { any.push(Artwork::Caixa { console: game.system.label().into(), nome: cartao.into() }); }
     match any.len() {
         0 => String::new(),
         1 => encode(&any.remove(0)),

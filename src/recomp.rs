@@ -1481,7 +1481,10 @@ impl Obra {
 
 /// A árvore inteira: o setup abre compiladores e instaladores.
 fn encerrar(pid: u32) {
-    let _ = std::process::Command::new("taskkill").args(["/T", "/F", "/PID", &pid.to_string()]).creation_flags_ok().status();
+    // Quem abre os outros primeiro: morto por último, abriria mais um no meio.
+    let filhos = crate::instalador::descendentes(pid);
+    crate::instalador::encerrar(pid);
+    for (filho, _) in filhos { crate::instalador::encerrar(filho); }
 }
 
 /// Uma instalação em curso, para quem a cancela.
@@ -2367,17 +2370,6 @@ async fn laco(mut rx: mpsc::UnboundedReceiver<Comando>, partilha: Arc<Partilha>)
                 }
             }
         }
-    }
-}
-
-/// `taskkill` sem janela de console piscando.
-trait SemJanela {
-    fn creation_flags_ok(&mut self) -> &mut Self;
-}
-impl SemJanela for std::process::Command {
-    fn creation_flags_ok(&mut self) -> &mut Self {
-        use std::os::windows::process::CommandExt;
-        self.creation_flags(0x0800_0000)
     }
 }
 

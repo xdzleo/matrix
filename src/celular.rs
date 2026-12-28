@@ -83,7 +83,14 @@ impl Servidor {
         if !com_servico { return Some(servidor); }
         let (parar, portas) = (servidor.parar.clone(), servidor.portas.clone());
         let _ = std::thread::Builder::new().name("matrix-celular-servico".into()).spawn(move || {
-            celular_base::liberar_no_firewall();
+            /* O INSTALADOR CRIA A REGRA, MAS A ATUALIZAÇÃO PELO MENU NÃO RODA O INSTALADOR: quem veio de
+             * uma versão anterior pelo Dashboard ficaria com o celular barrado. O nome é o do
+             * instalador, que a apaga ao desinstalar. */
+            match crate::firewall::porta_da_casa("Tungsten (celular)", PORTA) {
+                Ok(true) => eprintln!("celular: regra do firewall criada"),
+                Ok(false) => {}
+                Err(_) => eprintln!("celular: sem permissão para criar a regra do firewall"),
+            }
             match crate::celular_servico::garantir(&parar) {
                 Ok(()) => {}
                 Err(e) if !parar.load(Ordering::SeqCst) => {
@@ -262,7 +269,7 @@ pub fn jogo_json(lib: &crate::library::Library, i: usize) -> serde_json::Value {
     let estado = if lib.instalado(i) { "instalado" } else if lib.baixando[i] <= 100 { "baixando" } else { "" };
     let capa = capa(lib, i);
     serde_json::json!({
-        "i": i, "titulo": lib.title(i), "fonte": lib.source[i].label(), "estado": estado, "origem": origem_do_jogo(lib, i),
+        "i": i, "titulo": lib.title(i), "fonte": lib.source[i].label(), "console": lib.plataforma[i], "estado": estado, "origem": origem_do_jogo(lib, i),
         // Parado no SSD pelo quick resume: abre de onde parou.
         "guardado": crate::retomar::guardado(lib.target(i)),
         "pct": if lib.baixando[i] <= 100 { lib.baixando[i] } else { 0 },
@@ -426,6 +433,17 @@ fn origem(e: &crate::achievement_watch::Earned) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// O mesmo jogo em dois consoles chegava igual ao celular: "Catálogo" nos dois.
+    #[test]
+    fn o_celular_recebe_o_console_do_jogo() {
+        let mut lib = crate::library::Library::default();
+        for (n, console) in ["PlayStation 2", "GameCube", ""].into_iter().enumerate() {
+            let i = lib.push("Resident Evil 4", crate::library::Source::Catalogue, 0, 0);
+            lib.plataforma[i] = console;
+            assert_eq!(jogo_json(&lib, n)["console"], console);
+        }
+    }
 
     #[test]
     fn recentes_em_ordem_de_desbloqueio_e_sem_entrada_estragada() {

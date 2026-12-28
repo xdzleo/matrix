@@ -123,6 +123,7 @@ section.aberta{display:block;animation:chega .16s ease-out}
 .capa img.veio{opacity:1}
 .capa .nome{font-size:14px;line-height:1.3;margin-top:7px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .capa.longe .nome{color:var(--cinza)}
+.capa .aparelho{display:block;font-size:12px;line-height:1.3;margin-top:2px;color:var(--cinza)}
 .capa .fio{position:absolute;left:8px;right:8px;bottom:8px;margin:0;background:#0009}
 .capa .selo{position:absolute;left:6px;top:6px;background:#030605d9;border-radius:6px;padding:3px 7px;font-size:12px;font-weight:700;color:var(--menta)}
 .capa:active .q{filter:brightness(1.18)}
@@ -479,7 +480,7 @@ const tempera = (t) => TEMPERAS[[...t].reduce((h, c) => (h * 31 + c.codePointAt(
 function cartao(j) {
   const arte = j.capa ? `<img loading="lazy" decoding="async" alt="" src="${esc(j.capa)}" data-loja="${j.loja || 0}">` : "";
   return `<button class="capa ${j.estado ? "" : "longe"}" data-a="jogo" data-i="${j.i}"><span class="q" style="--tempera:${tempera(j.titulo)}"><b>${esc(j.titulo)}</b>${arte}
-    ${j.guardado ? `<span class="selo">No SSD</span>` : ""}${j.estado === "baixando" ? `<span class="fio"><i style="width:${j.pct}%"></i></span>` : ""}</span><span class="nome">${esc(j.titulo)}</span></button>`;
+    ${j.guardado ? `<span class="selo">No SSD</span>` : ""}${j.estado === "baixando" ? `<span class="fio"><i style="width:${j.pct}%"></i></span>` : ""}</span><span class="nome">${esc(j.titulo)}</span>${j.console ? `<span class="aparelho">${esc(j.console)}</span>` : ""}</button>`;
 }
 // A capa que não abre no endereço fixo vai pela loja; sem nenhuma, fica o nome escrito.
 document.addEventListener("error", (ev) => {
@@ -556,7 +557,7 @@ async function folhaJogo(i) {
     const op = (j.opcoes || []).map((o, n) => `<button class="linha" data-a="baixar" data-i="${j.i}" data-n="${n}"><span class="t"><b style="overflow-wrap:anywhere">${esc(o.titulo)}</b><small>${esc([o.tamanho, o.fonte, o.data && o.data.split("-").reverse().join("/")].filter(Boolean).join(" · "))}</small></span>${ic("desce")}</button>`).join("");
     const nota = j.guardado ? "Parado no SSD pelo quick resume." : desligado && j.estado === "instalado" ? "O Matrix abre primeiro e já entra no jogo." : "";
     return `<div class="ficha"><div class="capa"><span class="q" style="--tempera:${tempera(j.titulo)}"><b>${esc(j.titulo)}</b>${j.capa ? `<img alt="" src="${esc(j.capa)}" data-loja="${j.loja || 0}">` : ""}</span></div>
-      <div><h2>${esc(j.titulo)}</h2><p class="cinza" style="margin-top:8px">${esc(j.fonte)}${j.estado === "instalado" ? ", instalado" : ""}</p></div></div>
+      <div><h2>${esc(j.titulo)}</h2><p class="cinza" style="margin-top:8px">${esc([j.console, j.fonte].filter(Boolean).join(" · "))}${j.estado === "instalado" ? ", instalado" : ""}</p></div></div>
       ${nota ? `<p>${nota}</p>` : ""}${b ? `<div class="fila">${b}</div>` : ""}${op ? `<h3>Escolha a versão</h3>${op}` : ""}`;
   };
   abre(monta(j));

@@ -176,6 +176,7 @@ pub fn jogo_instalado() -> Option<crate::installed::Game> {
         cover_url: CAPA.into(),
         store: crate::installed::Store::Vitrine,
         install_dir: pasta,
+        baixado_como: String::new(),
     })
 }
 

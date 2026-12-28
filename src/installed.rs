@@ -40,6 +40,8 @@ pub struct Game {
     pub store: Store,
     /// Onde os arquivos estão. Só para diagnóstico; nada depende disso.
     pub install_dir: PathBuf,
+    /// Clássico baixado pela Vitrine: o nome do cartão de onde ele veio, quando não é o que aparece.
+    pub baixado_como: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -323,6 +325,7 @@ pub fn jogo_da_steam(app_id: u32, name: String, install_dir: PathBuf) -> Game {
         cover_url: crate::steam::cover_url(app_id),
         store: Store::Steam,
         install_dir,
+        baixado_como: String::new(),
     }
 }
 
@@ -476,6 +479,7 @@ pub fn vitrine_games(pasta: &std::path::Path) -> Vec<Game> {
             cover_url: capa,
             store: Store::Vitrine,
             install_dir: dir,
+            baixado_como: String::new(),
         });
     }
     out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));

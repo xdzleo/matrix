@@ -1,6 +1,6 @@
 //! O MENU INICIAR DO MATRIX, que abre no botão do Windows da barra (`barra_console`): a busca, os
-//! fixados, os recentes e os botões de suspender, reiniciar e desligar. O menu do Windows (ou o do
-//! Smooth) continua na tecla Windows.
+//! fixados, os recentes e os botões de suspender, reiniciar e desligar. A tecla Windows também o abre e
+//! fecha, com a barra à vista (`tecla_windows`).
 //!
 //! PELO MOUSE: clique abre, o botão direito fixa ou tira, a roda anda na lista, e um clique fora
 //! fecha. PELO TECLADO: é só digitar; as setas andam, Enter abre, Esc limpa e depois fecha.

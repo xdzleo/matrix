@@ -128,13 +128,7 @@ fn install_with_uac() -> Result<(), String> {
 }
 
 fn run_task() -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
-    let out = std::process::Command::new(PathBuf::from(root).join("System32").join("schtasks.exe"))
-        .args(["/Run", "/TN", shared::TASK_NAME])
-        .creation_flags(0x0800_0000)
-        .output().map_err(|e| format!("schtasks: {e}"))?;
-    if out.status.success() { Ok(()) } else { Err(format!("a tarefa não iniciou: {}", String::from_utf8_lossy(&out.stderr).trim())) }
+    crate::elevacao::rodar_tarefa(shared::TASK_NAME).map_err(|e| format!("a tarefa não iniciou: {e}"))
 }
 
 impl EasyFps {

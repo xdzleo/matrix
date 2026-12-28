@@ -362,11 +362,24 @@ pub(crate) fn ordem(steam: &str, appid: u32, ordem: &[&str]) -> Result<(), Strin
     mandar_com(&auxiliar().ok_or("falta o auxiliar da Steam: reinstale o Matrix")?, steam, appid, ordem)
 }
 
+/// Como `ordem`, com a resposta inteira do auxiliar.
+pub(crate) fn perguntar(steam: &str, appid: u32, ordem: &[&str]) -> Result<serde_json::Value, String> {
+    let saida = saida_da_ordem(&auxiliar().ok_or("falta o auxiliar da Steam: reinstale o Matrix")?, steam, appid, ordem)?;
+    let v: serde_json::Value = saida.lines().last().and_then(|l| serde_json::from_str(l).ok()).ok_or("a Steam não respondeu")?;
+    match v["message"].as_str() { Some(m) => Err(m.to_string()), None => Ok(v) }
+}
+
 fn mandar_com(aux: &std::path::Path, steam: &str, appid: u32, ordem: &[&str]) -> Result<(), String> {
+    resposta_da_ordem(&saida_da_ordem(aux, steam, appid, ordem)?)
+}
+
+fn saida_da_ordem(aux: &std::path::Path, steam: &str, appid: u32, ordem: &[&str]) -> Result<String, String> {
+    if crate::area_da_pessoa::barrado("ordem à Steam") { return Err("esta é uma cópia de teste".into()); }
     let mut filho = std::process::Command::new(aux).args([steam, &appid.to_string()]).args(ordem)
         .creation_flags(CREATE_NO_WINDOW).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null()).spawn().map_err(|e| format!("o auxiliar da Steam não abriu ({e})"))?;
-    let limite = Instant::now() + Duration::from_secs(20);
+    // Abrir um jogo traz antes o save da nuvem, que pode ser grande (`CLOUD_WAIT` no auxiliar).
+    let limite = Instant::now() + Duration::from_secs(if ordem.first() == Some(&"launch") { 60 } else { 20 });
     while filho.try_wait().map_err(|e| e.to_string())?.is_none() {
         if Instant::now() > limite {
             let _ = filho.kill();
@@ -376,7 +389,7 @@ fn mandar_com(aux: &std::path::Path, steam: &str, appid: u32, ordem: &[&str]) ->
         std::thread::sleep(Duration::from_millis(20));
     }
     let saida = filho.wait_with_output().map_err(|e| e.to_string())?;
-    resposta_da_ordem(&String::from_utf8_lossy(&saida.stdout))
+    Ok(String::from_utf8_lossy(&saida.stdout).into_owned())
 }
 
 fn resposta_da_ordem(saida: &str) -> Result<(), String> {
@@ -444,7 +457,7 @@ fn baixar(appid: u32, r: &Compartilhado) {
     // 1. Pelo auxiliar: a Steam baixa quieta, sem roubar a tela.
     let sem_dialogo = aux.as_ref().is_some_and(|aux| mandar(aux, &steam, appid, "install").is_ok());
     // 2. Senão, o diálogo da própria Steam.
-    if !sem_dialogo {
+    if !sem_dialogo && !crate::area_da_pessoa::barrado("instalar pela Steam") {
         let _ = std::process::Command::new("cmd").args(["/C", "start", "", &format!("steam://install/{appid}")])
             .creation_flags(CREATE_NO_WINDOW).status();
         mudar(&|a| a.etapa = "confirme a instalação na janela da Steam".into());

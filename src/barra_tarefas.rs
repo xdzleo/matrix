@@ -106,6 +106,23 @@ fn liberado(do_cargo: bool, dados: Option<&std::path::Path>, da_pessoa: Option<&
     de_proposito || !do_cargo && da_pessoa.is_none_or(|p| dados.is_some_and(|d| igual(d, p)))
 }
 
+/// O `AppData\Local` de verdade da pessoa, sem passar pela variável que os perfis de teste trocam.
+fn local_da_pessoa() -> Option<PathBuf> {
+    use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+    unsafe {
+        SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DEFAULT, None).ok().and_then(|p| {
+            let texto = p.to_string().ok();
+            windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
+            texto.map(PathBuf::from)
+        })
+    }
+}
+
+/// Este programa está com os dados da pessoa, e não com os de um perfil de teste.
+pub(crate) fn com_os_dados_da_pessoa() -> bool {
+    liberado(false, std::env::var_os("LOCALAPPDATA").map(PathBuf::from).as_deref(), local_da_pessoa().as_deref(), false)
+}
+
 fn pode_entrar() -> bool {
     #[cfg(test)]
     if tests::AREA_ISOLADA.get() {
@@ -113,14 +130,7 @@ fn pode_entrar() -> bool {
     }
     static PODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *PODE.get_or_init(|| {
-        use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
-        let da_pessoa = unsafe {
-            SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DEFAULT, None).ok().and_then(|p| {
-                let texto = p.to_string().ok();
-                windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
-                texto.map(PathBuf::from)
-            })
-        };
+        let da_pessoa = local_da_pessoa();
         // O cargo deixa `.cargo-lock` na pasta de saída (os testes ficam um nível abaixo).
         let do_cargo = cfg!(test) || std::env::current_exe().is_ok_and(|e| e.ancestors().skip(1).take(2).any(|d| d.join(".cargo-lock").exists()));
         let pode = liberado(do_cargo, std::env::var_os("LOCALAPPDATA").map(PathBuf::from).as_deref(), da_pessoa.as_deref(),

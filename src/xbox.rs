@@ -247,6 +247,8 @@ pub enum Command {
     PresenceStart { title_id: u64 },
     /// Para de dizer.
     PresenceStop,
+    /// Relê o gamerscore, a gamertag e a foto, e mais nada (o cartão da barra).
+    Pontos,
     /// Baixa o perfil inteiro: todos os jogos e todas as conquistas (Xbox e RetroAchievements).
     BaixarPerfil,
     /// A lista de um jogo do perfil que veio sem ela (nada obtido ainda).
@@ -646,6 +648,24 @@ impl Service {
                                     }
                                 }
                                 publicar_contas(&worker);
+                            }
+                            Command::Pontos => {
+                                let Some((client, xuid)) = session.as_ref().map(|s| (s.client.clone(), s.xuid.clone())) else { continue };
+                                let worker = worker.clone();
+                                // Sem resposta fica o que havia: ninguém pediu, então ninguém é avisado.
+                                tokio::spawn(async move {
+                                    let Ok(Ok(perfil)) = tokio::time::timeout(std::time::Duration::from_secs(10), client.get_profile(&xuid)).await else { return };
+                                    let foto = {
+                                        let atual = worker.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                                        let mut novo = Snapshot { gamertag: atual.gamertag.clone(), gamerscore: atual.gamerscore.clone(), avatar_url: atual.avatar_url.clone(), ..Default::default() };
+                                        apply_profile(&mut novo, &perfil, &xuid);
+                                        // A conta pode ter sido trocada no meio.
+                                        if atual.xuid != xuid || (&novo.gamertag, &novo.gamerscore, &novo.avatar_url) == (&atual.gamertag, &atual.gamerscore, &atual.avatar_url) { return; }
+                                        Some(novo.avatar_url).filter(|f| *f != atual.avatar_url)
+                                    };
+                                    worker.publish(|s| apply_profile(s, &perfil, &xuid));
+                                    if let Some(foto) = foto { fetch_icons(&worker, &[foto]).await; }
+                                });
                             }
                             Command::BaixarPerfil => {
                                 if perfil_task.as_ref().is_some_and(|t| !t.is_finished()) { continue; }

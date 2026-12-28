@@ -34,6 +34,29 @@ pub fn pelo_cliente(alvo: &str) -> bool {
     [EPIC, UBISOFT, EA, COMANDO].iter().any(|p| alvo.starts_with(p))
 }
 
+/// O cliente que vai abrir este jogo está aberto numa área de trabalho que ninguém vê, e o jogo
+/// abriria lá com ele (ver `area_da_pessoa`): o aviso para a tela. A Steam se resolve sozinha.
+pub fn fora_da_tela(alvo: &str) -> Option<String> {
+    let exes = processos_do_cliente(alvo);
+    (!exes.is_empty() && crate::area_da_pessoa::algum_noutra(exes))
+        .then(|| format!("O cliente da loja {} está aberto fora da tela, e o jogo não apareceria. Encerre-o no Gerenciador de Tarefas e abra o jogo de novo.", loja(alvo)))
+}
+
+/// Os processos do cliente que abre este alvo. Vazio: o jogo abre sem cliente.
+fn processos_do_cliente(alvo: &str) -> &'static [&'static str] {
+    if !pelo_cliente(alvo) { return &[]; }
+    match loja(alvo) {
+        "Epic Games" => &["epicgameslauncher.exe"],
+        "Ubisoft Connect" => &["upc.exe", "ubisoftconnect.exe"],
+        "EA app" => &["eadesktop.exe", "ealauncher.exe", "origin.exe"],
+        "Battle.net" => &["battle.net.exe"],
+        "Riot Games" => &["riotclientservices.exe", "riot client.exe"],
+        // O executável da Rockstar chama-se só "Launcher.exe": vale o serviço de janela dela.
+        "Rockstar Games" => &["launcherpatcher.exe", "socialclubhelper.exe"],
+        _ => &[],
+    }
+}
+
 pub fn da_epic(alvo: &str) -> bool { alvo.starts_with(EPIC) }
 
 /// O nome da loja de um jogo daqui, pelo alvo.
@@ -157,7 +180,7 @@ fn sem_marcas(nome: &str) -> String { nome.chars().filter(|c| !matches!(c, '™'
 fn jogo(nome: &str, alvo: String, pasta: &str) -> Option<Game> {
     let (nome, install_dir) = (sem_marcas(nome), PathBuf::from(pasta.replace('/', "\\")));
     if nome.is_empty() || !install_dir.is_absolute() || install_dir.parent().is_none() || !install_dir.is_dir() { return None; }
-    Some(Game { name: nome, app_id: 0, target: alvo, cover_url: String::new(), store: Store::Vitrine, install_dir })
+    Some(Game { name: nome, app_id: 0, target: alvo, cover_url: String::new(), store: Store::Vitrine, install_dir, baixado_como: String::new() })
 }
 
 fn ubisoft(d: &[Desinstalavel]) -> Vec<Game> {
@@ -282,7 +305,7 @@ fn ler_item(json: &[u8]) -> Option<Game> {
     let (ns, item) = (t("CatalogNamespace"), t("CatalogItemId"));
     if !limpo(app) { return None; }
     let id = if limpo(ns) && limpo(item) { format!("{ns}%3A{item}%3A{app}") } else { app.to_string() };
-    Some(Game { name: nome, app_id: 0, target: format!("{EPIC}{id}?action=launch&silent=true"), cover_url: String::new(), store: Store::Vitrine, install_dir: pasta })
+    Some(Game { name: nome, app_id: 0, target: format!("{EPIC}{id}?action=launch&silent=true"), cover_url: String::new(), store: Store::Vitrine, install_dir: pasta, baixado_como: String::new() })
 }
 
 fn gog() -> Vec<Game> {
@@ -299,12 +322,21 @@ fn do_registro(nome: &str, exe: &str, pasta: &str, principal: &str, parametros: 
     // Um extra depende do jogo; e um clássico do DOSBox não abre sem os parâmetros dele.
     if nome.is_empty() || !principal.is_empty() || !parametros.is_empty() || !crate::installed::is_playable_local_target(exe) { return None; }
     let install_dir = Some(PathBuf::from(pasta)).filter(|p| p.is_dir()).or_else(|| Path::new(exe).parent().map(Path::to_path_buf))?;
-    Some(Game { name: nome.into(), app_id: 0, target: exe.into(), cover_url: String::new(), store: Store::Vitrine, install_dir })
+    Some(Game { name: nome.into(), app_id: 0, target: exe.into(), cover_url: String::new(), store: Store::Vitrine, install_dir, baixado_como: String::new() })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cada_loja_diz_o_processo_do_cliente() {
+        for a in ["com.epicgames.launcher://apps/x", "uplay://launch/1/0", "origin2://game/launch?offerIds=1", "vitrine-loja:rockstar/x", "vitrine-loja:battlenet/D3", "vitrine-loja:riot/a.b"] {
+            assert!(!processos_do_cliente(a).is_empty(), "{a}");
+            assert!(processos_do_cliente(a).iter().all(|p| *p == p.to_lowercase()), "{a}");
+        }
+        for a in ["C:\\Jogos\\a.exe", "steam://rungameid/1"] { assert!(processos_do_cliente(a).is_empty() && fora_da_tela(a).is_none(), "{a}"); }
+    }
 
     #[test]
     fn le_os_manifestos_da_epic() {
@@ -367,7 +399,7 @@ mod tests {
 
     #[test]
     fn o_jogo_comprado_na_steam_nao_entra_duas_vezes() {
-        let g = |nome: &str, alvo: &str, pasta: &str| Game { name: nome.into(), app_id: 0, target: alvo.into(), cover_url: String::new(), store: Store::Vitrine, install_dir: pasta.into() };
+        let g = |nome: &str, alvo: &str, pasta: &str| Game { name: nome.into(), app_id: 0, target: alvo.into(), cover_url: String::new(), store: Store::Vitrine, install_dir: pasta.into(), baixado_como: String::new() };
         let mut v = vec![g("Far Cry 6", "com.epicgames.launcher://apps/x", "D:\\Epic\\FarCry6")];
         juntar(&mut v, [
             g("Far Cry 6", "uplay://launch/5266/0", "d:/epic/farcry6/"),

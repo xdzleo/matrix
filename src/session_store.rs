@@ -131,6 +131,13 @@ impl Store {
         history
     }
     pub fn begin(&mut self, active: Active) -> std::io::Result<()> {
+        self.entrar(active, 1)
+    }
+    /// O jogo que já estava aberto voltou para a frente: é a mesma partida, e não mais uma.
+    pub fn de_novo(&mut self, active: Active) -> std::io::Result<()> {
+        self.entrar(active, 0)
+    }
+    fn entrar(&mut self, active: Active, partidas: u64) -> std::io::Result<()> {
         if !self.data.history.contains_key(&active.target) && self.data.history.len() >= 4096 {
             if let Some(oldest) = self
                 .data
@@ -143,7 +150,7 @@ impl Store {
             }
         }
         let played = self.data.history.entry(active.target.clone()).or_default();
-        played.sessions = played.sessions.saturating_add(1);
+        played.sessions = played.sessions.saturating_add(partidas);
         played.last_played = played.last_played.max(active.checkpoint);
         self.data.active = Some(active);
         self.save()

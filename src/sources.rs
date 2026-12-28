@@ -551,6 +551,8 @@ pub struct Entry {
     /// A plataforma do cartão, como a fonte diz ("ps2"); vazia nos de PC. Todas as opções
     /// são dela.
     pub platform: String,
+    /// Eram cartões com nomes diferentes (ver `mesmo_classico`): os outros nomes estão nas opções.
+    pub juntado: bool,
 }
 
 impl Entry {
@@ -600,7 +602,7 @@ pub fn group_by_game(sources: &[Source], steam: Option<&crate::steam::Index>) ->
             juntos.por(&source.name, baixar, d.uris.iter().map(String::as_str), steam);
         }
     }
-    juntos.pronto()
+    juntos.pronto(None)
 }
 
 /// Um download de uma fonte, com o texto ainda no arquivo de onde ele foi lido.
@@ -619,6 +621,11 @@ struct Agrupador {
     /// A chave de cada jogo → a posição dele em `jogos`, que é a ordem em que apareceu.
     chaves: crate::mapa_junto::MapaJunto,
     opcoes: crate::opcoes::Juntando,
+    /// A melhor região de cada jogo (ver `mesmo_classico::regiao`).
+    regioes: Vec<u8>,
+    /// "Mortal Shell + Rotten Autumn", com o que a loja diz do primeiro: (jogo, número, nome). Se o
+    /// resto é expansão ou outro jogo, só se sabe com todos à vista (ver `mesmo_classico::juntar`).
+    somados: Vec<(u32, u32, String)>,
 }
 
 impl Agrupador {
@@ -628,28 +635,38 @@ impl Agrupador {
         let Some(uri) = best_uri(uris) else { return false };
         /* O NOME DO CARTÃO SEM O QUE AS FONTES PÕEM NA FRENTE: "5749 - Solatorobo" virava
          * um cartão chamado "5749", e "[PS VR] Arca's Path VR" ficava com a etiqueta. */
-        let sem_frente = crate::steam::sem_prefixo(download.title);
-        let cleaned = crate::steam::strip_repack_noise(sem_frente.as_deref().unwrap_or(download.title));
-        let cleaned = crate::steam::artigo_na_frente(cleaned.trim()).unwrap_or(cleaned);
-        let console = crate::library::console_do_codigo(download.platform);
-        // "Outros consoles" são vários: cada código é um.
-        let console = if console == "Outros consoles" { download.platform.trim() } else { console };
+        let console = crate::mesmo_classico::grupo(download.platform);
         /* NO CONSOLE, O SUBTÍTULO FAZ PARTE DO NOME ("Pokemon - Ruby Version"): cortado no
          * traço, a série inteira virava um cartão só, com o Ocarina e o Majora's Mask
          * dentro do mesmo "Legend of Zelda, The". */
-        let cleaned = if console.is_empty() { cleaned } else { crate::steam::nome_de_console(download.title) };
+        let cleaned = if console.is_empty() {
+            let sem_frente = crate::steam::sem_prefixo(download.title);
+            let cleaned = crate::steam::strip_repack_noise(sem_frente.as_deref().unwrap_or(download.title));
+            crate::steam::artigo_na_frente(cleaned.trim()).unwrap_or(cleaned)
+        } else { crate::steam::nome_de_console(download.title) };
         let cleaned = cleaned.trim();
         /* O NÚMERO E O NOME DA STEAM só valem para PC e console de agora; e, com
          * subtítulo, só quando a Steam tem o nome inteiro. */
+        let mut do_primeiro = None;
         let appid = steam.filter(|_| console.is_empty() || crate::library::console_de_agora(console)).and_then(|index| {
-            let id = index.find(download.title)?;
-            let inteiro = console.is_empty() || !cleaned.contains(" - ")
-                || index.name(id).is_some_and(|n| crate::steam::chave(n) == crate::steam::chave(cleaned));
-            inteiro.then_some(id)
+            // De console, o nome inteiro primeiro: "Sniper Elite v2 Remastered" não é o "Sniper Elite".
+            let id = if console.is_empty() || !crate::steam::so_latino(cleaned) { None } else { index.exato(cleaned) }.or_else(|| index.find(download.title))?;
+            if console.is_empty() { return Some(id); }
+            let nome = index.name(id)?;
+            if cleaned.contains(" - ") && crate::steam::chave(nome) != crate::steam::chave(cleaned) { return None; }
+            /* VÁRIOS JOGOS NUM PACOTE NÃO SÃO O PRIMEIRO DELES: "Deponia / Chaos on Deponia" ia para
+             * dentro do cartão do Deponia. */
+            let varios = cleaned.contains(" / ") || cleaned.contains(" + ");
+            let da_loja = crate::steam::chave_solta(nome);
+            let um_deles = varios && cleaned.split(" / ").flat_map(|p| p.split(" + ")).any(|p| crate::steam::chave_solta(p) == da_loja)
+                && crate::steam::chave_solta(cleaned) != da_loja;
+            if um_deles && cleaned.split(" + ").next().is_some_and(|p| crate::steam::chave_solta(p) == da_loja) { do_primeiro = Some((id, nome.trim().to_string())); }
+            (!um_deles).then_some(id)
         });
         let key = match appid {
             Some(id) => format!("{console}|steam:{id}"),
-            None => format!("{console}|nome:{}", crate::steam::normalize(cleaned)),
+            None if console.is_empty() => format!("|nome:{}", crate::steam::normalize(cleaned)),
+            None => format!("{console}|nome:{}", crate::steam::chave_de_console(cleaned)),
         };
         let jogo = match self.chaves.get(&key) {
             Some(jogo) => jogo,
@@ -666,18 +683,27 @@ impl Agrupador {
                     platform: download.platform.to_string(),
                     options: Opcoes::default(),
                     appid: appid.unwrap_or(0),
+                    juntado: false,
                 });
+                self.regioes.push(u8::MAX);
+                if let Some((id, nome)) = do_primeiro { self.somados.push((jogo, id, nome)); }
                 self.chaves.por(&key, jogo, |antes, _| antes);
                 jogo
             }
         };
+        if !console.is_empty() {
+            let r = &mut self.regioes[jogo as usize];
+            *r = (*r).min(crate::mesmo_classico::regiao(download.title));
+        }
         self.opcoes.por(jogo, fonte, download.title, download.file_size, download.upload_date, uri, download.platform);
         true
     }
 
-    fn pronto(self) -> Vec<Entry> {
-        let Self { mut jogos, chaves, opcoes } = self;
+    /// `raiz`: a pasta com a base do LaunchBox, que diz quais nomes são o mesmo jogo de console.
+    fn pronto(self, raiz: Option<&std::path::Path>) -> Vec<Entry> {
+        let Self { mut jogos, chaves, mut opcoes, regioes, somados } = self;
         drop(chaves);
+        if let Some(raiz) = raiz { opcoes.renumerar(&crate::mesmo_classico::juntar(&mut jogos, &regioes, &somados, raiz)); }
         let delas = opcoes.pronto(jogos.len());
         for (jogo, dele) in jogos.iter_mut().zip(delas) { jogo.options = dele; }
         // O nome em minúsculas uma vez por jogo, e não duas por comparação. A ordem é a mesma.
@@ -1540,7 +1566,7 @@ fn publish_cached(
     /* UM CARTÃO POR JOGO, com as opções de todas as fontes dentro — o mesmo
      * jogo aparece em várias fontes e às vezes várias vezes na mesma. A arte
      * vem do catálogo da Steam, casada pelo nome; sem casamento, degradê. */
-    let mut titles = juntos.pronto();
+    let mut titles = juntos.pronto(Some(catalogue.root()));
     por_as_capas(&mut titles, catalogue.root());
 
     let total = titles.len();
@@ -1572,9 +1598,21 @@ fn publish_cached(
 fn por_as_capas(titles: &mut [Entry], raiz: &std::path::Path) {
     /* O JOGO DE CONSOLE, a caixa daquele console. Vem antes do índice geral, que casa só o
      * nome e prefere a versão de PC. */
+    // Os que levam a caixa do próprio jogo, pelo nome inteiro, e não a de um nome parecido.
+    let mut certos = std::collections::HashSet::new();
+    let certa = |t: &Entry, quem_e: &dyn Fn(&str) -> Option<String>| quem_e(&t.title)
+        .or_else(|| if t.juntado { t.options.iter().find_map(|o| quem_e(&crate::steam::nome_de_console(o.title))) } else { None })
+        // "Disney Infinity 3.0" e "Disney Infinity 3.0 Edition" são um cartão só, e a caixa pode estar com o outro nome.
+        .or_else(|| t.options.iter().filter(|o| o.title.contains("dition")).map(|o| crate::steam::nome_de_console(o.title))
+            .filter(|nome| *nome != t.title && crate::steam::chave_de_console(nome) == crate::steam::chave_de_console(&t.title)).find_map(|nome| quem_e(&nome)));
     if titles.iter().any(|t| t.cover_url.is_empty() && !t.de_pc()) {
         if let Some(caixas) = crate::launchbox::Consoles::load(raiz) {
-            for t in titles.iter_mut().filter(|t| t.cover_url.is_empty() && !t.de_pc()) {
+            for (n, t) in titles.iter_mut().enumerate().filter(|(_, t)| t.cover_url.is_empty() && !t.de_pc()) {
+                if let Some(url) = certa(t, &|nome| caixas.quem_e(nome, &t.platform).map(crate::launchbox::endereco)) {
+                    t.cover_url = url;
+                    certos.insert(n);
+                    continue;
+                }
                 // As opções são o mesmo jogo escrito de jeitos diferentes; três bastam.
                 let achada = std::iter::once(t.title.as_str()).chain(t.options.iter().take(3).map(|o| o.title))
                     .find_map(|nome| caixas.cover(nome, &t.platform));
@@ -1585,13 +1623,32 @@ fn por_as_capas(titles: &mut [Entry], raiz: &std::path::Path) {
     // Quem a Steam não casou tenta a caixa do LaunchBox (ver launchbox.rs).
     if titles.iter().any(|t| t.cover_url.is_empty()) {
         if let Some(caixas) = crate::launchbox::Index::load(raiz) {
-            for t in titles.iter_mut().filter(|t| t.cover_url.is_empty()) {
+            for (n, t) in titles.iter_mut().enumerate().filter(|(_, t)| t.cover_url.is_empty()) {
+                if !t.de_pc() {
+                    if let Some(url) = certa(t, &|nome| caixas.quem_e(nome).map(crate::launchbox::endereco)) {
+                        t.cover_url = url;
+                        certos.insert(n);
+                        continue;
+                    }
+                }
                 let achada = if t.de_pc() { t.options.first().and_then(|o| caixas.cover(o.title)).or_else(|| caixas.cover(&t.title)) } else { caixas.cover_de_console(&t.title) };
                 if let Some(url) = achada {
                     t.cover_url = url;
                 }
             }
         }
+    }
+    /* A CAPA É DE UM JOGO SÓ. "Alien Trilogy + Resurrection" e "Tales of Xillia + Tales of Xillia 2"
+     * casam com a caixa do primeiro, que já tem o cartão dele: ficavam dois iguais. Só a edição, a
+     * versão e a demonstração do mesmo jogo ficam com ela. */
+    let donas: std::collections::HashSet<(&str, String)> = certos.iter().map(|&n| (titles[n].console(), titles[n].cover_url.clone())).collect();
+    for (n, t) in titles.iter_mut().enumerate().filter(|(_, t)| t.appid == 0 && !t.cover_url.is_empty() && !t.de_pc()) {
+        if certos.contains(&n) || !donas.contains(&(t.console(), t.cover_url.clone())) { continue; }
+        // Dois nomes, um em cada escrita, são um jogo; dois nomes que se leem são um pacote.
+        let nomes: Vec<String> = crate::steam::partes_do_nome(&t.title).into_iter().filter(|p| crate::steam::so_latino(p)).collect();
+        let ultima = nomes.first().unwrap_or(&t.title).rsplit(' ').next().unwrap_or_default().to_lowercase();
+        let do_mesmo = !t.title.contains(" + ") && nomes.len() < 2 && matches!(ultima.as_str(), "edition" | "version" | "cut" | "demo" | "beta" | "trial" | "hd" | "remaster" | "remastered");
+        if !do_mesmo { t.cover_url.clear(); }
     }
     /* SWITCH 2: o nome sozinho casa com o jogo antigo de mesmo nome (o Ocarina
      * vinha com a arte do N64). A ordem: a caixa de Switch 2 do LaunchBox (em pé,
@@ -2465,6 +2522,26 @@ fn real_catalogue_groups_by_game() {
     }
 }
 
+/// O catálogo de uma pasta da Vitrine como a tela o monta, com as capas, só do que está no disco:
+/// não baixa nem grava nada (`mesmo_classico::listar`).
+pub fn do_disco(raiz: &std::path::Path) -> Vec<Entry> {
+    let mut index = std::fs::read(crate::steam::Index::cache_path(raiz)).ok().and_then(|b| crate::steam::Index::parse(&b).ok());
+    if let Some(index) = index.as_mut() { aprender_buscas(index, raiz); }
+    let catalogue = Catalogue { root: raiz.to_path_buf() };
+    let mut juntos = Agrupador::default();
+    for url in catalogue.urls() {
+        let bytes = std::fs::read(catalogue.cache_path(&url)).unwrap_or_default();
+        let Ok(fonte) = serde_json::from_slice::<Lida>(&bytes) else { continue };
+        for d in &fonte.downloads {
+            let baixar = Baixar { title: &d.title, file_size: d.file_size.as_deref().unwrap_or_default(), upload_date: d.upload_date.as_deref().unwrap_or_default(), platform: &d.platform };
+            juntos.por(&fonte.name, baixar, d.uris.iter().map(|u| &**u), index.as_ref());
+        }
+    }
+    let mut titulos = juntos.pronto(Some(raiz));
+    por_as_capas(&mut titulos, raiz);
+    titulos
+}
+
 /// O catálogo agrupado de uma pasta da Vitrine, como a tela o monta. Só testes.
 #[cfg(test)]
 pub fn auditoria_titulos(perfil: &std::path::Path) -> Vec<Entry> {
@@ -2472,7 +2549,14 @@ pub fn auditoria_titulos(perfil: &std::path::Path) -> Vec<Entry> {
     aprender_buscas(&mut index, perfil);
     let sources: Vec<Source> = std::fs::read_dir(perfil.join("fontes")).unwrap().flatten()
         .filter_map(|e| Source::parse(&std::fs::read(e.path()).ok()?).ok()).collect();
-    group_by_game(&sources, Some(&index))
+    let mut juntos = Agrupador::default();
+    for source in &sources {
+        for d in &source.downloads {
+            let baixar = Baixar { title: &d.title, file_size: "", upload_date: "", platform: &d.platform };
+            juntos.por(&source.name, baixar, d.uris.iter().map(String::as_str), Some(&index));
+        }
+    }
+    juntos.pronto(Some(perfil))
 }
 
 /// A AUDITORIA DAS CAPAS: `VITRINE_PERFIL` é uma pasta da Vitrine (`fontes`, `capas`,
@@ -2560,6 +2644,90 @@ fn same_game_from_many_sources_becomes_one_card_with_options() {
     let pc = Source::parse(br#"{"name":"B","downloads":[{"title":"Hollow Knight v1.5","uris":["https://gofile.io/d/z"]}]}"#).unwrap();
     let os_dois = group_by_game(&[console("A"), pc], Some(&index));
     assert_eq!(os_dois.iter().map(|e| (e.platform.as_str(), e.options.len())).collect::<Vec<_>>(), [("ns", 1), ("", 1)], "um cartão para cada, com o download dele");
+}
+
+/// UM CARTÃO POR JOGO EM CADA CONSOLE, com a base do LaunchBox dizendo quais nomes são o mesmo.
+#[cfg(test)]
+fn classicos_de_teste(pasta: &str, downloads: &[(&str, &str)], consoles: &str, geral: &str, steam: Option<&crate::steam::Index>) -> Vec<Entry> {
+    let raiz = std::env::temp_dir().join(format!("vitrine-{pasta}-{}", std::process::id()));
+    std::fs::create_dir_all(&raiz).unwrap();
+    std::fs::write(crate::launchbox::consoles_path(&raiz), consoles).unwrap();
+    std::fs::write(crate::launchbox::index_path(&raiz), geral).unwrap();
+    let mut juntos = Agrupador::default();
+    for (n, (title, platform)) in downloads.iter().enumerate() {
+        let uri = format!("https://gofile.io/d/{n}");
+        assert!(juntos.por("A", Baixar { title, file_size: "", upload_date: "", platform }, [uri.as_str()].into_iter(), steam));
+    }
+    let mut jogos = juntos.pronto(Some(&raiz));
+    por_as_capas(&mut jogos, &raiz);
+    let _ = std::fs::remove_dir_all(&raiz);
+    jogos
+}
+#[cfg(test)]
+fn resumo_de_teste(jogos: &[Entry]) -> Vec<(&str, &str, usize, &str)> {
+    let mut v: Vec<_> = jogos.iter().map(|j| (j.console(), j.title.as_str(), j.options.len(), j.cover_url.rsplit('/').next().unwrap_or(""))).collect();
+    v.sort_unstable();
+    v
+}
+
+#[cfg(test)]
+#[test]
+fn os_nomes_do_mesmo_classico_viram_um_cartao() {
+    let jogos = classicos_de_teste("juntar", &[
+        ("Biohazard 4 (Japan)", "ps2"), ("Resident Evil 4 (USA)", "ps2"), ("Resident Evil 4 [RUS|PAL]", "PS2"), ("Biohazard 4 (Japan)", "gc"), ("Resident Evil 4 (USA)", "gc"),
+        // Grafias que a base não conhece.
+        ("Simpsons, The - Hit & Run (USA)", "xbox"), ("The Simpsons Hit And Run [ENG]", "xbox"),
+        // Parecidos que a base diz que são dois.
+        ("BioShock Infinite [USA]", "ps3"), ("BioShock Infinite - The Complete Edition [USA]", "ps3"),
+        // O PS1 empacotado para PSP é o mesmo jogo de PS1.
+        ("Crash Bandicoot [SCUS-94900]", "ps1"), ("Crash Bandicoot [FULL][ENG]", "psx_psp"),
+        ("Тачки 2 [RUS]", "ps1"), ("Шрек 2 [RUS]", "ps1"),
+        // O mesmo jogo num site de tradução, com o número do primeiro e com a expansão.
+        ("Crash Bandicoot - PTBR - PS1 - Download em Português Traduzido ISO", "ps1"), ("Crash Bandicoot 1 [RUS]", "ps1"), ("Crash Bandicoot + The Lost Stage [RUS]", "ps1"),
+    ], "Sony Playstation 2\tresidentevil4\tre4.jpg\nSony Playstation 2\tbiohazard4\tre4.jpg\nNintendo GameCube\tresidentevil4\tre4gc.jpg\nNintendo GameCube\tbiohazard4\tre4gc.jpg\nSony Playstation 3\tbioshockinfinite\tbio.jpg\nSony Playstation 3\tbioshockinfinitethecompleteedition\tbiocompleta.jpg\nSony Playstation\tcrashbandicoot\tcrash.jpg\n", "2\tdois.jpg\nresidentevil5\tre5.jpg\n", None);
+    assert_eq!(resumo_de_teste(&jogos), [
+        ("GameCube", "Resident Evil 4", 2, "re4gc.jpg"),
+        ("PlayStation", "Crash Bandicoot", 5, "crash.jpg"),
+        ("PlayStation", "Тачки 2", 1, ""),
+        ("PlayStation", "Шрек 2", 1, ""),
+        ("PlayStation 2", "Resident Evil 4", 3, "re4.jpg"),
+        ("PlayStation 3", "BioShock Infinite", 1, "bio.jpg"),
+        ("PlayStation 3", "BioShock Infinite - The Complete Edition", 1, "biocompleta.jpg"),
+        ("Xbox", "The Simpsons - Hit & Run", 2, ""),
+    ]);
+    // Nenhum download se perde, e o outro nome continua com o jogo.
+    let ps2 = jogos.iter().find(|j| j.console() == "PlayStation 2").unwrap();
+    let mut uris: Vec<_> = ps2.options.iter().map(|o| o.uri()).collect();
+    uris.sort_unstable();
+    assert_eq!(uris, ["https://gofile.io/d/0", "https://gofile.io/d/1", "https://gofile.io/d/2"]);
+    assert_eq!((ps2.juntado, crate::mesmo_classico::outros_nomes(ps2).as_str()), (true, "Biohazard 4"));
+}
+
+/// Dois jogos de números diferentes na Steam nunca são um, e o pacote não entra no cartão do primeiro
+/// jogo dele nem leva a capa dele.
+#[cfg(test)]
+#[test]
+fn o_pacote_nao_e_o_primeiro_jogo_dele() {
+    let index = crate::steam::Index::parse(br#"[{"appid":214340,"name":"Deponia"},{"appid":10,"name":"Aurora"},{"appid":11,"name":"Aurora Edition"}]"#).unwrap();
+    let jogos = classicos_de_teste("pacote", &[
+        ("Deponia [NSZ]", "ns"), ("Deponia / Chaos on Deponia [NSZ]", "ns"),
+        ("Alien Trilogy [ENG]", "ps1"), ("Alien Trilogy + Alien Resurrection [ENG]", "ps1"), ("Tales of Xillia [ENG]", "ps3"), ("Tales of Xillia + Tales of Xillia 2 [ENG]", "ps3"),
+        ("2 Games in 1 - A Bug + B Side (Europe)", "gba"), ("2 Games in 1 - C Dog + D Cat (Europe)", "gba"),
+        ("Hissatsu Station V2 (Japan)", "ps2"), ("Hissatsu Station V3 (Japan)", "ps2"),
+        ("Tekken 2 [ENG]", "ps1"), ("Tekken 2 + 3 [ENG]", "ps1"),
+    ], "Sony Playstation\talientrilogy\talien.jpg\nSony Playstation\talienresurrection\tresurrection.jpg\nSony Playstation 3\ttalesofxillia\txillia.jpg\nSony Playstation 3\ttalesofxillia2\txillia2.jpg\n", "x\tx.jpg\n", Some(&index));
+    assert_eq!(jogos.len(), 12, "{:?}", resumo_de_teste(&jogos));
+    let de = |nome: &str| jogos.iter().find(|j| j.title == nome).unwrap_or_else(|| panic!("{nome}: {:?}", resumo_de_teste(&jogos)));
+    // A expansão, com o jogo na lista e sem ele, é o jogo; a capa e o nome são os da loja.
+    let index = crate::steam::Index::parse(br#"[{"appid":1110910,"name":"Mortal Shell"},{"appid":323190,"name":"Frostpunk"}]"#).unwrap();
+    let com_expansao = classicos_de_teste("expansao", &[
+        ("Mortal Shell: Complete edition + The Virtuous Cycle + Rotten Autumn [NSZ]", "ns"), ("Mortal Shell + The Virtuous Cycle [NSZ]", "ns"),
+        ("Frostpunk [NSZ]", "ns"), ("Frostpunk + The Last Autumn, On The Edge [NSZ]", "ns"),
+    ], "Sony Playstation 3\tx\tx.jpg\n", "x\tx.jpg\n", Some(&index));
+    assert_eq!(resumo_de_teste(&com_expansao), [("Nintendo Switch", "Frostpunk", 2, "library_600x900.jpg"), ("Nintendo Switch", "Mortal Shell", 2, "library_600x900.jpg")]);
+    assert_eq!((de("Deponia").appid, de("Deponia / Chaos on Deponia").appid), (214340, 0));
+    assert!(de("Alien Trilogy").cover_url.ends_with("/alien.jpg") && de("Tales of Xillia").cover_url.ends_with("/xillia.jpg"));
+    for pacote in ["Alien Trilogy + Alien Resurrection", "Tales of Xillia + Tales of Xillia 2", "Deponia / Chaos on Deponia"] { assert_eq!(de(pacote).cover_url, "", "{pacote}"); }
 }
 
 /// O God of War das fontes: o de PC, o de PS2 e o de PS5 são três cartões. Só os de agora

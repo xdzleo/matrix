@@ -30,6 +30,11 @@ static LACO: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new
 static ATIVA: AtomicBool = AtomicBool::new(false);
 /// Uma janela está sendo arrastada: ela é julgada quando for solta.
 static ARRASTO: AtomicBool = AtomicBool::new(false);
+/// A tecla Windows é tratada aqui agora?
+pub fn armada() -> bool {
+    ARMADA.load(Ordering::Relaxed)
+}
+
 /// Há um jogo guardado agora (com ou sem o foco): a tecla Windows é tratada.
 static ARMADA: AtomicBool = AtomicBool::new(false);
 /// A TV é a tela principal do Windows: é nela que o menu Iniciar abriria.

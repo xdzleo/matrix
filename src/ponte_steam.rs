@@ -102,7 +102,7 @@ pub fn casar<'a>(lista: &'a [Achievement], ingles: &HashMap<String, crate::conqu
     unica(lista.iter().filter(|a| ingles.get(&a.id).is_some_and(|i| normalize_achievement(&i.title) == alvo)).collect()).flatten()
 }
 
-fn appid_pelo_nome(jogo: &str) -> Option<u32> {
+pub(crate) fn appid_pelo_nome(jogo: &str) -> Option<u32> {
     // Instalado na Steam primeiro: sem rede e sem engano de edição.
     let chave = crate::steam::chave(jogo);
     if let Some(g) = crate::installed::steam_games().into_iter().find(|g| crate::steam::chave(&g.name) == chave) {

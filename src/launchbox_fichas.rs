@@ -71,12 +71,12 @@ pub struct FichaLb {
 pub fn plataforma_do_codigo(codigo: &str) -> Option<&'static str> {
     Some(match codigo.trim().to_ascii_lowercase().as_str() {
         "pc" | "windows" => "Windows",
-        "ps1" | "psx" => "Sony Playstation",
+        "ps1" | "psx" | "psx_psp" => "Sony Playstation",
         "ps2" => "Sony Playstation 2",
         "ps3" => "Sony Playstation 3",
         "ps4" => "Sony Playstation 4",
         "ps5" => "Sony Playstation 5",
-        "psp" | "psx_psp" => "Sony PSP",
+        "psp" => "Sony PSP",
         "psv" | "vita" => "Sony Playstation Vita",
         "ns" | "switch" => "Nintendo Switch",
         "ns2" | "switch2" => "Nintendo Switch 2",
@@ -712,7 +712,7 @@ He wants revenge &amp; more.</Overview>
         assert_eq!(data_por_extenso("2007"), "2007");
         assert_eq!(data_por_extenso(""), "");
         assert_eq!(plataforma_do_codigo("ps2"), Some("Sony Playstation 2"));
-        assert_eq!(plataforma_do_codigo("psx_psp"), Some("Sony PSP"));
+        assert_eq!(plataforma_do_codigo("psx_psp"), Some("Sony Playstation"), "o jogo de PS1 no PSP");
         assert_eq!(plataforma_do_codigo("ZZZ"), None);
         assert!(e_do_launchbox(PRIMEIRO_NUMERO + 10) && !e_do_launchbox(1_627_720));
     }

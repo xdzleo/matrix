@@ -566,7 +566,10 @@ pub unsafe fn ajustar(hwnd: windows::Win32::Foundation::HWND) -> Ajuste {
         return Ajuste::Ignorada;
     }
     let estilo = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-    if estilo & WS_CHILD.0 != 0 {
+    // A moldura de um aplicativo da Loja é do Windows: a tela cheia dele é pedida pelo próprio aplicativo.
+    let mut classe = [0u16; 64];
+    let n = GetClassNameW(hwnd, &mut classe).max(0) as usize;
+    if estilo & WS_CHILD.0 != 0 || String::from_utf16_lossy(&classe[..n]) == crate::bridge_win::MOLDURA {
         return Ajuste::Ignorada;
     }
     let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);

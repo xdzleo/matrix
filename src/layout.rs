@@ -1246,7 +1246,7 @@ pub fn consoles_dos_classicos(lib: &crate::library::Library) -> Vec<(&'static st
     let mut conta: std::collections::HashMap<&'static str, usize> = Default::default();
     for i in 0..lib.len() {
         let p = lib.plataforma[i];
-        let entra = !p.is_empty() && matches!(lib.source[i], Source::Classics | Source::Catalogue);
+        let entra = !p.is_empty() && matches!(lib.source[i], Source::Classics | Source::Catalogue) && !lib.repetido(i);
         if entra { *conta.entry(p).or_default() += 1; }
     }
     let mut v: Vec<(&'static str, usize)> = conta.into_iter().collect();
@@ -1326,6 +1326,10 @@ pub enum DetailAction {
     RenoDx,
     /// Instalar ou remover o DLSS 5 (dos Ajustes).
     Dlss5,
+    /// Ligar ou desligar o DLSS 5 que já está no jogo (dos Ajustes).
+    Dlss5Ligar,
+    /// Tirar o jogo do disco, já confirmado (dos Ajustes).
+    Desinstalar,
     /// Atualizar o VODKA do GTA VI (dos Ajustes).
     Vodka,
     /// Abrir a tela de mods do Nexus Mods (dos Ajustes).
@@ -1418,8 +1422,14 @@ pub enum AjusteLinha {
     RenoDx,
     /// Instalar ou remover o DLSS 5, pelo RHI.
     Dlss5,
+    /// Ligar ou desligar o DLSS 5 instalado, sem tirá-lo.
+    Dlss5Ligado,
+    /// Tirar o jogo do disco (ver `jogos_no_disco::NaFicha`).
+    Desinstalar,
     /// Abrir os mods do Nexus Mods para este jogo.
     Mods,
+    /// Abrir o cartão das fontes deste clássico, que fica fora da lista por ele já estar aqui.
+    OutraVersao,
     /// Destrancar no Xbox o que a Steam já tem destrancado.
     SyncXbox,
     /// A versão do VODKA (o emulador do GTA VI) e atualizar para a última.
@@ -1445,14 +1455,25 @@ pub fn ajustes_linhas(ui: &UiState) -> Vec<AjusteLinha> {
     }
     if ui.nuvem.conectado.is_some() { v.push(AjusteLinha::Nuvem); }
     if ui.inicio_opcoes.len() > 1 { v.push(AjusteLinha::Inicio); }
+    if ui.tem_outra_versao { v.push(AjusteLinha::OutraVersao); }
     v.push(AjusteLinha::RenoDx);
     v.push(AjusteLinha::Dlss5);
+    if ui.dlss5_ficha.ligado.is_some() && !ui.dlss5_ocupado { v.push(AjusteLinha::Dlss5Ligado); }
     v.push(AjusteLinha::Mods);
     if !ui.steam_unlocked.is_empty() { v.push(AjusteLinha::SyncXbox); }
     // Só no jogo que roda pelo VODKA (o serviço responde só para ele).
     if !ui.vodka.alvo.is_empty() { v.push(AjusteLinha::Vodka); }
     if ui.cartuchos_steam && !ui.ficha_steam_id.is_empty() { v.push(AjusteLinha::FichaSteam); }
+    // O da conta Microsoft já tem o "Apagar" entre os botões da ficha.
+    if !ui.detail_apagavel { v.push(AjusteLinha::Desinstalar); }
     v
+}
+
+/// Uma linha entrou ou saiu no meio da lista: o foco continua na mesma opção.
+pub fn segurar_ajuste(ui: &mut UiState, antes: Option<AjusteLinha>) {
+    if !ui.jogo_ajustes { return; }
+    let linhas = ajustes_linhas(ui);
+    ui.ajuste_linha = antes.and_then(|a| linhas.iter().position(|l| *l == a)).unwrap_or(ui.ajuste_linha).min(linhas.len().saturating_sub(1));
 }
 
 /// O nome da página dos Ajustes: a ficha da Steam tem as dela.
@@ -1916,6 +1937,11 @@ pub struct UiState {
     /// O menu de download da ficha está aberto: o "Baixar" de um jogo do
     /// catálogo abre a lista de fontes, como no Hydra, em vez de baixar direto.
     pub download_sheet: bool,
+    /// O clássico da ficha também está nas fontes (`Library::no_catalogo`); o pedido de abrir o
+    /// cartão de lá; e o endereço do que está aberto, que só assim entra na lista.
+    pub tem_outra_versao: bool,
+    pub abrir_outra_versao: bool,
+    pub outra_versao: String,
     /// Os Ajustes do jogo abertos por cima da ficha (save, RenoDX, conquistas).
     pub jogo_ajustes: bool,
     /// A linha em foco nos Ajustes (índice em `ajustes_linhas`).
@@ -2001,6 +2027,7 @@ pub struct UiState {
     /// O DLSS 5 do jogo da ficha, e se o RHI está trabalhando nele agora.
     pub dlss5_ficha: crate::dlss5_ficha::Estado,
     pub dlss5_ocupado: bool,
+    pub desinstalar: crate::jogos_no_disco::NaFicha,
     /// O VODKA do jogo da ficha (só GTA VI pelo emulador; vazio nos outros).
     pub vodka: crate::vodka::Estado,
     /// Os jeitos de abrir o jogo da ficha, quando a Steam tem mais de um, e o que ele usa sempre
@@ -2214,6 +2241,9 @@ impl Default for UiState {
             detail_hero: false,
             detail_tab: 0,
             download_sheet: false,
+            tem_outra_versao: false,
+            abrir_outra_versao: false,
+            outra_versao: String::new(),
             jogo_ajustes: false,
             ajuste_linha: 0,
             detail_ajustavel: false,
@@ -2240,6 +2270,7 @@ impl Default for UiState {
             renodx_ocupado: false,
             dlss5_ficha: Default::default(),
             dlss5_ocupado: false,
+            desinstalar: Default::default(),
             vodka: Default::default(),
             inicio_opcoes: Vec::new(),
             inicio_escolhido: None,
@@ -2881,7 +2912,7 @@ fn detail(
      * (são lidos do disco numa thread), e cada um só existe com o dado. */
     let (linha_y, linha_h) = (s(40.0), bold.line_height);
     let mut right = width - s(96.0);
-    let loja = source.label();
+    let loja = library.origem(game);
     right -= micro.measure(loja);
     list.text_centered_y(micro, right, linha_y, linha_h, loja, text_c);
     if source == Source::Steam {
@@ -3350,6 +3381,7 @@ pub fn ajuste_texto(ui: &UiState, linha: AjusteLinha) -> (String, String, char, 
             ic::SEARCH,
             None,
         ),
+        AjusteLinha::OutraVersao => ("Baixar outra versão".into(), "As versões deste jogo nas suas fontes: região, idioma, atualização".into(), ic::DOWNLOAD, None),
         AjusteLinha::RenoDx => {
             let r = &ui.renodx;
             let consultado = !r.alvo.is_empty();
@@ -3385,6 +3417,14 @@ pub fn ajuste_texto(ui: &UiState, linha: AjusteLinha) -> (String, String, char, 
                 _ => ic::DOWNLOAD,
             };
             (titulo, detalhe, glifo, None)
+        }
+        AjusteLinha::Dlss5Ligado => {
+            let (titulo, detalhe) = ui.dlss5_ficha.linha_ligado();
+            (titulo, detalhe, ic::MONITOR, ui.dlss5_ficha.ligado)
+        }
+        AjusteLinha::Desinstalar => {
+            let (titulo, detalhe) = ui.desinstalar.linha();
+            (titulo, detalhe, ic::CLOSE, None)
         }
         AjusteLinha::Inicio => (
             "Como abrir".into(),
@@ -3464,16 +3504,18 @@ fn ajustes_sheet(
 
     let linhas = ajustes_linhas(ui);
     // Uma etiqueta antes de cada grupo (SAVE, RENODX, CONQUISTAS).
-    let grupo = |l: &AjusteLinha| match l { AjusteLinha::Save(_) | AjusteLinha::SemSave | AjusteLinha::AvisoXbox | AjusteLinha::XboxConsultando | AjusteLinha::Nuvem => 0, AjusteLinha::RenoDx | AjusteLinha::Dlss5 => 1, AjusteLinha::Mods => 3, AjusteLinha::SyncXbox => 2, AjusteLinha::Vodka => 4, AjusteLinha::FichaSteam => 5, AjusteLinha::Ficha(_) => 6, AjusteLinha::Inicio => 7 };
+    let grupo = |l: &AjusteLinha| match l { AjusteLinha::Save(_) | AjusteLinha::SemSave | AjusteLinha::AvisoXbox | AjusteLinha::XboxConsultando | AjusteLinha::Nuvem => 0, AjusteLinha::RenoDx | AjusteLinha::Dlss5 | AjusteLinha::Dlss5Ligado | AjusteLinha::Mods => 1, AjusteLinha::Desinstalar => 9, AjusteLinha::SyncXbox => 2, AjusteLinha::Vodka => 4, AjusteLinha::FichaSteam => 5, AjusteLinha::Ficha(_) => 6, AjusteLinha::Inicio => 7, AjusteLinha::OutraVersao => 8 };
     let grupos = { let mut g: Vec<u8> = linhas.iter().map(grupo).collect(); g.dedup(); g.len() };
     let pw = s(1000.0).min(width - s(96.0));
     let side = s(36.0);
-    let head_h = s(150.0);
-    let label_h = micro.line_height + s(14.0);
     let foot_h = s(70.0);
-    // Lista comprida (a ficha da Steam): as linhas apertam para a folha caber na tela.
-    let livre = height - s(48.0) - head_h - foot_h - grupos as f32 * (label_h + s(10.0));
-    let pitch = s(84.0).min(livre / linhas.len().max(1) as f32).max(bold.line_height + micro.line_height + s(8.0));
+    // Lista comprida (a ficha da Steam): as linhas apertam para a folha caber na tela. Se nem assim,
+    // saem os nomes dos grupos, e fica só o espaço entre eles.
+    let livre = |head_h: f32, label_h: f32| (height - s(48.0) - head_h - foot_h - grupos as f32 * (label_h + s(10.0))) / linhas.len().max(1) as f32;
+    let menor = bold.line_height + micro.line_height + s(8.0);
+    let com_nomes = livre(s(150.0), micro.line_height + s(14.0)) >= menor;
+    let (head_h, label_h) = if com_nomes { (s(150.0), micro.line_height + s(14.0)) } else { (s(112.0), 0.0) };
+    let pitch = s(84.0).min(livre(head_h, label_h)).max(menor);
     let row_h = pitch - s(8.0).min(pitch * 0.1);
     let ph = head_h + grupos as f32 * (label_h + s(10.0)) + linhas.len() as f32 * pitch + foot_h;
     let px = ((width - pw) * 0.5).round();
@@ -3518,8 +3560,8 @@ fn ajustes_sheet(
         let g = grupo(l);
         if g != ultimo_grupo {
             ultimo_grupo = g;
-            let nome = match g { 0 => "Save", 1 => "Imagem", 3 => "Mods", 4 => "Emulador", 5 => "Steam", 7 => "Início", 6 => "Como o jogo aparece na Steam", _ => "Conquistas" };
-            list.text(micro, lx, yy + s(6.0), nome, soft);
+            let nome = match g { 0 => "Save", 1 => "Imagem e mods", 4 => "Emulador", 5 => "Steam", 7 => "Início", 8 => "Versões", 9 => "Armazenamento", 6 => "Como o jogo aparece na Steam", _ => "Conquistas" };
+            if com_nomes { list.text(micro, lx, yy + s(6.0), nome, soft); }
             yy += label_h + s(10.0);
         }
         let e = (1.0 - (i as f32 - k).abs()).clamp(0.0, 1.0);

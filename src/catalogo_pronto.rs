@@ -69,6 +69,7 @@ impl Peca {
             if e.de_pc() { lib.appid[i] = e.appid; }
             lib.set_cover_key(i, &e.cover_url);
             lib.set_target(i, &e.uri());
+            if e.juntado { let outros = crate::mesmo_classico::outros_nomes(e); if !outros.is_empty() { lib.por_outros_nomes(i, &outros); } }
         }
         let capas = titulos.iter().map(|e| if e.cover_url.is_empty() { String::new() } else { crate::covers::Cache::file_name(&e.cover_url) }).collect();
         Self { ordem: lib.sorted_by_title(), lib, capas }

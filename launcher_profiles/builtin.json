@@ -44,6 +44,14 @@
     ]
   },
   {
+    "name": "Xbox",
+    "skip": "hide",
+    "executables": [
+      "gamingservicesui.exe"
+    ],
+    "preferred_names": []
+  },
+  {
     "name": "EA app",
     "skip": "hide",
     "executables": [

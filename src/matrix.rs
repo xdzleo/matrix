@@ -48,7 +48,7 @@ pub const VAO: f32 = 0.24;
 pub fn legenda_da_capa(list: &mut QuadList, atlas: &crate::text::Atlas, fonts: &crate::layout::Fonts, library: &crate::library::Library, game: usize, x: f32, y: f32, w: f32, entra: f32, s: f32) {
     use crate::glass::{SOFT, TEXT};
     let (titulo, micro) = (atlas.font(fonts.empty_title), atlas.font(fonts.micro));
-    let mut fatos = library.source[game].label().to_string();
+    let mut fatos = library.origem(game).to_string();
     let minutos = library.minutes[game];
     if minutos >= 60 {
         fatos += &format!("   {} h jogadas", minutos / 60);

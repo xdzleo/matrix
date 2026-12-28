@@ -115,6 +115,11 @@ pub struct Library {
     /// nela (a nota). Calculados em `ordenar_catalogo`, uma vez por troca.
     pub peso: Vec<u32>,
     pub selo: Vec<u8>,
+    /// Os outros nomes de um jogo, um por linha, só de quem tem ("Biohazard 4" no "Resident Evil
+    /// 4"): (posição, nomes), em ordem de posição. São poucos, e um intervalo por jogo pesaria em todos.
+    outros: Vec<(u32, Box<str>)>,
+    /// Os do catálogo que a pessoa já tem nos Clássicos, em ordem (ver `ja_nos_classicos`).
+    repetidos: std::sync::OnceLock<Vec<(u32, u32)>>,
 }
 
 /// O nome reduzido a um número, só com letras e algarismos, sem caixa: "Sekiro™: Shadows Die
@@ -144,7 +149,9 @@ pub fn console_do_codigo(codigo: &str) -> &'static str {
         "ps3" => "PlayStation 3",
         "ps4" => "PlayStation 4",
         "ps5" => "PlayStation 5",
-        "psp" | "psx_psp" => "PSP",
+        // "psx_psp" é o jogo de PS1 empacotado para o PSP: o disco é de PS1, e é o emulador dele que abre.
+        "psx_psp" => "PlayStation",
+        "psp" => "PSP",
         "psv" | "vita" => "PS Vita",
         "x360" | "xbox360" | "xbox 360" => "Xbox 360",
         "xbox" => "Xbox",
@@ -174,10 +181,22 @@ pub fn console_do_codigo(codigo: &str) -> &'static str {
         "atari 2600" => "Atari 2600",
         "atari jaguar" => "Atari Jaguar",
         "turbografx" | "nec pce" => "PC Engine",
-        "nec pc engine cd-turbografx-cd" => "PC Engine CD",
-        _ => "Outros consoles",
+        "nec pc engine cd-turbografx-cd" | "nec pc engine cd" => "PC Engine CD",
+        "fds" => "Famicom Disk System",
+        "nintendo virtual boy" => "Virtual Boy",
+        "mattel intellivision" => "Intellivision",
+        "bandai wonderswan/wonderswan color" => "WonderSwan",
+        "snk neo geo pocket/neo geo pocket color" => "Neo Geo Pocket",
+        "apple bandai pippin" => "Bandai Pippin",
+        // O nome por extenso de um console que tem emulador aqui ("Atari Lynx", "ColecoVision"), e os
+        // que não têm: em "Outros consoles", a coletânea de cada um era uma cópia igual da outra.
+        _ => crate::emulators::System::ALL.iter().map(|s| s.label()).chain(SEM_EMULADOR).find(|nome| nome.eq_ignore_ascii_case(&c)).unwrap_or("Outros consoles"),
     }
 }
+/// Os consoles que só as fontes têm, com o nome que elas dão.
+const SEM_EMULADOR: [&str; 24] = ["Action Max", "Amstrad GX4000", "Atari 5200", "Atari Jaguar CD", "Bandai Pippin", "Bandai Playdia", "Casio Loopy", "Commodore Amiga CD32",
+    "Emerson Arcadia 2001", "Fairchild Channel F", "Funtech Super A'Can", "GP32", "Magnavox Odyssey2", "NEC PC-FX", "Nuon", "Philips CD-I", "Sega Pico", "SNK Neo Geo CD",
+    "Tandy Memorex VIS", "Tiger Game.com", "Tiger Gizmondo", "Watara Supervision", "Vectrex", "Neo Geo"];
 
 /// Console de agora: o jogo de mesmo nome na Steam é o mesmo jogo, e a arte em pé da loja
 /// serve. Nos de antes não: o "God of War" do PS2 não é o de 2018, e o "Dead Space" do PS3
@@ -206,6 +225,8 @@ impl Library {
         out.set_cover_key(n, self.cover_key(i)); out.set_target(n, self.target(i));
         out.plataforma[n] = self.plataforma[i];
         out.appid[n] = self.appid[i]; out.peso[n] = self.peso[i]; out.selo[n] = self.selo[i];
+        let outros = self.outros_nomes(i);
+        if !outros.is_empty() { out.por_outros_nomes(n, outros); }
     }
     pub fn len(&self) -> usize {
         self.title_span.len()
@@ -236,6 +257,8 @@ impl Library {
         self.appid.clear();
         self.peso.clear();
         self.selo.clear();
+        self.outros.clear();
+        self.repetidos.take();
     }
 
     pub fn push(&mut self, title: &str, source: Source, minutes: u32, title_id: u64) -> usize {
@@ -260,6 +283,7 @@ impl Library {
         self.appid.push(if source == Source::Steam { title_id as u32 } else { 0 });
         self.peso.push(0);
         self.selo.push(0);
+        self.repetidos.take();
 
         self.title_span.len() - 1
     }
@@ -267,6 +291,94 @@ impl Library {
     pub fn title(&self, index: usize) -> &str {
         let (start, end) = self.title_span[index];
         &self.names[start as usize..end as usize]
+    }
+
+    /// Os outros nomes do jogo, um por linha. Entram na ordem das posições.
+    pub fn por_outros_nomes(&mut self, i: usize, nomes: &str) {
+        debug_assert!(self.outros.last().is_none_or(|u| (u.0 as usize) < i));
+        self.outros.push((i as u32, nomes.into()));
+    }
+    pub fn outros_nomes(&self, i: usize) -> &str {
+        self.outros.binary_search_by_key(&(i as u32), |o| o.0).map_or("", |n| &self.outros[n].1)
+    }
+    /// A busca acha o jogo por qualquer nome dele. `procura` vem em minúsculas ASCII.
+    pub fn nome_tem(&self, i: usize, procura: &str) -> bool {
+        self.title(i).to_ascii_lowercase().contains(procura) || self.outros_nomes(i).to_ascii_lowercase().contains(procura)
+    }
+    /// Este é um dos nomes do jogo?
+    pub fn se_chama(&self, i: usize, nome: &str) -> bool {
+        self.title(i).eq_ignore_ascii_case(nome) || self.outros_nomes(i).lines().any(|n| n.eq_ignore_ascii_case(nome))
+    }
+
+    /// De onde o jogo é, para quem olha: o console dele, ou a loja. Um clássico das fontes dizia
+    /// "Catálogo", e o mesmo jogo de dois consoles ficava igual.
+    pub fn origem(&self, i: usize) -> &'static str {
+        if self.plataforma[i].is_empty() { self.source[i].label() } else { self.plataforma[i] }
+    }
+
+    /// Os cartões do catálogo de jogos que a pessoa já tem nos Clássicos: (o do catálogo, o dela).
+    /// Os dois juntos eram o mesmo jogo duas vezes, com a mesma capa. Cada jogo dela tira da lista
+    /// UM cartão, o de `no_catalogo`: é por ele que se chega às versões das fontes.
+    pub fn ja_nos_classicos(&self) -> &[(u32, u32)] {
+        self.repetidos.get_or_init(|| {
+            use crate::steam::{chave_de_console, chave_solta, nome_de_console};
+            /// Um jogo dela: a chave exata, os lugares de cada cópia e o cartão que casou.
+            struct Meu { exata: String, copias: Vec<u32>, cartao: Option<(bool, u32)>, soltos: u32 }
+            let mut meus: std::collections::HashMap<(&str, String), Vec<Meu>> = Default::default();
+            // A primeira letra de cada um, por console: quase todo o catálogo para aqui, sem montar chave.
+            let mut letras: std::collections::HashSet<(&str, char)> = Default::default();
+            for i in (0..self.len()).filter(|&i| self.source[i] == Source::Classics && !self.plataforma[i].is_empty()) {
+                // O baixado pela Vitrine sabe o nome do cartão de onde veio; o do arquivo pode ser outro.
+                let nome = nome_de_console(self.outros_nomes(i).lines().next().unwrap_or(self.title(i)));
+                let (solta, exata) = (chave_solta(&nome), chave_de_console(&nome));
+                let Some(letra) = solta.chars().next() else { continue };
+                letras.insert((self.plataforma[i], letra));
+                let deles = meus.entry((self.plataforma[i], solta)).or_default();
+                match deles.iter_mut().find(|m| m.exata == exata) {
+                    Some(m) => m.copias.push(i as u32),
+                    None => deles.push(Meu { exata, copias: vec![i as u32], cartao: None, soltos: 0 }),
+                }
+            }
+            if meus.is_empty() { return Vec::new(); }
+            for i in (0..self.len()).filter(|&i| self.source[i] == Source::Catalogue && !self.plataforma[i].is_empty()) {
+                let console = self.plataforma[i];
+                for nome in std::iter::once(self.title(i)).chain(self.outros_nomes(i).lines()) {
+                    // O artigo sai da chave: com ele na frente, a primeira letra não diz nada.
+                    let artigo = ["the ", "a ", "an ", "and "].iter().any(|a| nome.get(..a.len()).is_some_and(|c| c.eq_ignore_ascii_case(a)));
+                    let letra = nome.chars().find(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase());
+                    // Romano na frente ("VI"), acento e outra escrita vão direto à chave.
+                    let conta = artigo || !nome.is_ascii() || matches!(letra, None | Some('i' | 'v'));
+                    if !conta && !letra.is_some_and(|l| letras.contains(&(console, l))) { continue; }
+                    let Some(deles) = meus.get_mut(&(console, chave_solta(nome))) else { continue };
+                    let exata = chave_de_console(nome);
+                    for m in deles {
+                        let igual = m.exata == exata;
+                        match m.cartao {
+                            // O mesmo cartão por outro nome dele.
+                            Some((era, c)) if c == i as u32 => m.cartao = Some((era || igual, c)),
+                            Some((true, _)) => {}
+                            Some(_) if !igual => m.soltos += 1,
+                            _ => { m.cartao = Some((igual, i as u32)); m.soltos += u32::from(!igual); }
+                        }
+                    }
+                }
+            }
+            // Só parecidos, e mais de um (a edição comum e a completa): não se sabe qual é o dela.
+            let mut pares: Vec<(u32, u32)> = meus.into_values().flatten()
+                .filter_map(|m| m.cartao.filter(|c| c.0 || m.soltos == 1).map(|c| (c.1, m.copias)))
+                .flat_map(|(cartao, copias)| copias.into_iter().map(move |meu| (cartao, meu))).collect();
+            pares.sort_unstable();
+            pares
+        })
+    }
+    /// O cartão das fontes de um jogo que a pessoa tem nos Clássicos: é por ele que se baixa outra versão.
+    pub fn no_catalogo(&self, meu: usize) -> Option<u32> {
+        if self.source[meu] != Source::Classics { return None; }
+        self.ja_nos_classicos().iter().find(|r| r.1 as usize == meu).map(|r| r.0)
+    }
+    /// Este cartão do catálogo fica fora da lista, porque o jogo já está nela?
+    pub fn repetido(&self, i: usize) -> bool {
+        self.source[i] == Source::Catalogue && self.ja_nos_classicos().binary_search_by_key(&(i as u32), |r| r.0).is_ok()
     }
 
     pub fn hours(&self, index: usize) -> u32 {
@@ -321,6 +433,9 @@ impl Library {
         self.appid.extend_from_slice(&outra.appid);
         self.peso.extend_from_slice(&outra.peso);
         self.selo.extend_from_slice(&outra.selo);
+        let base = self.title_span.len() - outra.len();
+        self.outros.extend(outra.outros.iter().map(|(i, nomes)| (i + base as u32, nomes.clone())));
+        self.repetidos.take();
     }
 
     /// `sorted_by_title` depois de um `emendar` em `base`, com a ordem dos emendados já
@@ -362,7 +477,7 @@ impl Library {
                     Mode::Installed => self.instalado(i),
                 };
                 let by_text = needle.is_empty()
-                    || self.title(i).to_ascii_lowercase().contains(&needle);
+                    || self.nome_tem(i, &needle);
                 /* A biblioteca reúne instalações; o catálogo só entra na sua aba. O JOGO DE
                  * CONSOLE DAS FONTES vai para os Clássicos, junto dos de emulador: o Catálogo
                  * fica com os de PC. O que saiu para os dois tem um cartão em cada um, com a
@@ -370,7 +485,7 @@ impl Library {
                 let console_do_jogo = self.plataforma[i];
                 let by_source = match source {
                     None => self.source[i] != Source::Catalogue,
-                    Some(Source::Classics) => self.source[i] == Source::Classics || (self.source[i] == Source::Catalogue && !console_do_jogo.is_empty()),
+                    Some(Source::Classics) => self.source[i] == Source::Classics || (self.source[i] == Source::Catalogue && !console_do_jogo.is_empty() && !self.repetido(i)),
                     Some(Source::Catalogue) => self.source[i] == Source::Catalogue && console_do_jogo.is_empty(),
                     Some(wanted) => self.source[i] == wanted,
                 };
@@ -635,6 +750,95 @@ mod ordem_por_nome {
 mod consoles {
     use super::*;
 
+    /// O jogo que a pessoa tem e o cartão dele nas fontes eram dois itens iguais nos Clássicos.
+    #[test]
+    fn o_classico_dela_e_o_das_fontes_sao_um_item_so() {
+        let mut lib = Library::default();
+        let por = |lib: &mut Library, nome: &str, fonte: Source, console: &'static str| {
+            let i = lib.push(nome, fonte, 0, 0);
+            if fonte == Source::Classics { lib.set_target(i, "x"); }
+            lib.plataforma[i] = console;
+            i
+        };
+        use Source::{Catalogue as C, Classics as M};
+        let bananza = por(&mut lib, "Donkey Kong Bananza (USA) [v1.0]", M, "Nintendo Switch 2");
+        let usa = por(&mut lib, "Resident Evil 4 (USA)", M, "PlayStation 2");
+        let japao = por(&mut lib, "Biohazard 4 (Japan)", M, "PlayStation 2");
+        let bio = por(&mut lib, "BioShock Infinite", M, "PlayStation 3");
+        let deles = [por(&mut lib, "Donkey Kong Bananza", C, "Nintendo Switch 2"), por(&mut lib, "Resident Evil 4", C, "PlayStation 2")];
+        lib.por_outros_nomes(deles[1], "Biohazard 4\nBiohazard 4: Special Edition");
+        let gc = por(&mut lib, "Resident Evil 4", C, "GameCube");
+        let completa = por(&mut lib, "BioShock Infinite - The Complete Edition", C, "PlayStation 3");
+        let comum = por(&mut lib, "BioShock Infinite", C, "PlayStation 3");
+        let outro = por(&mut lib, "Resident Evil 5", C, "PlayStation 2");
+        let ve = |lib: &Library, busca: &str| { let mut v = lib.filtered(&lib.sorted_by_title(), busca, Mode::All, Some(M), None); v.sort_unstable(); v.into_iter().map(|i| i as usize).collect::<Vec<_>>() };
+        assert_eq!(ve(&lib, ""), vec![bananza, usa, japao, bio, gc, completa, outro], "o de outro console, a outra edição e o outro jogo ficam");
+        assert_eq!([bananza, usa, japao, bio, gc].map(|i| lib.no_catalogo(i).map(|c| c as usize)), [Some(deles[0]), Some(deles[1]), Some(deles[1]), Some(comum), None], "o cartão escondido continua ao alcance");
+        // O nome de dentro do arquivo é outro: vale o do cartão de onde ele foi baixado.
+        let mut lib = Library::default();
+        let dbz = por(&mut lib, "DBZ Budokai HD", M, "Xbox 360");
+        lib.por_outros_nomes(dbz, "Dragon Ball Z: Budokai HD Collection");
+        let (cartao, ps3) = (por(&mut lib, "Dragon Ball Z: Budokai HD Collection", C, "Xbox 360"), por(&mut lib, "Dragon Ball Z: Budokai HD Collection", C, "PlayStation 3"));
+        assert_eq!((ve(&lib, ""), lib.no_catalogo(dbz)), (vec![dbz, ps3], Some(cartao as u32)));
+        assert_eq!(ve(&lib, "dragon ball"), vec![dbz, ps3], "a busca acha o dela pelo nome do cartão");
+        // Sem a edição comum, uma só parecida é ela; duas parecidas, não se sabe, e nenhuma some.
+        let mut lib = Library::default();
+        let meu = por(&mut lib, "Stranglehold", M, "PlayStation 3");
+        let uma = por(&mut lib, "Stranglehold: Collectors Edition", C, "PlayStation 3");
+        assert_eq!((ve(&lib, ""), lib.no_catalogo(meu)), (vec![meu], Some(uma as u32)));
+        let duas = por(&mut lib, "Stranglehold - Gold Edition", C, "PlayStation 3");
+        assert_eq!((ve(&lib, ""), lib.no_catalogo(meu)), (vec![meu, uma, duas], None));
+    }
+
+    /// Quanto custam a conta dos repetidos (uma vez por troca da biblioteca) e o filtro dos Clássicos.
+    #[test]
+    #[ignore = "medida"]
+    fn medida_dos_repetidos() {
+        let mut lib = Library::default();
+        for n in 0..40_000usize {
+            let i = lib.push(&format!("{} Jogo de Console {n}", ["The", "Final", "Super", "Dragon", "Virtua"][n % 5]), Source::Catalogue, 0, 0);
+            lib.plataforma[i] = ["PlayStation 2", "Nintendo Switch 2", "Xbox 360", "Super Nintendo"][n % 4];
+            if n % 10 == 0 { lib.por_outros_nomes(i, "Outro nome\nMais um"); }
+        }
+        for (nome, console) in [("Final Jogo de Console 6 (USA)", "Xbox 360"), ("Donkey Kong Bananza", "Nintendo Switch 2")] {
+            let i = lib.push(nome, Source::Classics, 0, 0);
+            lib.set_target(i, "x");
+            lib.plataforma[i] = console;
+        }
+        let ordem = lib.sorted_by_title();
+        let t = std::time::Instant::now();
+        println!("repetidos {:?} em {:?}", lib.ja_nos_classicos(), t.elapsed());
+        for busca in ["", "console 39"] {
+            let t = std::time::Instant::now();
+            for _ in 0..50 { std::hint::black_box(lib.filtered(&ordem, busca, Mode::All, Some(Source::Classics), None)); }
+            println!("filtro {busca:?} {:?}", t.elapsed() / 50);
+        }
+    }
+
+    /// O cartão juntado responde por todos os nomes, também depois de a biblioteca ser emendada ou copiada.
+    #[test]
+    fn a_busca_acha_por_qualquer_nome_do_jogo() {
+        let mut peca = Library::default();
+        peca.push("Okami", Source::Catalogue, 0, 0);
+        let i = peca.push("Resident Evil 4", Source::Catalogue, 0, 0);
+        peca.plataforma[i] = "PlayStation 2";
+        peca.por_outros_nomes(i, "Biohazard 4");
+        let mut lib = Library::default();
+        lib.push("Hades", Source::Steam, 0, 1);
+        lib.emendar(&peca);
+        let mut copia = Library::default();
+        lib.copy_entry(2, &mut copia);
+        for (lib, i) in [(&peca, 1), (&lib, 2), (&copia, 0)] {
+            assert_eq!(lib.filtered(&lib.sorted_by_title(), "biohazard", Mode::All, Some(Source::Classics), None), vec![i as u32]);
+            assert!(lib.se_chama(i, "BIOHAZARD 4") && lib.se_chama(i, "resident evil 4") && !lib.se_chama(i, "Biohazard"));
+            assert_eq!(lib.origem(i), "PlayStation 2");
+        }
+        assert_eq!(lib.origem(0), Source::Steam.label());
+        lib.clear();
+        assert_eq!(lib.push("Hades", Source::Steam, 0, 1), 0);
+        assert_eq!(lib.outros_nomes(0), "");
+    }
+
     /// O jogo de console das fontes sai do Catálogo e entra nos Clássicos, e o filtro
     /// de console junta o baixado e o instalado pelo mesmo nome.
     #[test]
@@ -668,9 +872,11 @@ mod consoles {
         assert_eq!(lib.casar_com_o_catalogo(), 1);
         assert_eq!((lib.appid[meu], lib.appid[so_meu]), (26800, 0));
         assert_eq!(console_do_codigo("PC"), "");
-        assert_eq!(console_do_codigo("psx_psp"), "PSP");
+        assert_eq!(console_do_codigo("psx_psp"), "PlayStation", "o jogo é de PS1, e é o emulador de PS1 que abre");
+        assert_eq!((console_do_codigo("ColecoVision"), console_do_codigo("Atari Lynx"), console_do_codigo("FDS")), ("ColecoVision", "Atari Lynx", "Famicom Disk System"));
+        assert_eq!((console_do_codigo("NEC PC Engine CD"), console_do_codigo("Mattel Intellivision")), ("PC Engine CD", "Intellivision"));
         assert_eq!(console_do_codigo("Sega Mega Drive/Genesis"), "Mega Drive");
-        assert_eq!(console_do_codigo("Tiger Gizmondo"), "Outros consoles");
+        assert_eq!((console_do_codigo("SEGA PICO"), console_do_codigo("Amstrad GX4000"), console_do_codigo("Console novo")), ("Sega Pico", "Amstrad GX4000", "Outros consoles"));
         assert_eq!((console_do_codigo("gb"), console_do_codigo("GBC")), ("Game Boy", "Game Boy Color"));
         // Todo console dos emuladores e das fontes tem de ter o nome dele no LaunchBox: é dele
         // que saem a capa e a ficha.
@@ -679,7 +885,9 @@ mod consoles {
         }
         for c in ["ns", "ns2", "ps1", "ps2", "ps3", "ps4", "ps5", "psp", "psx_psp", "psv", "x360", "xbox", "xone", "wii", "wiiu", "gc", "nds", "3ds",
             "dc", "n64", "snes", "nes", "gba", "gb/gbc", "gb", "gbc", "3do", "mame", "sega mega drive/genesis", "sega saturn", "sega cd/mega cd",
-            "sega game gear", "sega master system", "sega sg-1000", "atari 2600", "atari jaguar", "turbografx", "nec pc engine cd-turbografx-cd"] {
+            "sega game gear", "sega master system", "sega sg-1000", "atari 2600", "atari jaguar", "turbografx", "nec pc engine cd-turbografx-cd",
+            "nec pc engine cd", "fds", "nintendo virtual boy", "mattel intellivision", "bandai wonderswan/wonderswan color", "snk neo geo pocket/neo geo pocket color", "colecovision", "atari lynx", "atari 7800"] {
+            assert_ne!(console_do_codigo(c), "Outros consoles", "{c}");
             assert!(crate::launchbox_fichas::plataforma_do_codigo(c).is_some(), "{c}");
         }
     }

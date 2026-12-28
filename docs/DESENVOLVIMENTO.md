@@ -34,7 +34,12 @@ consulta o progresso em JSON:
 .\vitrine_cli.exe download 'https://servidor/jogo.zip' --title 'Meu jogo'
 .\vitrine_cli.exe download --source 'https://servidor/fonte.json' --match 'Título e versão'
 .\vitrine_cli.exe queue
+.\vitrine_cli.exe classicos --console ps2 --busca 'resident evil 4'
 ```
+
+`classicos` mostra a aba Clássicos em JSON, uma linha por item e a conta de repetidos no fim, pelo
+mesmo agrupamento, filtro e busca da tela. Não abre janela, não usa a rede nem a placa, não grava
+nada e não precisa do Matrix aberto.
 
 `--match` precisa encontrar exatamente uma entrada utilizável da fonte; em caso
 de ambiguidade, o comando mostra os títulos encontrados. Magnets também são

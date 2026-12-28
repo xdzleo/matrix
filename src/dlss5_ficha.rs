@@ -27,6 +27,8 @@ pub struct Estado {
     pub instalado: Option<Familia>,
     /// Foi este programa que o pôs.
     pub nosso: bool,
+    /// O jogo abre com ele ligado? `None`: não há mod, ou ele não deixa escolher.
+    pub ligado: Option<bool>,
     /// Por que não dá.
     pub aviso: String,
     /// O resultado do último pôr ou tirar.
@@ -53,6 +55,15 @@ impl Estado {
         }
     }
 
+    /// O título e o detalhe da linha que liga e desliga, sem tirar o mod da pasta.
+    pub fn linha_ligado(&self) -> (String, String) {
+        if self.ligado == Some(true) { ("DLSS 5 ligado".into(), "Aperte A para o jogo abrir sem ele. O mod continua instalado".into()) }
+        else { ("DLSS 5 desligado".into(), "Aperte A para o jogo abrir com ele".into()) }
+    }
+
+    /// Só nas capturas.
+    pub fn exemplo(alvo: &str) -> Self { Self { alvo: alvo.into(), instalado: Some(Familia::Uplift), nosso: true, ligado: Some(true), ..Default::default() } }
+
     /// O título e o detalhe da linha.
     pub fn linha(&self, ocupado: bool) -> (String, String) {
         let (t, d) = if self.alvo.is_empty() { ("DLSS 5", "Conferindo a pasta do jogo…".to_string()) }
@@ -71,7 +82,7 @@ impl Estado {
     }
 }
 
-pub enum Comando { Consultar(Jogo), Instalar(Jogo), Remover(Jogo) }
+pub enum Comando { Consultar(Jogo), Instalar(Jogo), Remover(Jogo), Ligar(Jogo, bool) }
 
 pub struct Servico { tx: std::sync::mpsc::Sender<Comando>, rx: std::sync::mpsc::Receiver<Estado> }
 
@@ -84,6 +95,7 @@ impl Servico {
                 Comando::Consultar(j) => consultar(&j),
                 Comando::Instalar(j) => mexer(&j, Faz::Instalar),
                 Comando::Remover(j) => mexer(&j, Faz::Remover),
+                Comando::Ligar(j, liga) => ligar(&j, liga),
             };
             if saida.send(estado).is_err() { break; }
             crate::wake::notify();
@@ -100,7 +112,9 @@ fn consultar(j: &Jogo) -> Estado {
     e.exe = j.pasta.as_deref().and_then(|p| renodx::executavel_do_jogo(p, &j.nome, j.exe.as_deref())).or_else(|| j.exe.clone().filter(|x| x.is_file()));
     let Some(dir) = e.exe.as_deref().and_then(Path::parent) else { e.aviso = "Não achei o executável do jogo".into(); return e };
     e.nosso = anotacao(dir).is_file();
-    e.instalado = dlss5::achar(dir).map(|a| a.familia).or(e.nosso.then_some(Familia::Uplift));
+    let achado = dlss5::achar(dir);
+    e.ligado = achado.as_ref().and_then(dlss5::Achado::ligado);
+    e.instalado = achado.map(|a| a.familia).or(e.nosso.then_some(Familia::Uplift));
     if e.instalado.is_none() {
         if let Some(nome) = anti_cheat(&[j.pasta.as_deref(), Some(dir)]) { e.aviso = format!("O jogo tem {nome}: um mod destes pode banir a sua conta"); }
         else if placa_rtx().is_none() { e.aviso = "Precisa de uma placa de vídeo NVIDIA RTX".into(); }
@@ -109,7 +123,7 @@ fn consultar(j: &Jogo) -> Estado {
 }
 
 /// O anti-cheat do jogo, pelos nomes na pasta dele e nas de dentro.
-fn anti_cheat(pastas: &[Option<&Path>]) -> Option<&'static str> {
+pub(crate) fn anti_cheat(pastas: &[Option<&Path>]) -> Option<&'static str> {
     fn marca(n: &str) -> Option<&'static str> {
         let m = crate::jogo_sem_foco::PROTECTED.lines().map(str::trim).find(|m| !m.is_empty() && !m.starts_with('#') && n.contains(m))?;
         Some(match m { "easyanticheat" | "easy_anti_cheat" | "start_protected_game" => "Easy Anti-Cheat", "battleye" | "beservice" | "beclient" => "BattlEye", _ => "anti-cheat" })
@@ -409,6 +423,22 @@ fn mexer(j: &Jogo, faz: Faz) -> Estado {
     let r = if faz == Faz::Instalar { instalar(j, &exe) } else { remover(&exe) };
     e = consultar(j);
     e.mensagem = r.unwrap_or_else(|m| format!("DLSS 5: {m}"));
+    e
+}
+
+fn ligar(j: &Jogo, liga: bool) -> Estado {
+    let mut e = consultar(j);
+    let Some(dir) = e.exe.as_deref().and_then(Path::parent).map(Path::to_path_buf) else { return e };
+    if e.ligado.is_none() || e.ligado == Some(liga) { return e; }
+    // Aberto, o mod grava os ajustes dele por cima ao fechar.
+    if renodx::jogo_aberto(&dir) { e.mensagem = "Com o jogo aberto, ligue e desligue o DLSS 5 no menu rápido".into(); return e; }
+    let ficou = dlss5::achar(&dir).is_some_and(|a| a.ligar(liga));
+    e = consultar(j);
+    e.mensagem = match (ficou, liga) {
+        (false, _) => "DLSS 5: não deu para gravar no arquivo do mod".into(),
+        (_, true) => format!("{} abre com o DLSS 5", j.nome),
+        (_, false) => format!("{} abre sem o DLSS 5", j.nome),
+    };
     e
 }
 

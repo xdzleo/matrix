@@ -7,11 +7,13 @@
 //! O QUE TEM: os apps fixados na barra do Windows (os mesmos atalhos, na mesma pasta que o
 //! Explorer usa) e os apps abertos, juntos por programa, como a barra do Windows faz. Um
 //! traço debaixo do ícone diz que o programa está aberto; laranja, que está na frente. À
-//! esquerda, o nome do que está na frente (ou em foco); à direita, a memória, o processador e o
-//! relógio. O primeiro ícone é o Iniciar (`iniciar`; o botão direito abre o menu do Win+X).
+//! direita, a memória, o processador e o relógio. O primeiro ícone é o Iniciar (`iniciar`; o botão direito abre o menu do Win+X).
 //!
 //! OS JOGOS ficam numa ilha ao lado, com a capa por ícone: o aberto, os do quick resume (com a
 //! seta que volta por cima) e os jogados por último. O A abre ou volta de onde parou.
+//!
+//! O CARTÃO DO PERFIL, na ponta esquerda: a foto, a gamertag e o gamerscore do Xbox. O clique, ou o A
+//! nele (à esquerda do primeiro ícone), abre o perfil no Matrix. Sem conta do Xbox não há cartão.
 //!
 //! QUANDO APARECE: sempre no modo livre (o PC usado como PC, com o controle de mouse). Por
 //! cima do jogo, só quando chamada: um toque no botão Xbox/PS.
@@ -38,8 +40,8 @@
 //! O MOUSE: clique traz (no que já está na frente, minimiza), o botão direito manda a janela
 //! para a próxima tela, o do meio fecha.
 //!
-//! O CURSOR EM CIMA (o do controle ou o mouse): o ícone acende, cresce um pouco e o nome dele
-//! aparece à esquerda; apertado, afunda. O relógio da animação só existe enquanto ela anda:
+//! O CURSOR EM CIMA (o do controle ou o mouse): o ícone acende e cresce um pouco;
+//! apertado, afunda. O relógio da animação só existe enquanto ela anda:
 //! com o cursor parado ou longe, a barra não gasta nada.
 //!
 //! QUEM CHAMA: com a barra do Windows escondida, o programa que pisca pedindo atenção e o
@@ -65,7 +67,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use crate::barra_vidro::{posicoes, Cena, Cores, Dica, Vidro};
+use crate::barra_vidro::{posicoes, Cartao, Cena, Cores, Dica, Reservas, Vidro, CARTAO};
 use crate::janelas_vivas::Fixado;
 use std::time::{Duration, Instant};
 use windows::core::{w, Interface, PCWSTR};
@@ -100,6 +102,10 @@ pub enum Acao {
     Energia(crate::console_model::PowerAction),
     /// Trancar o PC.
     Bloquear,
+    /// O perfil do Xbox, na tela do Matrix.
+    Perfil,
+    /// O ícone do próprio Matrix: volta para a tela inicial dele.
+    Painel,
 }
 
 /// Onde e com que cara o menu Iniciar abre.
@@ -127,6 +133,8 @@ const RELOGIO_DO_CURSOR: usize = 0x5656;
 const RELOGIO_DA_PREVIA: usize = 0x5658;
 /// Um ícone lido chegou (de outra thread).
 const CHEGOU_ICONE: u32 = WM_APP + 0x31;
+/// A tecla Windows foi tocada (da thread do gancho).
+const TECLA_WINDOWS: u32 = WM_APP + 0x32;
 /// Quanto leva para o ícone acender ou apagar por inteiro, em segundos.
 const ACENDER: f32 = 0.11;
 /// Quanto tempo a barra espera a frente chegar pela tecla de atalho antes de desistir.
@@ -173,6 +181,26 @@ pub fn escolher_jogos(aberto: Option<Jogo>, guardados: Vec<Jogo>, recentes: impl
 /// Os jogos de agora. Valem na próxima volta.
 pub fn jogos(v: Vec<Jogo>) {
     LISTA_DE_JOGOS.set(v);
+}
+
+/// O perfil do Xbox que a barra mostra. Quem sabe dele é o laço (`perfil`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Perfil {
+    pub nome: String,
+    /// O gamerscore, já escrito.
+    pub pontos: String,
+    /// O endereço da foto, quando ela já está no cache.
+    pub foto: String,
+}
+
+/// O perfil de agora. Vale na próxima volta.
+pub fn perfil(p: Option<Perfil>) {
+    PERFIL.with(|v| {
+        let mut v = v.borrow_mut();
+        if v.0 != p {
+            *v = (p, true);
+        }
+    });
 }
 
 /// Um programa na barra: fixado, aberto, ou os dois.
@@ -293,6 +321,10 @@ pub fn acao_de(item: &Item, frente: usize, tela: isize) -> Option<Acao> {
     if item.iniciar {
         return Some(Acao::Iniciar(tela));
     }
+    // Aberto como um app qualquer, ele ficaria no modo livre, esperando uma janela que nunca vem.
+    if e_o_matrix(&item.exe) {
+        return Some(Acao::Painel);
+    }
     if let Some(j) = item.jogo.as_ref().filter(|_| item.janelas.is_empty()) {
         return Some(Acao::Jogar(j.alvo.clone()));
     }
@@ -348,6 +380,8 @@ struct Barra {
     frente: usize,
     passiva: bool,
     faixa: RECT,
+    /// O que as pontas guardam, do último desenho: é por ela que se sabe onde cada ícone está.
+    reservas: Reservas,
     fonte: HFONT,
     fonte_peq: HFONT,
     altura_fonte: i32,
@@ -390,7 +424,7 @@ impl Cursor {
     /// acesa para a próxima vez.
     fn refazer(&mut self, n: usize, sobre: Option<usize>) {
         self.apertado &= sobre.is_some();
-        self.sobre = sobre.filter(|i| *i < n);
+        self.sobre = sobre.filter(|i| *i < n || *i == CARTAO);
         self.luz = (0..n).map(|i| self.alvo(i)).collect();
     }
 }
@@ -417,6 +451,7 @@ impl Barra {
             frente: 0,
             passiva: false,
             faixa: RECT::default(),
+            reservas: Reservas::default(),
             fonte: HFONT::default(),
             fonte_peq: HFONT::default(),
             altura_fonte: 0,
@@ -469,13 +504,39 @@ impl Barra {
         }
         // Antes da primeira volta a barra ainda não sabe o tamanho que tem.
         if self.faixa.bottom > self.faixa.top {
-            let cena = self.cena();
+            let cartao = self.cartao();
+            let (r, jogos, n) = (self.faixa, quantos_jogos(&self.itens), self.itens.len());
+            self.reservas = self.vidro.as_mut().unwrap().reservas(jogos, n, r.right - r.left, r.bottom - r.top, cartao.as_ref());
+            // O cartão saiu com o foco nele: ele vai para o primeiro app.
+            if self.foco == CARTAO && self.reservas.cartao == 0 {
+                self.foco = primeiro_app(&self.itens);
+            }
+            let cena = self.cena(cartao);
             self.vidro.as_mut().unwrap().mostrar(cena);
         }
     }
 
+    /// O cartão do perfil: só na barra da tela do console.
+    fn cartao(&self) -> Option<Cartao> {
+        let lado = crate::barra_vidro::lado_da_foto(self.faixa.bottom - self.faixa.top);
+        PERFIL.with(|p| {
+            let p = p.borrow();
+            p.0.as_ref().filter(|_| self.principal).map(|p| Cartao {
+                nome: p.nome.clone(),
+                pontos: p.pontos.clone(),
+                foto: Some(&p.foto).filter(|f| !f.is_empty()).and_then(|f| crate::barra_icones::pegar(&crate::barra_icones::da_foto(f), lado)).map_or(0, |b| b.0 as isize),
+            })
+        })
+    }
+
+    /// Onde fica cada ícone na faixa: (x, lado).
+    fn posicoes(&self) -> Vec<(i32, i32)> {
+        let r = self.faixa;
+        posicoes(quantos_jogos(&self.itens), self.itens.len(), r.right - r.left, r.bottom - r.top, self.reservas)
+    }
+
     /// Tudo o que o vidro mostra.
-    fn cena(&self) -> Cena {
+    fn cena(&self, cartao: Option<Cartao>) -> Cena {
         let altura = self.faixa.bottom - self.faixa.top;
         let lado = crate::barra_vidro::lado_do_icone(altura);
         let mut itens: Vec<crate::barra_vidro::Item> = Vec::with_capacity(self.itens.len());
@@ -511,23 +572,11 @@ impl Barra {
             fechado: self.fechado,
             itens,
             foco: self.focada.then_some(self.foco),
-            nome: self.nome_a_mostrar(),
+            cartao,
+            reservas: self.reservas,
             hora: format!("{:02}:{:02}", t / 60, t % 60),
             uso: MEDIDOR.with(|m| m.borrow().uso()),
             dicas: self.dicas().into_iter().map(|(botao, cor, rotulo)| Dica { botao, rotulo, cor: tinta(cor), anel: xbox }).collect(),
-        }
-    }
-
-    /// O nome à esquerda: a janela arrumada, a do ícone em foco (ou com o cursor) ou a da frente.
-    fn nome_a_mostrar(&self) -> String {
-        if let Some(a) = self.arrumando {
-            let titulo = self.itens.iter().flat_map(|i| &i.janelas).find(|(j, _)| *j == a).map_or("", |(_, t)| t.as_str());
-            format!("Arrumando: {titulo}")
-        } else if let Some(i) = if self.focada { Some(self.foco) } else { self.cursor.sobre } {
-            let alvo = if self.focada { self.alvo_do_foco() } else { None };
-            self.itens.get(i).map(|i| i.janelas.iter().find(|(h, _)| Some(*h) == alvo).or(i.mais_recente()).map_or(i.nome.clone(), |(_, t)| t.clone())).unwrap_or_default()
-        } else {
-            self.itens.iter().find_map(|i| i.janelas.iter().find(|(j, _)| *j == self.frente).map(|(_, t)| t.clone())).unwrap_or_default()
         }
     }
 
@@ -542,6 +591,8 @@ impl Barra {
         let forcar = crate::encaixe::AGRESSIVO.load(std::sync::atomic::Ordering::Relaxed) && self.alvo_do_foco().is_some_and(|h| fechando(h, Instant::now()).is_some());
         let mut dicas = if self.arrumando.is_some() {
             vec![("B", vermelho, "Desfazer"), ("A", verde, "Pronto"), ("X", azul, "Dividir"), ("+", cinza, "Encaixar")]
+        } else if self.foco == CARTAO {
+            vec![("B", vermelho, "Voltar"), ("A", verde, "Perfil")]
         } else {
             let abrir = match self.itens.get(self.foco).filter(|i| i.janelas.is_empty()).and_then(|i| i.jogo.as_ref()) {
                 Some(j) if j.guardado => "Retomar",
@@ -575,7 +626,7 @@ impl Barra {
     /// O pedido da prévia do ícone `i`.
     fn previa_de(&self, i: usize) -> Option<crate::barra_previa::Pedido> {
         let (item, r) = (self.itens.get(i)?, self.faixa);
-        let (x, lado) = *posicoes(quantos_jogos(&self.itens), self.itens.len(), r.right - r.left, r.bottom - r.top).get(i)?;
+        let (x, lado) = *self.posicoes().get(i)?;
         let tela = crate::monitors::rect_of_id(self.tela).unwrap_or(r);
         Some(crate::barra_previa::Pedido {
             barra: self.hwnd.0 as usize,
@@ -624,6 +675,10 @@ impl Barra {
             for i in self.itens.iter().filter(|i| !i.iniciar) {
                 crate::barra_icones::pedir(&i.chave_icone(), &[crate::barra_vidro::lado_do_icone(altura)]);
             }
+            let foto = PERFIL.with(|p| p.borrow().0.as_ref().map(|p| p.foto.clone())).filter(|f| self.principal && !f.is_empty());
+            if let Some(f) = foto {
+                crate::barra_icones::pedir(&crate::barra_icones::da_foto(&f), &[crate::barra_vidro::lado_da_foto(altura)]);
+            }
             return;
         }
         let lados = lados_do_icone(altura);
@@ -669,6 +724,14 @@ pub fn chegou_icone() {
             }
         }
     }
+}
+
+/// A tecla Windows, tocada sozinha: o pedido vai para uma barra à vista. `false`: não há nenhuma que
+/// responda, e a tecla é do Windows. De qualquer thread.
+pub fn tecla_windows() -> bool {
+    JANELAS.iter().map(|j| HWND(j.load(std::sync::atomic::Ordering::Acquire) as *mut _)).any(|h| unsafe {
+        !h.is_invalid() && IsWindowVisible(h).as_bool() && !IsHungAppWindow(h).as_bool() && PostMessageW(h, TECLA_WINDOWS, WPARAM(0), LPARAM(0)).is_ok()
+    })
 }
 
 /// Alguma janela abriu, fechou, mudou de tela ou veio para a frente desde a última vez?
@@ -740,10 +803,14 @@ pub fn ler_fixados() -> Vec<Fixado> {
         .collect()
 }
 
+/// O executável (em minúsculas) é o do Matrix?
+pub fn e_o_matrix(exe: &str) -> bool {
+    [r"\vitrine_shell.exe", r"\vitrine.exe"].iter().any(|e| exe.ends_with(e))
+}
+
 /// O atalho fixado antes da 3.0 ainda se chama Tungsten; o app é o Matrix.
 fn nome_do_fixado(nome: String, exe: &str) -> String {
-    let nosso = [r"\vitrine_shell.exe", r"\vitrine.exe"].iter().any(|e| exe.ends_with(e));
-    if nosso && matches!(nome.as_str(), "Tungsten" | "Vitrine") { "Matrix".into() } else { nome }
+    if e_o_matrix(exe) && matches!(nome.as_str(), "Tungsten" | "Vitrine") { "Matrix".into() } else { nome }
 }
 
 /// O executável para onde o atalho aponta, em minúsculas, e o nome do app para o Windows. Um
@@ -966,6 +1033,7 @@ pub fn atualizar(console: HMONITOR, passiva: bool, outras: bool) {
         };
         let minuto = agora_minuto();
         let mediu = MEDIDOR.with(|m| m.borrow_mut().ler(Instant::now()));
+        let outro_perfil = PERFIL.with(|p| std::mem::take(&mut p.borrow_mut().1));
         BARRAS.with(|todas| {
             let mut todas = todas.borrow_mut();
             for b in todas.iter_mut() {
@@ -1006,7 +1074,7 @@ pub fn atualizar(console: HMONITOR, passiva: bool, outras: bool) {
                     }
                     continue;
                 }
-                let mut mudou = era_principal != b.principal || eram_varias != b.varias_telas;
+                let mut mudou = outro_perfil && b.principal || era_principal != b.principal || eram_varias != b.varias_telas;
                 if !focada && !e_barra(frente.0 as usize) && !crate::iniciar::e_ele(frente.0 as usize) && b.frente != frente.0 as usize {
                     b.frente = frente.0 as usize;
                     mudou = true;
@@ -1034,7 +1102,9 @@ pub fn atualizar(console: HMONITOR, passiva: bool, outras: bool) {
                     if let Some(i) = b.itens.get(b.foco).and_then(|velho| mesmo_item(velho, &itens)) {
                         b.foco = i;
                     }
-                    b.foco = b.foco.min(itens.len().saturating_sub(1));
+                    if b.foco != CARTAO {
+                        b.foco = b.foco.min(itens.len().saturating_sub(1));
+                    }
                     b.itens = itens;
                     let sobre = b.cursor.sobre.and_then(|_| icone_no_cursor(b));
                     b.cursor.refazer(b.itens.len(), sobre);
@@ -1190,6 +1260,8 @@ impl Medidor {
 thread_local! {
     static MEDIDOR: RefCell<Medidor> = RefCell::default();
     static LISTA_DE_JOGOS: RefCell<Vec<Jogo>> = RefCell::default();
+    /// O perfil do cartão, e se ele mudou desde a última volta.
+    static PERFIL: RefCell<(Option<Perfil>, bool)> = RefCell::default();
 }
 
 /// O mesmo programa na lista nova: pela janela, ou pelo atalho de um fixado.
@@ -1360,7 +1432,7 @@ pub fn ancora(tela: isize) -> Option<Ancora> {
         let b = b.iter().find(|b| b.tela == tela && b.vidro.is_some())?;
         let r = b.faixa;
         let i = b.itens.iter().position(|i| i.iniciar)?;
-        let (x, lado) = *posicoes(quantos_jogos(&b.itens), b.itens.len(), r.right - r.left, r.bottom - r.top).get(i)?;
+        let (x, lado) = *b.posicoes().get(i)?;
         Some(Ancora {
             barra: b.hwnd.0 as usize,
             tela,
@@ -1488,12 +1560,12 @@ pub fn entrada(kind: crate::input::Kind) -> Option<Acao> {
         let n = b.itens.len();
         let acao = match kind {
             Kind::Move(Direction::Left) if n > 0 => {
-                b.foco = (b.foco + n - 1) % n;
+                b.foco = vizinho(b.foco, n, b.reservas.cartao > 0, false);
                 b.escolha = None;
                 None
             }
             Kind::Move(Direction::Right) if n > 0 => {
-                b.foco = (b.foco + 1) % n;
+                b.foco = vizinho(b.foco, n, b.reservas.cartao > 0, true);
                 b.escolha = None;
                 None
             }
@@ -1501,6 +1573,7 @@ pub fn entrada(kind: crate::input::Kind) -> Option<Acao> {
                 b.escolha = b.itens.get(b.foco).and_then(|i| vizinha_na_previa(i, b.alvo_do_foco(), d == Direction::Up));
                 None
             }
+            Kind::Accept if b.foco == CARTAO => Some(Acao::Perfil),
             Kind::Accept => b.alvo_do_foco().map(Acao::Trazer).or_else(|| b.itens.get(b.foco).and_then(|i| acao_de(i, b.anterior.0 as usize, b.tela))),
             Kind::Alternate => b.alvo_do_foco().map(|h| fechar_ou_forcar(h, Instant::now())),
             Kind::Search => {
@@ -1524,6 +1597,15 @@ pub fn entrada(kind: crate::input::Kind) -> Option<Acao> {
         acao
     })
     .flatten()
+}
+
+/// O próximo foco para um lado, dando a volta. O cartão, quando há, vem antes do primeiro ícone.
+fn vizinho(foco: usize, n: usize, cartao: bool, direita: bool) -> usize {
+    let c = cartao as usize;
+    let total = n + c;
+    let lugar = if foco == CARTAO { 0 } else { foco + c };
+    let lugar = (lugar + if direita { 1 } else { total - 1 }) % total;
+    if cartao && lugar == 0 { CARTAO } else { lugar - c }
 }
 
 /// A janela seguinte (ou a anterior) entre as do ícone, dando a volta.
@@ -1626,10 +1708,12 @@ fn primeiro_app(itens: &[Item]) -> usize {
     itens.iter().position(|i| !i.iniciar && i.jogo.is_none()).unwrap_or(0)
 }
 
-/// Em que ícone cai este `x` da barra.
+/// Em que ícone cai este `x` da barra, ou se é no `CARTAO`.
 fn icone_em(b: &Barra, x: i32) -> Option<usize> {
-    let r = b.faixa;
-    posicoes(quantos_jogos(&b.itens), b.itens.len(), r.right - r.left, r.bottom - r.top).iter().position(|(px, lado)| x >= *px && x < px + lado)
+    if b.reservas.no_cartao(x, b.faixa.bottom - b.faixa.top) {
+        return Some(CARTAO);
+    }
+    b.posicoes().iter().position(|(px, lado)| x >= *px && x < px + lado)
 }
 
 unsafe fn icone_no_cursor(b: &Barra) -> Option<usize> {
@@ -1720,7 +1804,10 @@ unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
             let acao = BARRAS.with(|b| {
                 let b = b.try_borrow().ok()?;
                 let b = b.iter().find(|b| b.hwnd == h)?;
-                acao_do_mouse(b.itens.get(icone_em(b, x)?)?, b.frente, b.tela, m)
+                match icone_em(b, x)? {
+                    CARTAO => (m == WM_LBUTTONUP).then_some(Acao::Perfil),
+                    i => acao_do_mouse(b.itens.get(i)?, b.frente, b.tela, m),
+                }
             });
             if let Some(a) = acao {
                 // Quem abre ou vem para a frente dá um pulo; quem vai embora, não.
@@ -1772,6 +1859,19 @@ unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
                     crate::barra_previa::mostrar(p);
                 }
             });
+            LRESULT(0)
+        }
+        TECLA_WINDOWS => {
+            // O menu abre na tela em que a pessoa está; sem barra nela, na do console.
+            let aqui = crate::monitors::of_window(GetForegroundWindow()).0 as isize;
+            let tela = BARRAS.with(|b| {
+                let b = b.try_borrow().ok()?;
+                let vistas = || b.iter().filter(|b| b.passiva || b.focada);
+                vistas().find(|b| b.tela == aqui).or_else(|| vistas().find(|b| b.principal)).or_else(|| vistas().next()).map(|b| b.tela)
+            });
+            if let Some(t) = tela {
+                pedir_acao(Acao::Iniciar(t));
+            }
             LRESULT(0)
         }
         CHEGOU_ICONE => {
@@ -1940,7 +2040,7 @@ unsafe fn pintar(dc: HDC, b: &mut Barra) {
     let lado_parado = lado_parado(h);
 
     /* ---- os ícones ---- */
-    let pos = posicoes(quantos_jogos(&b.itens), b.itens.len(), w, h);
+    let pos = b.posicoes();
     for (i, item) in b.itens.iter().enumerate() {
         let (x, lado) = pos[i];
         let em_foco = b.focada && i == b.foco;
@@ -2003,16 +2103,10 @@ unsafe fn pintar(dc: HDC, b: &mut Barra) {
         caixa(mem, r, d, tom(cor(70, 66, 62), cor(76, 76, 76)));
         texto(mem, &item.tela.to_string(), r, claro, DT_CENTER);
     }
-    let inicio_icones = pos.first().map_or(w / 2, |p| p.0);
     let fim_icones = pos.last().map_or(w / 2, |p| p.0 + p.1);
 
-    /* ---- à esquerda: o nome ---- */
-    let nome = b.nome_a_mostrar();
-    SelectObject(mem, b.fonte);
-    let esquerda = h / 2;
-    texto(mem, &nome, RECT { left: esquerda, top: 0, right: (inicio_icones - h / 3).max(esquerda), bottom: h }, claro, DT_LEFT);
-
     /* ---- à direita: os botões (em foco) e o relógio ---- */
+    SelectObject(mem, b.fonte);
     let t = windows::Win32::System::SystemInformation::GetLocalTime();
     let hora = format!("{:02}:{:02}", t.wHour, t.wMinute);
     let mut x = w - h / 2 - medir(mem, &hora);
@@ -2297,7 +2391,7 @@ mod tests {
                 let b = b.borrow();
                 let b = &b[0];
                 let i = b.itens.iter().position(|i| !i.janelas.is_empty()).unwrap();
-                let (x, lado) = posicoes(quantos_jogos(&b.itens), b.itens.len(), b.faixa.right - b.faixa.left, b.faixa.bottom - b.faixa.top)[i];
+                let (x, lado) = b.posicoes()[i];
                 (b.hwnd, b.faixa, x + lado / 2)
             });
             assert!(IsWindowVisible(h).as_bool() && r.right > r.left);
@@ -2449,6 +2543,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn o_controle_da_a_volta_pelo_cartao() {
+        let anda = |cartao, direita| { let (mut f, mut v) = (0, vec![]); for _ in 0..4 { f = vizinho(f, 3, cartao, direita); v.push(f); } v };
+        assert_eq!(anda(false, true), [1, 2, 0, 1]);
+        assert_eq!(anda(false, false), [2, 1, 0, 2]);
+        assert_eq!(anda(true, true), [1, 2, CARTAO, 0]);
+        assert_eq!(anda(true, false), [CARTAO, 2, 1, 0]);
+    }
+
+    #[test]
+    fn o_icone_do_matrix_volta_para_ele() {
+        let fixo = |exe: &str| Item { nome: "Matrix".into(), exe: exe.into(), atalho: Some("Tungsten.lnk".into()), ..Default::default() };
+        for exe in [r"c:\program files\vitrine\vitrine_shell.exe", r"c:\program files\vitrine\vitrine.exe"] {
+            assert_eq!(acao_de(&fixo(exe), 0, 7), Some(Acao::Painel));
+            assert_eq!(acao_do_mouse(&fixo(exe), 0, 7, WM_LBUTTONUP), Some(Acao::Painel));
+        }
+        assert!(matches!(acao_de(&fixo(r"c:\outro\minha_vitrine.exe"), 0, 7), Some(Acao::Abrir { .. })));
+    }
+
     /// As mensagens do cursor na janela de verdade (escondida: nada aparece na tela).
     #[test]
     fn a_janela_ouve_o_cursor() {
@@ -2456,24 +2569,49 @@ mod tests {
             let (h, vidro) = criar().expect("janela");
             assert!(vidro.is_some(), "o compositor do Windows");
             let itens = juntar(&[], &[janela(1, "a.exe", "A"), janela(2, "b.exe", "B")]);
-            BARRAS.with(|b| b.borrow_mut().push(Barra { itens, faixa: RECT { left: 0, top: 0, right: 400, bottom: 40 }, ..Barra::nova(h, 0, vidro) }));
+            BARRAS.with(|b| b.borrow_mut().push(Barra { itens, principal: true, faixa: RECT { left: 0, top: 0, right: 800, bottom: 40 }, ..Barra::nova(h, 0, vidro) }));
             let luz = || BARRAS.with(|b| b.borrow()[0].cursor.luz.clone());
             let mandar = |m: u32, w: usize, x: isize| SendMessageW(h, m, WPARAM(w), LPARAM(x));
-            mandar(WM_MOUSEMOVE, 0, 170);
+            mandar(WM_MOUSEMOVE, 0, 370);
             assert_eq!(luz(), [1., 0.]);
-            mandar(WM_MOUSEMOVE, 0, 210);
+            mandar(WM_MOUSEMOVE, 0, 410);
             assert_eq!(luz(), [0., 1.]);
-            mandar(WM_LBUTTONDOWN, 1, 210);
+            mandar(WM_LBUTTONDOWN, 1, 410);
             assert_eq!(luz(), [0., 0.4]);
-            mandar(WM_LBUTTONUP, 0, 210);
+            mandar(WM_LBUTTONUP, 0, 410);
             assert_eq!(luz(), [0., 1.]);
             assert_eq!(cliques(), [Acao::Trazer(2)], "o clique continua valendo");
             assert!(cliques().is_empty(), "uma vez só");
             mandar(WM_MOUSEMOVE, 0, 20);
             assert_eq!(luz(), [0., 0.], "fora dos ícones");
-            mandar(WM_MOUSEMOVE, 0, 170);
+            mandar(WM_MOUSEMOVE, 0, 370);
             mandar(SAIU_O_CURSOR, 0, 0);
             assert_eq!(luz(), [0., 0.]);
+
+            /* ---- o cartão do perfil ---- */
+            mandar(WM_LBUTTONUP, 0, 20);
+            assert!(cliques().is_empty(), "sem conta do Xbox não há cartão");
+            perfil(Some(Perfil { nome: "Alguém".into(), pontos: "12.345".into(), foto: String::new() }));
+            repintar_a(h, |_| ());
+            let sobre = || BARRAS.with(|b| b.borrow()[0].cursor.sobre);
+            mandar(WM_MOUSEMOVE, 0, 20);
+            assert_eq!((sobre(), luz()), (Some(CARTAO), vec![0., 0.]));
+            mandar(WM_LBUTTONDOWN, 1, 20);
+            mandar(WM_LBUTTONUP, 0, 20);
+            assert_eq!(cliques(), [Acao::Perfil]);
+            mandar(WM_RBUTTONUP, 0, 20);
+            assert!(cliques().is_empty());
+            mandar(WM_MOUSEMOVE, 0, 370);
+            assert_eq!((sobre(), luz()), (Some(0), vec![1., 0.]), "os ícones continuam no lugar");
+            // O controle chega nele à esquerda do primeiro ícone; a conta sai, e o foco não se perde.
+            BARRAS.with(|b| { let b = &mut b.borrow_mut()[0]; (b.focada, b.foco) = (true, 0); });
+            use crate::input::{Direction, Kind};
+            assert_eq!(entrada(Kind::Move(Direction::Left)), None);
+            assert_eq!(entrada(Kind::Accept), Some(Acao::Perfil));
+            assert_eq!((entrada(Kind::Alternate), entrada(Kind::Search)), (None, None));
+            perfil(None);
+            repintar_a(h, |_| ());
+            assert_eq!(entrada(Kind::Accept), Some(Acao::Trazer(1)));
             for b in BARRAS.with(|b| std::mem::take(&mut *b.borrow_mut())) { b.desfazer(); }
         }
     }

@@ -342,6 +342,10 @@ struct Estado {
     direito: bool,
     meio: bool,
     seta: Option<(VIRTUAL_KEY, Instant)>,
+    /// Na janela apresentada, a pessoa anda com o direcional: A é Enter e B é Esc, até o analógico andar.
+    setas: bool,
+    /// Os botões que viraram tecla nesta apertada: o clique deles não vale.
+    viraram_tecla: u32,
     /// Desde quando View e Menu estão juntos, e se o combo já valeu.
     combo: Option<(Instant, bool)>,
     /// View e Menu foram apertados juntos desde que os dois estavam soltos: soltar um
@@ -392,6 +396,8 @@ impl Estado {
             direito: false,
             meio: false,
             seta: None,
+            setas: false,
+            viraram_tecla: 0,
             combo: None,
             combo_sujo: false,
             teclado_em: None,
@@ -599,6 +605,8 @@ unsafe fn laco() {
                 }
                 e.ativo = pode;
                 e.assistente = modo.unwrap_or(false);
+                e.setas = false;
+                e.viraram_tecla = 0;
                 e.ultimo = None;
                 e.no_fim = 0.;
                 NO_ASSISTENTE.store(pode && e.assistente, Ordering::Release);
@@ -830,6 +838,7 @@ unsafe fn passo(e: &mut Estado, b: &Bruto, dt: f32, agora: Instant) {
     let todo = (b.lx * b.lx + b.ly * b.ly).sqrt() >= 0.93;
     e.no_fim = if todo { e.no_fim + dt } else { 0. };
     if vx != 0. || vy != 0. {
+        e.setas = false;
         let mut atual = POINT::default();
         // Sem a posição (o aviso de administrador na tela), o passo partiria do canto da tela.
         if GetCursorPos(&mut atual).is_err() {
@@ -858,6 +867,13 @@ unsafe fn passo(e: &mut Estado, b: &Bruto, dt: f32, agora: Instant) {
     botoes(e, b, agora);
 }
 
+/// O cursor está em cima da janela que o assistente apresenta.
+unsafe fn cursor_na_apresentada() -> bool {
+    let mut p = POINT::default();
+    GetCursorPos(&mut p).is_ok() && GetAncestor(WindowFromPoint(p), GA_ROOT).0 as usize == ASSISTENTE_MOUSE.load(Ordering::Acquire)
+        && !crate::bridge_win::aviso_sem_alvo(p)
+}
+
 /// A roda, suave: frações de dente, que os programas de hoje entendem.
 unsafe fn roda(e: &mut Estado, b: &Bruto, dt: f32) {
     let (rx, ry) = curva(b.rx, b.ry, morta());
@@ -884,8 +900,20 @@ unsafe fn roda(e: &mut Estado, b: &Bruto, dt: f32) {
 unsafe fn botoes(e: &mut Estado, b: &Bruto, agora: Instant) {
     /* ---- os botões: apertado desce, solto sobe ---- */
     let combo = b.botoes & (bit::VIEW | bit::MENU) == (bit::VIEW | bit::MENU);
-    let esquerdo = b.botoes & bit::A != 0 || b.rt >= if e.esquerdo { 0.35 } else { 0.55 };
-    let direito = b.botoes & bit::B != 0 || b.lt >= if e.direito { 0.35 } else { 0.55 };
+    /* NO LAUNCHER DESENHADO PELO JOGO (Shadow of the Tomb Raider), o direcional anda nas opções e o A
+     * confirma. O A daqui só clicava: com o cursor em outro lugar, "Jogar" aceso não abria nada. */
+    if e.assistente {
+        for (m, k) in [(bit::A, VK_RETURN), (bit::B, VK_ESCAPE)] {
+            if b.botoes & m == 0 { e.viraram_tecla &= !m; }
+            else if e.antes.botoes & m == 0 && (e.setas || !cursor_na_apresentada()) {
+                e.viraram_tecla |= m;
+                tecla(k, None);
+            }
+        }
+    }
+    let clica = b.botoes & !e.viraram_tecla;
+    let esquerdo = clica & bit::A != 0 || b.rt >= if e.esquerdo { 0.35 } else { 0.55 };
+    let direito = clica & bit::B != 0 || b.lt >= if e.direito { 0.35 } else { 0.55 };
     let meio = b.botoes & bit::L3 != 0;
     // Soltar que o Windows recusou fica por fazer: a próxima volta tenta de novo.
     if esquerdo != e.esquerdo && (clicar(if esquerdo { MOUSEEVENTF_LEFTDOWN } else { MOUSEEVENTF_LEFTUP }) || esquerdo) {
@@ -947,6 +975,7 @@ unsafe fn botoes(e: &mut Estado, b: &Bruto, agora: Instant) {
             }
         }
         (Some(k), _) => {
+            e.setas = e.assistente;
             tecla(k, None);
             e.seta = Some((k, agora + Duration::from_millis(380)));
         }

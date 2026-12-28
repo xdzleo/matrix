@@ -1083,15 +1083,46 @@ fn scan_em(config: &Config, baixados: Vec<PathBuf>) -> Vec<Game> {
     out
 }
 
-fn installed(games: Vec<Game>) -> Vec<crate::installed::Game> {
+/// O nome do cartão de onde cada jogo foi baixado, que o download guarda no `vitrine.jogo` da
+/// pasta. O arquivo pode dizer outro ("DBZ Budokai HD", no do Xbox 360), e por ele o cartão das
+/// fontes não era reconhecido e o jogo aparecia duas vezes. Vazio quando a pasta tem mais de um
+/// jogo: aí o nome é do pacote, e não de um deles.
+fn nomes_baixados(games: &[Game]) -> Vec<String> {
+    let mut pastas: std::collections::HashMap<PathBuf, Option<usize>> = Default::default();
+    // O nome e quantos jogos há em cada pasta marcada.
+    let mut marcas: Vec<(PathBuf, String, usize)> = Vec::new();
+    let de: Vec<Option<usize>> = games.iter().map(|g| {
+        let dir = g.rom.parent()?;
+        if let Some(&m) = pastas.get(dir) { return m; }
+        // O arquivo do PS3 é o mais fundo: jogo\PS3_GAME\USRDIR.
+        let m = dir.ancestors().take(5).find_map(|p| {
+            if let Some(n) = marcas.iter().position(|m| m.0 == p) { return Some(n); }
+            let marca = std::fs::read(p.join("vitrine.jogo")).ok()?;
+            let nome = String::from_utf8_lossy(&marca).lines().find_map(|l| l.strip_prefix("titulo=").map(|t| t.trim().to_string()))?;
+            marcas.push((p.into(), nome, 0));
+            Some(marcas.len() - 1)
+        });
+        pastas.insert(dir.into(), m);
+        m
+    }).collect();
+    for &m in de.iter().flatten() { marcas[m].2 += 1; }
+    de.into_iter().map(|m| m.filter(|&m| marcas[m].2 == 1).map_or(String::new(), |m| marcas[m].1.clone())).collect()
+}
+
+fn installed(mut games: Vec<Game>) -> Vec<crate::installed::Game> {
+    games.retain(|g| g.rom.is_file());
+    let baixados = nomes_baixados(&games);
     games
         .into_iter()
-        .filter(|g| g.rom.is_file())
-        .map(|game| {
-            let cover_url = crate::classic_art::key(&game);
+        .zip(baixados)
+        .map(|(game, baixado)| {
+            let name = nome_na_tela(&game);
+            let baixado_como = if baixado.eq_ignore_ascii_case(&name) { String::new() } else { baixado };
+            let cover_url = crate::classic_art::key_com(&game, &baixado_como);
             crate::installed::Game {
             target: target(&game),
-            name: nome_na_tela(&game),
+            baixado_como,
+            name,
             app_id: 0,
             cover_url,
             store: crate::installed::Store::Classics,
@@ -1110,6 +1141,7 @@ pub fn de_arquivo(system: System, rom: &Path) -> crate::installed::Game {
         cover_url: crate::classic_art::key(&game),
         store: crate::installed::Store::Classics,
         install_dir: game.rom.parent().unwrap_or(Path::new("")).into(),
+        baixado_como: String::new(),
     }
 }
 /// Procura de novo e grava o resultado: o que um download que terminou chama.
@@ -2107,6 +2139,15 @@ mod tests {
         assert_eq!(jogos.iter().map(|g| g.system).collect::<Vec<_>>(), [System::Xbox360, System::Psp]);
         let na_tela: Vec<String> = installed(jogos.clone()).into_iter().map(|g| g.name).collect();
         assert_eq!(na_tela, ["DBZ Budokai HD", "Crash - Mind over Mutant"]);
+        // O nome do cartão de onde veio só vale quando a pasta é de um jogo só.
+        let marca = |p: &str, nome: &str| std::fs::write(raiz.join(p).join("vitrine.jogo"), format!("titulo={nome}\nestado=classico\n")).unwrap();
+        marca("Budokai [2]", "Dragon Ball Z: Budokai HD Collection");
+        marca("Crash [1]", "Pacote do Crash");
+        let mais_um = Game { name: "Outro".into(), system: System::Psp, rom: raiz.join("Crash [1]").join("Crash%20-%20Mind%20over%20Mutant.iso") };
+        let de = |jogos: Vec<Game>| installed(jogos).into_iter().map(|g| g.baixado_como).collect::<Vec<_>>();
+        assert_eq!(de(jogos.clone()), ["Dragon Ball Z: Budokai HD Collection", "Pacote do Crash"]);
+        assert_eq!(de(vec![jogos[0].clone(), jogos[1].clone(), mais_um]), ["Dragon Ball Z: Budokai HD Collection", "", ""]);
+        assert_ne!(installed(jogos.clone())[0].cover_url, crate::classic_art::key(&jogos[0]), "sem arte pelo arquivo, vale a caixa do cartão de onde veio");
         // O alvo não muda com o nome da tela: é a chave do tempo jogado.
         assert_eq!(decode(&target(&jogos[1])).unwrap().name, "Crash%20-%20Mind%20over%20Mutant");
         let _ = std::fs::remove_dir_all(&raiz);

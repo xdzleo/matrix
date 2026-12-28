@@ -536,11 +536,13 @@ fn tirar_agora(j: &Jogo, diz: &dyn Fn(String), saves: &Path) -> Fim {
         }
         Como::Windows(pacote) => {
             diz(format!("O Windows está desinstalando {}…", j.nome));
-            // O nome vai pelo ambiente, e não na linha do comando.
-            let saida = std::process::Command::new("powershell.exe")
-                .args(["-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference='Stop'; Remove-AppxPackage -Package $env:MATRIX_PACOTE"])
-                .env("MATRIX_PACOTE", pacote).creation_flags(0x0800_0000).stdin(std::process::Stdio::null()).output();
-            if saida.is_ok_and(|s| s.status.success()) { saiu_pela_loja(true) } else { nao(format!("O Windows não desinstalou {}. Feche o jogo e tente de novo.", j.nome)) }
+            match crate::loja_api::remover(pacote) {
+                Ok(()) => saiu_pela_loja(true),
+                Err(e) => {
+                    eprintln!("desinstalar {pacote}: {e:?}");
+                    nao(format!("O Windows não desinstalou {}. Feche o jogo e tente de novo.", j.nome))
+                }
+            }
         }
         Como::Nao(motivo) => nao(format!("{}: {motivo}", j.nome)),
     }
@@ -557,6 +559,7 @@ fn esperar(segundos: u64, pronto: impl Fn() -> bool) -> bool {
 
 /// Pede ao cliente da Steam, sem abrir janela. `false`: ela não aceitou (ou está fechada).
 fn pela_steam(appid: u32) -> bool {
+    if crate::area_da_pessoa::barrado("desinstalar pela Steam") { return false; }
     let (Some(steam), Ok(exe)) = (crate::installed::steam_root(), std::env::current_exe()) else { return false };
     let Some(aux) = ["steam_achievements.exe", "media/steam_achievements.exe"].map(|n| exe.with_file_name(n)).into_iter().find(|p| p.is_file()) else { return false };
     let saida = std::process::Command::new(aux).arg(steam).args([&appid.to_string(), "uninstall"])
@@ -611,6 +614,96 @@ pub fn tirar_da_biblioteca(lib: &crate::library::Library, alvos: &[String], do_c
         }
     }
     nova
+}
+
+/* ---------------- Na ficha do jogo ---------------- */
+
+/// A linha "Desinstalar" dos Ajustes do jogo. O mesmo caminho da página Armazenamento, com dois
+/// apertos no lugar da pergunta: o primeiro só arma, e andar pela lista desarma.
+#[derive(Clone, Debug, Default)]
+pub struct NaFicha {
+    /// O cartão consultado. Vazio: ainda não se procurou.
+    pub alvo: String,
+    /// A procura terminou.
+    pub pronto: bool,
+    pub jogo: Option<Box<Jogo>>,
+    pub armado: bool,
+    pub saindo: bool,
+    /// O andamento, ou por que não saiu.
+    pub recado: String,
+}
+
+impl NaFicha {
+    pub fn nova(alvo: &str) -> Self { Self { alvo: alvo.into(), ..Default::default() } }
+
+    pub fn chegou(&mut self, jogo: Option<Jogo>) {
+        self.pronto = true;
+        self.saindo = jogo.as_ref().is_some_and(|j| saindo(|s| s.contains(&j.chave())));
+        self.jogo = jogo.map(Box::new);
+    }
+
+    /// Dá para tirar por aqui agora.
+    pub fn pode(&self) -> bool { self.pronto && !self.saindo && self.jogo.as_ref().is_some_and(|j| !matches!(j.como, Como::Nao(_))) }
+
+    /// O A na linha. Devolve o jogo no segundo aperto.
+    pub fn apertar(&mut self) -> Option<Box<Jogo>> {
+        if !self.pode() { self.armado = false; return None; }
+        self.armado = !self.armado;
+        if self.armado { self.recado.clear(); return None; }
+        self.jogo.clone()
+    }
+
+    /// O título e o detalhe.
+    pub fn linha(&self) -> (String, String) {
+        let titulo = "Desinstalar o jogo".to_string();
+        let Some(j) = &self.jogo else {
+            return (titulo, if self.pronto { "Não achei onde este jogo está no disco" } else { "Procurando onde ele está no disco…" }.into());
+        };
+        if self.saindo { return ("Desinstalando…".into(), if self.recado.is_empty() { "Pode levar alguns minutos".into() } else { self.recado.clone() }); }
+        if let Como::Nao(motivo) = &j.como { return (titulo, motivo.clone()); }
+        if self.armado { return ("Aperte de novo para desinstalar".into(), j.pergunta().1.lines().next().unwrap_or_default().into()); }
+        (titulo, if self.recado.is_empty() { j.detalhe() } else { self.recado.clone() })
+    }
+}
+
+/// O jogo de um cartão da biblioteca, entre os que estão no disco.
+fn do_cartao(v: Vec<Jogo>, alvo: &str, titulo: &str) -> Option<Jogo> {
+    let baixo = alvo.to_lowercase();
+    // O nome completo do pacote é `Nome_versão_x64__editora`; o que se abre, `Nome_editora!App`.
+    let do_pacote = |p: &str| {
+        let familia = format!("{}_{}", p.split('_').next().unwrap_or_default(), p.rsplit('_').next().unwrap_or_default()).to_lowercase();
+        familia.len() > 14 && baixo.split_once('!').is_some_and(|(antes, _)| antes.rsplit(['\\', ':']).next() == Some(&familia))
+    };
+    let i = v.iter().position(|j| j.alvos.iter().any(|a| a.eq_ignore_ascii_case(alvo)))
+        .or_else(|| v.iter().position(|j| matches!(&j.como, Como::Windows(p) if do_pacote(p))));
+    if let Some(i) = i { return v.into_iter().nth(i); }
+    let exe = Path::new(alvo);
+    if !exe.is_absolute() { return None; }
+    let casa = exe.parent()?.to_path_buf();
+    // Outro executável de um jogo da lista. Com outro nome pode ser outro jogo, e aí não se mexe.
+    if let Some(mut j) = v.into_iter().filter(|j| dentro(&j.onde, exe)).max_by_key(|j| j.onde.components().count()) {
+        if crate::renodx::normalizar(&j.nome) != crate::renodx::normalizar(titulo) && !matches!(j.como, Como::Nao(_)) { j.como = Como::Nao(format!("Está na pasta de {}: remova pelo Armazenamento", j.nome)); }
+        return Some(j);
+    }
+    let como = if em_outro_pc(&casa) { Como::Nao(OUTRO_PC.into()) } else {
+        crate::lojas_pc::desinstalador_da_pasta(&casa).map_or(Como::Nao("Posto à mão, sem desinstalador: apague a pasta dele pelo Explorador".into()), |(chave, comando)| Como::Loja(chave, comando))
+    };
+    Some(Jogo { nome: titulo.into(), alvos: vec![alvo.into()], onde: casa, origem: "Instalado".into(), como, tamanho: None, uri: String::new(), capa: String::new() })
+}
+
+/// Procura o jogo longe da tela e chama `diz` ao achá-lo; de novo, com o tamanho, se foi preciso medir.
+pub fn procurar(alvo: String, titulo: String, diz: impl Fn(&str, Option<Jogo>) + Send + 'static) {
+    use std::sync::atomic::{AtomicU64, Ordering::{AcqRel, Acquire}};
+    static VEZ: AtomicU64 = AtomicU64::new(0);
+    let minha = VEZ.fetch_add(1, AcqRel) + 1;
+    let _ = std::thread::Builder::new().name("matrix-desinstalar-ficha".into()).spawn(move || {
+        crate::prioridade::abaixo_da_tela();
+        let mut j = do_cartao(montar(&fontes()), &alvo, &titulo);
+        if let Some(j) = j.as_mut() { lembrar_tamanhos(std::slice::from_mut(j)); }
+        diz(&alvo, j.clone());
+        let Some(mut j) = j.filter(|j| j.tamanho.is_none() && !matches!(j.como, Como::Nao(_))) else { return };
+        if medir_todos(std::slice::from_mut(&mut j), &|| VEZ.load(Acquire) == minha) { diz(&alvo, Some(j)); }
+    });
 }
 
 /* ---------------- Na tela ---------------- */
@@ -771,6 +864,40 @@ mod tests {
         assert!(!c.0.join("saves").exists());
         // Outra vez: a pasta não está mais lá, e nada acontece.
         assert!(!c.tira(acha(&v, "Sai")).saiu);
+    }
+
+    #[test]
+    fn a_ficha_acha_o_jogo_dela_e_so_tira_no_segundo_aperto() {
+        let c = Casa::nova("ficha");
+        let exe = c.jogo("Sai", 10);
+        c.jogo("Fica", 10);
+        let alvo = exe.to_string_lossy().to_uppercase();
+        let mut f = NaFicha::nova(&alvo);
+        assert!(!f.pode() && f.apertar().is_none() && !f.armado, "antes de achar, o A não faz nada");
+        f.chegou(do_cartao(c.lista(), &alvo, "Sai"));
+        assert!(f.apertar().is_none() && f.armado, "o primeiro aperto só arma");
+        let j = f.apertar().expect("o segundo tira");
+        assert!(!f.armado && c.tira(&j).saiu);
+        assert!(!c.raiz().join("Sai").exists() && c.raiz().join("Fica").exists());
+        // Outro executável da mesma pasta: só com o nome do jogo dela.
+        let outro = c.por("Jogos\\Fica\\bin\\outro.exe", b"x").to_string_lossy().into_owned();
+        assert!(matches!(do_cartao(c.lista(), &outro, "FICA").unwrap().como, Como::Pasta(_)));
+        let mut f = NaFicha::nova(&outro);
+        f.chegou(do_cartao(c.lista(), &outro, "Um Terceiro"));
+        assert!(!f.pode() && f.apertar().is_none() && !f.armado, "com outro nome, não se mexe");
+        // Posto à mão, longe das pastas de jogos.
+        let solto = c.por("Fora\\solto.exe", b"x").to_string_lossy().into_owned();
+        assert!(matches!(do_cartao(c.lista(), &solto, "Solto").unwrap().como, Como::Nao(_)));
+        assert!(do_cartao(c.lista(), "steam://rungameid/1", "Sumiu").is_none());
+    }
+
+    #[test]
+    fn a_ficha_acha_o_pacote_da_loja_do_windows() {
+        let c = Casa::nova("ficha-pacote");
+        let p = Fontes { pacotes: vec![("Editora.Jogo_1.2.3.0_x64__8wekyb3d8bbwe".into(), "Jogo".into(), c.raiz().join("Jogo"))], ..Default::default() };
+        let acha = |alvo: &str| do_cartao(montar(&p), alvo, "Jogo").is_some_and(|j| matches!(j.como, Como::Windows(_)));
+        assert!(acha("shell:AppsFolder\\Editora.Jogo_8wekyb3d8bbwe!Game"));
+        assert!(!acha("shell:AppsFolder\\Editora.Jogo2_8wekyb3d8bbwe!Game"));
     }
 
     #[test]

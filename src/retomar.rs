@@ -315,7 +315,7 @@ impl Drop for Entrada {
         let Some(h) = self.processo.take() else { return };
         let mut codigo = 0;
         unsafe {
-            if self.pronta && GetExitCodeProcess(h, &mut codigo).is_ok() && crate::jogo_sem_foco::caiu(codigo, self.quando.elapsed()) { anotar_queda(&self.exe); }
+            if self.pronta && GetExitCodeProcess(h, &mut codigo).is_ok() && crate::jogo_sem_foco::caiu_sozinho(h, codigo, self.quando.elapsed()) { anotar_queda(&self.exe); }
             let _ = CloseHandle(h);
         }
     }

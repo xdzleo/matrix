@@ -1,6 +1,10 @@
 """Roda um programa numa area de trabalho separada, que ninguem ve: as janelas dele e dos filhos
 nao aparecem na tela nem na barra de quem esta usando a maquina.
 
+NADA PODE FICAR PARA TRAS. Um programa da pessoa que nasce aqui (a Steam, em 27/12/2026) segue
+invisivel depois do teste, e os jogos dele tambem. O Matrix, com MATRIX_AREA_SEPARADA, nao mexe em
+launcher nenhum; se mesmo assim sobrar alguem, este script diz quem e sai com 97, sem matar ninguem.
+
     python -I scripts/area-separada.py saida.txt programa.exe argumentos...
 """
 import ctypes, subprocess, sys, os
@@ -38,4 +42,36 @@ with open(sys.argv[1], 'wb') as f:
         k.TerminateProcess(w.HANDLE(pi.p), 9)
     codigo = w.DWORD()
     k.GetExitCodeProcess(w.HANDLE(pi.p), ctypes.byref(codigo))
+
+CB = ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+k.OpenProcess.restype = w.HANDLE
+
+
+def sobraram():
+    pids = {}
+
+    @CB
+    def ver(h, _):
+        p = w.DWORD()
+        u.GetWindowThreadProcessId(w.HWND(h), ctypes.byref(p))
+        a = k.OpenProcess(0x1000, False, p.value)
+        if a:
+            b, n = ctypes.create_unicode_buffer(1024), w.DWORD(1024)
+            k.QueryFullProcessImageNameW(w.HANDLE(a), 0, b, ctypes.byref(n))
+            k.CloseHandle(w.HANDLE(a))
+            pids[p.value] = b.value
+        return True
+    u.EnumDesktopWindows(w.HANDLE(area), ver, 0)
+    return {p: e for p, e in pids.items() if not e.lower().startswith(os.environ['SystemRoot'].lower())}
+
+
+import time
+for _ in range(20):
+    resto = sobraram()
+    if not resto:
+        break
+    time.sleep(.25)
+else:
+    print(f'FICOU PROGRAMA NA AREA INVISIVEL {nome}: {resto}. Feche-o e abra de novo na area normal.', file=sys.stderr)
+    sys.exit(97)
 sys.exit(codigo.value)

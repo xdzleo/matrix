@@ -766,7 +766,7 @@ fn placeholder(
 ) {
     capa_sem_arte(list, atlas.font(fonts.cover), library.title(game), x, y, w, h, r, s);
     text(list, atlas.font(fonts.micro), x + 14.0 * s, y + h - 14.0 * s - atlas.font(fonts.micro).line_height,
-        library.source[game].label(), w - 28.0 * s, alpha(glass::TEXT, 0.62));
+        library.origem(game), w - 28.0 * s, alpha(glass::TEXT, 0.62));
 }
 
 /// O nome do jogo, grande, no alto de uma chapa na cor do título (ver `cover_colors`).

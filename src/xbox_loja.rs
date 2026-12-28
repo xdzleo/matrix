@@ -126,10 +126,11 @@ fn escolher_pasta(raizes: &[PathBuf], nome: &str) -> PathBuf {
 /// O pacote que o `xodus-cli` deixa na pasta do jogo, no caminho sem a conta no Windows.
 pub(crate) const PACOTE: &str = ".xodus-streaming.msixvc";
 
-/// Terminou de baixar: o pacote final existe e nenhuma atualização ficou pela metade.
+/// Terminou de baixar: o pacote final existe e nenhuma atualização ficou pela metade. O marcador de um
+/// jogo de outra loja não conta: o Watch Dogs 2, com 7 MB no disco, aparecia como instalado.
 pub fn instalado(titulo: &str) -> bool {
     let pasta = pasta_do_jogo(titulo);
-    pasta.join(PACOTE).is_file() && !pasta.join(".nexus-update-incomplete-v1").exists()
+    pasta.join(PACOTE).is_file() && !pasta.join(".nexus-update-incomplete-v1").exists() && marcador(&pasta).is_none()
 }
 
 /// O anti-cheat que o jogo baixado traz, se trouxer.

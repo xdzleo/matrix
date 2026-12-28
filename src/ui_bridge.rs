@@ -70,6 +70,8 @@ pub enum Command {
 pub enum Event {
     /// The launcher to keep behind the artwork of the game that is opening, or none.
     Behind(Option<Target>),
+    /// The store refused to open the game: our own words for it.
+    Refused(String),
     Snapshot(Snapshot, bool),
     Fallback(Mode, Target),
     TextRequested(Target),
@@ -94,6 +96,10 @@ pub struct View {
 
 static OBSERVER: OnceLock<SyncSender<u64>> = OnceLock::new();
 static TEXT_FOCUS: AtomicU64 = AtomicU64::new(0);
+/// While a Steam game is opening, Steam's own windows are read from its log and
+/// answered on the dashboard (see `pergunta_steam`): the observer leaves them alone.
+static STEAM_WATCHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn steam_watched(on: bool) { STEAM_WATCHED.store(on, Ordering::Release); }
 unsafe extern "system" fn changed(
     _: HWINEVENTHOOK,
     event: u32,
@@ -446,6 +452,19 @@ impl Worker {
     unsafe fn skip_read(&mut self, read: Snapshot, action: bool) {
         let Some(s) = self.skipping.as_ref() else { return };
         if action || !read.error.is_empty() || s.window.as_ref().is_none_or(|w| !w.same_window(&read.target)) { return; }
+        if crate::sem_launcher::janela_do_xbox(&read.target.exe) {
+            match crate::sem_launcher::xbox(&read.rows, &read.notices) {
+                crate::sem_launcher::Xbox::Conferindo => {}
+                crate::sem_launcher::Xbox::Pergunta => self.reveal(),
+                crate::sem_launcher::Xbox::SemLicenca(motivo) => {
+                    self.stop_skipping();
+                    self.suppressed = read.target.hwnd;
+                    let _ = PostMessageW(bridge_win::hwnd(&read.target), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    self.emit(Event::Refused(motivo));
+                }
+            }
+            return;
+        }
         let names = classify_window(&self.profiles, &read.target).map(|p| p.preferred_names.clone()).unwrap_or_default();
         match crate::sem_launcher::decidir(&read.rows, &names, s.press, s.pressed) {
             crate::sem_launcher::Passo::Esperar => {}
@@ -688,6 +707,9 @@ impl Worker {
             if MonitorFromWindow(foreground, MONITOR_DEFAULTTONEAREST) != here {
                 return;
             }
+        }
+        if STEAM_WATCHED.load(Ordering::Acquire) && crate::console_guard::is_steam_window(foreground) {
+            return;
         }
         let in_scope = self
             .scope
@@ -1006,8 +1028,9 @@ impl Worker {
                 }
                 return;
             }
-            // After D-pad navigation, A confirms (Enter) and B goes back (Esc).
-            if self.keys_nav && matches!(k, Kind::Accept | Kind::Back) && self.guarded() {
+            // After D-pad navigation, A confirms (Enter) and B goes back (Esc). So it is
+            // with the pointer somewhere else: a click there would reach nothing.
+            if (self.keys_nav || !self.pointer_inside()) && matches!(k, Kind::Accept | Kind::Back) && self.guarded() {
                 if !key(if k == Kind::Accept { VK_RETURN } else { VK_ESCAPE }, false) {
                     self.reset();
                 }
@@ -1126,6 +1149,7 @@ impl Worker {
                 .active
                 .as_ref()
                 .is_some_and(|t| GetAncestor(WindowFromPoint(pos), GA_ROOT) == bridge_win::hwnd(t))
+            && !bridge_win::aviso_sem_alvo(pos)
     }
 }
 #[cfg(test)]

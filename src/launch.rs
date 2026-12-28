@@ -52,7 +52,7 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL, WM_AP
 pub const WM_GAME_ENDED: u32 = WM_APP + 1;
 
 /// O prefixo que o menu Iniciar usa para abrir aplicativo de pacote.
-const PACKAGE_PREFIX: &str = "shell:appsFolder\\";
+pub(crate) const PACKAGE_PREFIX: &str = "shell:appsFolder\\";
 
 /// O que aconteceu ao tentar abrir.
 pub enum Started {
@@ -117,6 +117,7 @@ pub(crate) fn start_tracked(uri: &str) -> Option<HANDLE> {
 /// próprio entra quando houver motivo, e o motivo seria integração de progresso
 /// na tela, não capacidade.
 pub fn hand_to_system(uri: &str) {
+    if e_endereco(uri) && crate::area_da_pessoa::barrado(uri) { return; }
     crate::foco_trava::liberar();
     use windows::Win32::UI::Shell::ShellExecuteW;
     if e_endereco(uri) && crate::update_store::elevated() && abrir_pela_area_de_trabalho(uri, "") {
@@ -138,6 +139,7 @@ pub fn hand_to_system(uri: &str) {
 /// Abre um arquivo ou atalho como a pessoa abriria pela área de trabalho: sem herdar o
 /// administrador da Vitrine (ver `abrir_pela_area_de_trabalho`). Os fixados da barra do console.
 pub fn abrir_sem_admin(caminho: &str) {
+    if crate::area_da_pessoa::barrado(caminho) { return; }
     crate::foco_trava::liberar();
     if crate::update_store::elevated() && abrir_pela_area_de_trabalho(caminho, "") {
         return;
@@ -197,6 +199,7 @@ fn abrir_pela_area_de_trabalho(uri: &str, parametros: &str) -> bool {
 /// exatamente o formato `{nomeDoPacote}!{aplicativo}` que o ativador espera —
 /// o prefixo existe só para o Explorer.
 fn activate_package(aumid: &str) -> Option<u32> {
+    if crate::area_da_pessoa::barrado(aumid) { return None; }
     unsafe {
         /* O ativador é COM de servidor local, e COM precisa estar iniciado
          * nesta thread. Na prática ele JÁ ESTÁ: a thread principal entra em
@@ -247,10 +250,13 @@ pub(crate) fn abrir_steam(raiz: &std::path::Path) {
 /// O cliente de uma loja: sem herdar o administrador, como quando a pessoa o abre.
 fn abrir_programa(exe: &std::path::Path, parametros: &str) -> Option<HANDLE> {
     let exe = exe.to_string_lossy();
+    if crate::area_da_pessoa::barrado(&exe) { return None; }
     if crate::update_store::elevated() && abrir_pela_area_de_trabalho(&exe, parametros) { return Some(HANDLE::default()); }
     executar(&exe, parametros)
 }
 fn executar(uri: &str, parametros: &str) -> Option<HANDLE> {
+    // Um endereço abre o programa de alguém (a loja, o navegador) na área de trabalho de quem pediu.
+    if (e_endereco(uri) || crate::area_da_pessoa::cliente_de_loja(uri.as_ref())) && crate::area_da_pessoa::barrado(uri) { return None; }
     // A Vitrine elevada não passa o administrador à Steam, ao navegador ou ao
     // cliente de torrent: endereço vai pelo Explorer da área de trabalho.
     if e_endereco(uri) && crate::update_store::elevated() && abrir_pela_area_de_trabalho(uri, "") {

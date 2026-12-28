@@ -14,13 +14,11 @@
 //!    aquele aviso a cada toque. O botão é do menu do Tungsten; o link ganha um
 //!    destino que não faz nada, e o Windows para de perguntar.
 
-use std::os::windows::process::CommandExt;
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::System::Threading::{GetCurrentProcessId, OpenProcess, TerminateProcess, PROCESS_TERMINATE};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Um aviso por cima da tela.
 #[derive(Clone, Debug, PartialEq)]
@@ -199,24 +197,25 @@ pub unsafe fn fechar(aviso: &Aviso, insistir: bool) {
 /// conserto de sempre para este aviso. Vale para este usuário (HKCU) e se desfaz
 /// apagando as duas chaves em `Software\Classes`.
 pub fn calar_gamebar() {
-    let reg = |args: &[&str]| std::process::Command::new("reg").args(args).creation_flags(CREATE_NO_WINDOW).output().is_ok_and(|s| s.status.success());
+    use crate::registro::{numero, tem, texto};
+    use windows::Win32::System::Registry::{HKEY_CLASSES_ROOT, HKEY_CURRENT_USER};
     let sistema = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
     let comando = format!("\"{sistema}\\System32\\systray.exe\"");
     let mut mudou = false;
     for link in ["ms-gamebar", "ms-gamingoverlay"] {
-        if reg(&["query", &format!("HKCR\\{link}")]) {
+        if tem(HKEY_CLASSES_ROOT, link) {
             continue;
         }
-        let chave = format!("HKCU\\Software\\Classes\\{link}");
-        mudou |= reg(&["add", &chave, "/ve", "/d", &format!("URL:{link}"), "/f"])
-            && reg(&["add", &chave, "/v", "URL Protocol", "/d", "", "/f"])
-            && reg(&["add", &chave, "/v", "NoOpenWith", "/d", "", "/f"])
-            && reg(&["add", &format!("{chave}\\shell\\open\\command"), "/ve", "/d", &comando, "/f"]);
+        let chave = format!("Software\\Classes\\{link}");
+        mudou |= texto(HKEY_CURRENT_USER, &chave, "", &format!("URL:{link}"))
+            && texto(HKEY_CURRENT_USER, &chave, "URL Protocol", "")
+            && texto(HKEY_CURRENT_USER, &chave, "NoOpenWith", "")
+            && texto(HKEY_CURRENT_USER, &format!("{chave}\\shell\\open\\command"), "", &comando);
     }
     // O botão Xbox é do menu do Tungsten: o Windows não o usa para abrir o Game Bar.
     // Só junto com o conserto acima (com o Game Bar instalado, a escolha é da pessoa).
     if mudou {
-        let _ = reg(&["add", "HKCU\\Software\\Microsoft\\GameBar", "/v", "UseNexusForGameBarEnabled", "/t", "REG_DWORD", "/d", "0", "/f"]);
+        numero(HKEY_CURRENT_USER, "Software\\Microsoft\\GameBar", "UseNexusForGameBarEnabled", 0);
     }
 }
 

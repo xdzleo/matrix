@@ -20,7 +20,7 @@
 //!   (TCP e UDP, com a identificação "Query User{…}caminho"), e o registro do Firewall
 //!   anota as duas (evento 2097, feitas pelo serviço do Firewall). É assim que se sabe de
 //!   qual programa é o aviso: a regra criada no mesmo instante em que o `PickerHost` nasceu.
-//! * "Permitir" (A): as duas regras viram "permitir" (`netsh … new action=allow`) e o
+//! * "Permitir" (A): as duas regras viram "permitir" (ver `firewall`) e o
 //!   `PickerHost` daquele aviso é encerrado, o que tira o diálogo da tela. Conferido contra
 //!   o botão do Windows: o resultado é igual (mesma ação, mesmo perfil de rede).
 //! * "Recusar" (B): só encerra o `PickerHost`. As regras de bloqueio ficam, igual ao
@@ -49,9 +49,8 @@
 //! o Tungsten sem administrador, ou a opção religada por fora.
 //!
 //! Mudar regra do Firewall pede administrador: o Tungsten normalmente já roda elevado (ver
-//! `elevacao`). Sem isso o `netsh` recusa, o aviso fica na tela e o cartão diz o motivo.
+//! `elevacao`). Sem isso o Windows recusa, o aviso fica na tela e o cartão diz o motivo.
 
-use std::os::windows::process::CommandExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -66,7 +65,6 @@ use crate::{
     theme::{alpha, rgb},
 };
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Há um aviso do Firewall na tela: o mouse do controle não age (o A dele é um clique).
 pub static PENDENTE: AtomicBool = AtomicBool::new(false);
@@ -225,21 +223,29 @@ unsafe fn nascimento(pid: u32) -> Option<f64> {
 
 /// As regras de aviso dos últimos dez minutos, do registro do Firewall.
 fn regras_recentes() -> Vec<(f64, String, String)> {
-    let saida = std::process::Command::new("wevtutil")
-        .args([
-            "qe",
-            "Microsoft-Windows-Windows Firewall With Advanced Security/Firewall",
-            "/q:*[System[(EventID=2097) and TimeCreated[timediff(@SystemTime) <= 600000]]]",
-            "/f:xml",
-            "/rd:true",
-            "/c:60",
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-    match saida {
-        Ok(s) if s.status.success() => regras_de_aviso(&String::from_utf8_lossy(&s.stdout)),
-        _ => Vec::new(),
+    use windows::core::w;
+    use windows::Win32::System::EventLog::*;
+    let mut xml = String::new();
+    unsafe {
+        let Ok(busca) = EvtQuery(None, w!("Microsoft-Windows-Windows Firewall With Advanced Security/Firewall"),
+            w!("*[System[(EventID=2097) and TimeCreated[timediff(@SystemTime) <= 600000]]]"), EvtQueryChannelPath.0 | EvtQueryReverseDirection.0) else { return Vec::new() };
+        let mut lote = [0isize; 60];
+        let mut n = 0;
+        if EvtNext(busca, &mut lote, 2000, 0, &mut n).is_ok() {
+            for e in lote[..n as usize].iter().map(|e| EVT_HANDLE(*e)) {
+                let (mut usado, mut campos) = (0, 0);
+                // A primeira só diz o tamanho.
+                let _ = EvtRender(None, e, EvtRenderEventXml.0, 0, None, &mut usado, &mut campos);
+                let mut texto = vec![0u16; usado as usize / 2 + 1];
+                if EvtRender(None, e, EvtRenderEventXml.0, usado, Some(texto.as_mut_ptr().cast()), &mut usado, &mut campos).is_ok() {
+                    xml.push_str(&String::from_utf16_lossy(&texto));
+                }
+                let _ = EvtClose(e);
+            }
+        }
+        let _ = EvtClose(busca);
     }
+    regras_de_aviso(&xml)
 }
 
 /// Encerra o `PickerHost` do aviso, conferindo que o número ainda é dele.
@@ -255,46 +261,18 @@ unsafe fn tirar_da_tela(pid: u32) -> bool {
 
 /// As duas regras do aviso (TCP e UDP) passam a permitir.
 fn permitir(p: &Pedido) -> Result<(), String> {
-    let saida = std::process::Command::new("netsh")
-        .args(["advfirewall", "firewall", "set", "rule"])
-        .raw_arg(format!("name=\"{}\"", p.regra))
-        .arg("dir=in")
-        .raw_arg(format!("program=\"{}\"", p.caminho))
-        .args(["new", "action=allow"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("netsh não abriu: {e}"))?;
-    if saida.status.success() {
-        return Ok(());
+    match crate::firewall::permitir(&p.regra, &p.caminho) {
+        Ok(n) if n > 0 => Ok(()),
+        Ok(_) => Err("O Windows recusou a mudança".into()),
+        Err(e) => Err(crate::firewall::motivo(&e, "O Windows recusou a mudança")),
     }
-    let texto = String::from_utf8_lossy(&saida.stdout).to_ascii_lowercase();
-    Err(if texto.contains("elevation") || texto.contains("elevação") || !crate::elevacao::elevado() {
-        "Precisa do Matrix como administrador".into()
-    } else {
-        "O Windows recusou a mudança".into()
-    })
 }
 
 /// Cria a regra de entrada do programa (sem o diálogo do Windows): permitir ou bloquear,
 /// qualquer protocolo, redes privadas e públicas, como o botão do Windows faz.
 fn criar_regra(p: &Pedido, permitir: bool) -> Result<(), String> {
-    let saida = std::process::Command::new("netsh")
-        .args(["advfirewall", "firewall", "add", "rule"])
-        .raw_arg(format!("name=\"{}\"", p.regra))
-        .args(["dir=in", if permitir { "action=allow" } else { "action=block" }])
-        .raw_arg(format!("program=\"{}\"", p.caminho))
-        .args(["enable=yes", "profile=private,public"])
-        .raw_arg("description=\"Respondido pelo controle no Matrix\"")
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("netsh não abriu: {e}"))?;
-    if saida.status.success() {
-        Ok(())
-    } else if !crate::elevacao::elevado() {
-        Err("Precisa do Matrix como administrador".into())
-    } else {
-        Err("O Windows recusou a regra".into())
-    }
+    crate::firewall::do_programa(&p.regra, &p.caminho, permitir, "Respondido pelo controle no Matrix")
+        .map_err(|e| crate::firewall::motivo(&e, "O Windows recusou a regra"))
 }
 
 /// Uma porta aberta para a rede: (pid, porta, só no próprio PC?, é TCP?).
@@ -399,7 +377,7 @@ unsafe fn programas_escutando() -> Vec<(u32, String, String)> {
 }
 
 /// `%ProgramFiles%\x` como o Windows guarda, com as variáveis trocadas, em minúsculas.
-fn expandir(caminho: &str) -> String {
+pub(crate) fn expandir(caminho: &str) -> String {
     let mut saida = String::new();
     let mut resto = caminho;
     while let Some(i) = resto.find('%') {
@@ -424,28 +402,13 @@ fn expandir(caminho: &str) -> String {
 /// Os programas que já têm alguma regra no Firewall (de qualquer tipo): o Windows não
 /// perguntaria por eles, e o Tungsten também não.
 fn programas_com_regra() -> Option<std::collections::HashSet<String>> {
-    let saida = std::process::Command::new("powershell")
-        // Em UTF-8: na página do console (850 em português) o caminho com acento
-        // (`C:\Users\João\...`) chegava estragado, e o programa com regra parecia sem regra.
-        .args(["-NoProfile", "-NonInteractive", "-Command", "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false; Get-NetFirewallApplicationFilter | ForEach-Object { $_.Program }"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-    saida.status.success().then(|| String::from_utf8_lossy(&saida.stdout).lines().map(|l| expandir(l.trim())).filter(|l| !l.is_empty()).collect())
+    Some(crate::firewall::programas().ok()?.iter().map(|p| expandir(p.trim())).collect())
 }
 
 /* ---------------- O aviso do Windows, desligado enquanto o Tungsten roda ---------------- */
 
 fn arquivo_antes() -> Option<std::path::PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|d| std::path::Path::new(&d).join("Vitrine").join("firewall-avisos-antes.txt"))
-}
-
-fn netsh_aviso(perfil: &str, ligado: bool) -> bool {
-    std::process::Command::new("netsh")
-        .args(["advfirewall", "set", perfil, "settings", "inboundusernotification", if ligado { "enable" } else { "disable" }])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .is_ok_and(|s| s.status.success())
 }
 
 /// Desliga o aviso do Windows, guardando antes como cada perfil estava (se já não está
@@ -457,15 +420,8 @@ pub fn assumir_avisos() -> bool {
         return false;
     }
     if !arquivo.is_file() {
-        let lido = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", "Get-NetFirewallProfile | ForEach-Object { \"$($_.Name)=$($_.NotifyOnListen)\" }"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-        let Ok(lido) = lido else { return false };
-        let texto = String::from_utf8_lossy(&lido.stdout).to_string();
-        if !lido.status.success() || !texto.contains('=') {
-            return false;
-        }
+        let Ok(avisa) = crate::firewall::avisa() else { return false };
+        let texto: String = crate::firewall::REDES.iter().zip(avisa).map(|((nome, _), sim)| format!("{nome}={}\r\n", if sim { "True" } else { "False" })).collect();
         if let Some(pasta) = arquivo.parent() {
             let _ = std::fs::create_dir_all(pasta);
         }
@@ -473,26 +429,21 @@ pub fn assumir_avisos() -> bool {
             return false;
         }
     }
-    netsh_aviso("allprofiles", false)
+    crate::firewall::avisar(&crate::firewall::REDES.map(|(_, rede)| (rede, false))).is_ok()
 }
 
 /// Devolve o aviso do Windows como estava antes de o Tungsten assumir.
 pub fn devolver_avisos() {
     let Some(arquivo) = arquivo_antes() else { return };
     let Ok(texto) = std::fs::read_to_string(&arquivo) else { return };
-    let mut tudo_certo = true;
+    let mut como_era = Vec::new();
     for linha in texto.lines() {
         let Some((nome, valor)) = linha.trim().split_once('=') else { continue };
-        let perfil = match nome.trim().to_ascii_lowercase().as_str() {
-            "domain" => "domainprofile",
-            "private" => "privateprofile",
-            "public" => "publicprofile",
-            _ => continue,
-        };
+        let Some((_, rede)) = crate::firewall::REDES.into_iter().find(|(n, _)| n.eq_ignore_ascii_case(nome.trim())) else { continue };
         // "NotConfigured" é o padrão do Windows, que é avisar.
-        tudo_certo &= netsh_aviso(perfil, !valor.trim().eq_ignore_ascii_case("false"));
+        como_era.push((rede, !valor.trim().eq_ignore_ascii_case("false")));
     }
-    if tudo_certo {
+    if crate::firewall::avisar(&como_era).is_ok() {
         let _ = std::fs::remove_file(&arquivo);
     }
 }
@@ -545,7 +496,7 @@ impl Servico {
                     for n in &novos {
                         sem_regra_desde.entry(n.1.clone()).or_insert_with(Instant::now);
                     }
-                    /* Reler as regras abre um PowerShell (meio segundo de processador). Com todos
+                    /* Reler as regras passa por todas as do Windows. Com todos
                      * os programas já no cartão, esperando a pessoa (às vezes no meio do jogo),
                      * a releitura só serve para notar regra feita por fora: a cada 30 s basta.
                      * Antes ela ia a cada 2 s enquanto o cartão estivesse na tela. */
@@ -624,7 +575,7 @@ impl Servico {
         self.pedidos.lock().unwrap_or_else(|e| e.into_inner()).first().cloned()
     }
 
-    /// Responde fora do quadro (o `netsh` leva uns 100 ms).
+    /// Responde fora do quadro (o Firewall leva alguns milissegundos).
     pub fn responder(&self, pedido: &Pedido, sim: bool) {
         let (p, tx, pedidos, decididos) = (pedido.clone(), self.tx.clone(), self.pedidos.clone(), self.decididos.clone());
         let _ = std::thread::Builder::new().name("vitrine-firewall-resposta".into()).spawn(move || {
