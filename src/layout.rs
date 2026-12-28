@@ -2055,6 +2055,8 @@ pub struct UiState {
     /// A paleta de arranjos ao arrastar uma janela, e o app nascer na tela da pessoa (ver `arrasto`).
     pub arranjos: bool,
     pub nascer_aqui: bool,
+    /// Win+E abre os arquivos do Matrix no lugar do Explorer. Desligado de fábrica.
+    pub arquivos_win_e: bool,
     /// A zona morta do mouse do controle, em %.
     pub zona_morta: u8,
     /// A opacidade do teclado da área de trabalho, em %.
@@ -2288,6 +2290,7 @@ impl Default for UiState {
             controle_total: true,
             arranjos: true,
             nascer_aqui: true,
+            arquivos_win_e: false,
             zona_morta: 0,
             teclado_opacidade: crate::teclado_flutuante::OPACIDADE_DE_FABRICA,
             games_background: false,

@@ -20,6 +20,28 @@ const REFAZER_MS: u32 = 15_000;
 /// A tecla desceu, e nenhuma outra desceu depois dela.
 static SOZINHA: AtomicBool = AtomicBool::new(false);
 
+/// Win+E abre os arquivos do Matrix: uma opção, desligada de fábrica.
+pub static WIN_E: AtomicBool = AtomicBool::new(false);
+/// O E desceu para nós: a repetição e a subida dele também não passam.
+static E_NOSSO: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug, PartialEq)]
+enum ComE {
+    Passa,
+    Abre,
+    /// Continua do que já abriu.
+    Engole,
+}
+
+/// O E com a tecla Windows apertada. `so_win`: ela, sem Ctrl, Alt nem Shift.
+fn com_e(nosso: bool, vk: u32, desce: bool, so_win: bool) -> ComE {
+    match (vk == VK_E.0 as u32, nosso, desce) {
+        (true, true, _) => ComE::Engole,
+        (true, false, true) if so_win => ComE::Abre,
+        _ => ComE::Passa,
+    }
+}
+
 /// Uma tecla desceu ou subiu. Devolve se foi o fim de um toque sozinho na tecla Windows.
 fn passo(sozinha: &AtomicBool, vk: u32, desce: bool) -> bool {
     let win = vk == VK_LWIN.0 as u32 || vk == VK_RWIN.0 as u32;
@@ -35,6 +57,22 @@ unsafe extern "system" fn teclado(codigo: i32, w: WPARAM, l: LPARAM) -> LRESULT 
         let k = &*(l.0 as *const KBDLLHOOKSTRUCT);
         // A de um programa não conta: é a que o próprio Matrix aperta quando quer o menu do Windows.
         let injetada = k.flags.0 & LLKHF_INJECTED.0 != 0;
+        if !injetada && k.vkCode == VK_E.0 as u32 && (E_NOSSO.load(Ordering::Relaxed) || WIN_E.load(Ordering::Relaxed)) {
+            let desce = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+            let baixa = |v: VIRTUAL_KEY| GetAsyncKeyState(v.0 as i32) < 0;
+            let so_win = (baixa(VK_LWIN) || baixa(VK_RWIN)) && ![VK_CONTROL, VK_MENU, VK_SHIFT].into_iter().any(baixa);
+            let e = com_e(E_NOSSO.load(Ordering::Relaxed), k.vkCode, desce, so_win);
+            if e == ComE::Engole || e == ComE::Abre && !crate::guarda_tv::armada() && crate::barra_console::tecla_dos_arquivos() {
+                E_NOSSO.store(desce, Ordering::Relaxed);
+                SOZINHA.store(false, Ordering::Relaxed);
+                if e == ComE::Abre {
+                    // Sem ver o E, o Windows tomaria a subida da tecla Windows por um toque sozinho.
+                    let tecla = |sobe: bool| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(0xE8), dwFlags: if sobe { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..Default::default() } } };
+                    SendInput(&[tecla(false), tecla(true)], std::mem::size_of::<INPUT>() as i32);
+                }
+                return LRESULT(1);
+            }
+        }
         if !injetada && passo(&SOZINHA, k.vkCode, matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN)) && !crate::guarda_tv::armada() && crate::barra_console::tecla_windows() {
             let tecla = |vk: u16, sobe: bool| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT {
                 wVk: VIRTUAL_KEY(vk), dwFlags: if sobe { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..Default::default() } } };
@@ -129,6 +167,18 @@ mod tests {
         // Win+Ctrl+seta e o que vem depois não deixam resto.
         assert_eq!(toca(&[(ctrl, true), (win, true), (0x25, true), (0x25, false), (win, false), (ctrl, false), (win, false)]), 0);
         assert_eq!(toca(&[(win, true), (win, false), (win, true), (win, false)]), 2);
+    }
+
+    #[test]
+    fn so_win_e_sozinhas_abre_os_arquivos() {
+        let e = VK_E.0 as u32;
+        assert_eq!(com_e(false, e, true, true), ComE::Abre);
+        assert_eq!(com_e(true, e, true, true), ComE::Engole, "segurada, não abre de novo");
+        assert_eq!(com_e(true, e, false, false), ComE::Engole, "a subida é de quem engoliu a descida");
+        assert_eq!(com_e(false, e, true, false), ComE::Passa, "a letra e, e Ctrl+Win+E");
+        assert_eq!(com_e(false, e, false, true), ComE::Passa);
+        assert_eq!(com_e(false, 0x52, true, true), ComE::Passa);
+        assert!(!WIN_E.load(Ordering::Relaxed), "desligado de fábrica");
     }
 
     #[test]

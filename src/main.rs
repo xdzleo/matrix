@@ -35,6 +35,12 @@ mod janela_nova;
 mod arranjo;
 mod arranjo_completar;
 mod telas_painel;
+mod arquivos;
+mod arquivos_motor;
+mod arquivos_icones;
+mod arquivos_indice;
+mod arquivos_lugares;
+mod arquivos_vidro;
 mod arranjo_vidro;
 mod arrasto;
 mod nasce_aqui;
@@ -590,6 +596,7 @@ fn save_prefs(ui: &layout::UiState) {
         controle_total: ui.controle_total,
         arranjos: ui.arranjos,
         nascer_aqui: ui.nascer_aqui,
+        arquivos_win_e: ui.arquivos_win_e,
         zona_morta: ui.zona_morta,
         teclado_opacidade: ui.teclado_opacidade,
         ps5_video: ui.ps5_video.chave().into(),
@@ -3960,6 +3967,7 @@ unsafe fn run() -> windows::core::Result<()> {
     ui.controle_total = preferences.controle_total;
     ui.arranjos = preferences.arranjos;
     ui.nascer_aqui = preferences.nascer_aqui;
+    ui.arquivos_win_e = preferences.arquivos_win_e;
     ui.zona_morta = preferences.zona_morta;
     ui.teclado_opacidade = preferences.teclado_opacidade;
     teclado_flutuante::OPACIDADE.store(ui.teclado_opacidade, std::sync::atomic::Ordering::Relaxed);
@@ -5280,7 +5288,7 @@ unsafe fn run() -> windows::core::Result<()> {
     // Uma barra de tarefas que uma versão antiga deixou escondida (a Vitrine caiu com um jogo
     // cobrindo a TV) volta agora, se estiver numa tela de verdade; e ao fechar, a guarda solta
     // todas como o Explorer as queria.
-    struct Barras; impl Drop for Barras { fn drop(&mut self) { mouse_controle::encerrar(); iniciar::destruir(); telas_painel::destruir(); barra_console::destruir(); vizinho_smooth::devolver_tudo(); barra_tarefas::soltar_tudo(); guarda_tv::restaurar_barras(); } }
+    struct Barras; impl Drop for Barras { fn drop(&mut self) { mouse_controle::encerrar(); iniciar::destruir(); telas_painel::destruir(); arquivos::destruir(); barra_console::destruir(); vizinho_smooth::devolver_tudo(); barra_tarefas::soltar_tudo(); guarda_tv::restaurar_barras(); } }
     guarda_tv::restaurar_barras();
     let _barras = Barras;
     /* A BANCADA DO BOTÃO (`--bench-entrada N`): uma thread inventa N toques para os lados, com
@@ -5400,6 +5408,31 @@ unsafe fn run() -> windows::core::Result<()> {
                         telas_painel::abrir(ancora);
                     }
                 }
+                barra_console::Acao::Arquivos(tela)=>{
+                    barra_previa::fechar();
+                    let abriu=barra_console::ancora_dos_arquivos(tela).is_some_and(|a|{barra_console::soltar(false);arquivos::abrir(a)});
+                    // Sem o vidro (ou se a janela não montou), o Explorer.
+                    if !abriu {
+                        barra_console::soltar(true);
+                        mouse_controle::LIVRE.store(true,std::sync::atomic::Ordering::Release);
+                        let _=std::thread::Builder::new().name("matrix-abrir".into()).spawn(||launch::abrir_sem_admin("shell:MyComputerFolder"));
+                    }
+                }
+                barra_console::Acao::AbrirArquivo{caminho,tela}=>{
+                    mouse_controle::abrindo();
+                    mouse_controle::LIVRE.store(true,std::sync::atomic::Ordering::Release);
+                    let exe=caminho.extension().filter(|e|e.eq_ignore_ascii_case("exe")).map_or(String::new(),|_|caminho.to_string_lossy().to_lowercase());
+                    let nome=caminho.file_stem().map(|n|n.to_string_lossy().into_owned()).unwrap_or_default();
+                    encaixe::nascer_em(exe.clone(),tela,barra_console::pelo_controle()&&!$dividida);
+                    alternar::garantir(alternar::Esperado::App{exe,nome},hwnd);
+                    foco_trava::liberar();
+                    let _=std::thread::Builder::new().name("matrix-abrir".into()).spawn(move||launch::abrir_arquivo(&caminho));
+                }
+                barra_console::Acao::InstalarArquivo{titulo,setup}=>{
+                    if background_test||console_test{eprintln!("instalar, SÓ TESTE");}
+                    else{downloads.send(download::Command::Instalar{titulo,setup:setup.to_string_lossy().into_owned()});}
+                }
+                barra_console::Acao::AbrirApp{ref id,tela,..} if id==iniciar_apps::ARQUIVOS=>barra_console::pedir_acao(barra_console::Acao::Arquivos(tela)),
                 barra_console::Acao::TrocarModo{tela,modo}=>{
                     if active_game.is_some() {
                         telas_painel::dizer("Feche o jogo antes de trocar o modo da tela");
@@ -5549,6 +5582,9 @@ unsafe fn run() -> windows::core::Result<()> {
             let outras = ui.barras_todas && !dividida;
             iniciar::vigiar();
             telas_painel::vigiar();
+            arquivos::vigiar();
+            tecla_windows::WIN_E.store(ui.arquivos_win_e, std::sync::atomic::Ordering::Relaxed);
+            arquivos::controle_e(ui.controller);
             /* ABERTO PELO LOGIN: por cima e com a frente enquanto o Explorer se monta. Acaba quando a
              * pessoa sai, abre um jogo ou chama a janela de outro programa. */
             if do_login::no_topo() {
@@ -8150,6 +8186,12 @@ unsafe fn run() -> windows::core::Result<()> {
                 dirty=true;
                 continue;
             }
+            /* OS ARQUIVOS, igual. */
+            if arquivos::aberto() && !matches!(event.kind,input::Kind::Guide|input::Kind::GuideHold|input::Kind::ControllerChanged(_)) {
+                barra_acoes.extend(arquivos::entrada(event.kind));
+                dirty=true;
+                continue;
+            }
             /* A BARRA DO CONSOLE EM FOCO fica com os botões (o Xbox/PS continua daqui). */
             if barra_console::focada() && !matches!(event.kind,input::Kind::Guide|input::Kind::GuideHold|input::Kind::ControllerChanged(_)) {
                 if let Some(acao)=barra_console::entrada(event.kind) { barra_acoes.push(acao); }
@@ -8600,6 +8642,10 @@ unsafe fn run() -> windows::core::Result<()> {
             dirty=true;
         } else if (pending.guide || pending.guide_hold) && telas_painel::aberto() {
             telas_painel::fechar();
+            if !pending.guide_hold {pending.guide=false;pending.guide_at=None;}
+            dirty=true;
+        } else if (pending.guide || pending.guide_hold) && arquivos::aberto() {
+            arquivos::fechar();
             if !pending.guide_hold {pending.guide=false;pending.guide_at=None;}
             dirty=true;
         } else if (pending.guide || pending.guide_hold) && barra_console::focada() {
@@ -11073,6 +11119,10 @@ unsafe fn run() -> windows::core::Result<()> {
                     }
                     /* TELA CHEIA SEMPRE. Desligar tira as marcas de escala que a
                      * Vitrine pôs; as resoluções corrigidas ficam (há a cópia .vitrine.bak). */
+                    (layout::SettingsSection::Tela, row) if row > settings_screen::screen_choices(&ui).len() + 6 => {
+                        ui.arquivos_win_e = !ui.arquivos_win_e;
+                        save_prefs(&ui);
+                    }
                     (layout::SettingsSection::Tela, row) if row > settings_screen::screen_choices(&ui).len() + 5 => {
                         ui.nascer_aqui = !ui.nascer_aqui;
                         save_prefs(&ui);
