@@ -417,10 +417,12 @@ unsafe extern "system" fn da_mestra(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         PASTA => {
             if wp.0 == 1 {
+                // Só a tentativa espaçada: uma pasta que não sabe avisar cairia e seria relida sem parar.
                 com(|a| a.vigias.clear());
                 de_novo();
+            } else {
+                esperar(RELOGIO_LISTA, 90);
             }
-            esperar(RELOGIO_LISTA, 90);
         }
         ESCOLHAS => {
             esperar(RELOGIO_LISTA, 150);

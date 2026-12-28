@@ -226,6 +226,8 @@ thread_local! {
     static AREA: RefCell<Option<Area>> = const { RefCell::new(None) };
     static ERGUIDA: Cell<bool> = const { Cell::new(false) };
     static ERGUENDO: Cell<bool> = const { Cell::new(false) };
+    /// Quantas vezes seguidas a pasta falhou, e quando foi a última.
+    static TENTATIVAS: Cell<(u32, Option<Instant>)> = const { Cell::new((0, None)) };
     static BARRA_DE_NOVO: Cell<u32> = const { Cell::new(0) };
 }
 
@@ -647,6 +649,8 @@ impl Area {
         };
         let primeira = !std::mem::replace(&mut self.lista_lida, true);
         if !primeira && lista == self.coisas && e == self.escolhas && cheia == self.cheia {
+            // Igual, mas quem a vigiava pode ter caído.
+            self.vigiar_pastas();
             return;
         }
         let tinha: HashSet<String> = self.coisas.iter().map(|c| c.chave.clone()).collect();
@@ -743,11 +747,20 @@ fn novos_icones() -> Icones {
     })
 }
 
+/// Tenta a pasta de novo mais tarde. Cada vez espera o dobro, até um minuto: uma pasta que nunca volta (a rede
+/// desligada) não gasta o processador para sempre.
 fn de_novo() {
     let h = MESTRA.load(Ordering::Acquire);
     if h != 0 {
-        unsafe { SetTimer(HWND(h as *mut _), RELOGIO_DE_NOVO, 5000, None) };
+        let (n, quando) = TENTATIVAS.get();
+        let n = if quando.is_some_and(|q: Instant| q.elapsed() < Duration::from_secs(180)) { n + 1 } else { 0 };
+        TENTATIVAS.set((n, Some(Instant::now())));
+        unsafe { SetTimer(HWND(h as *mut _), RELOGIO_DE_NOVO, espera_de_novo(n), None) };
     }
+}
+
+fn espera_de_novo(n: u32) -> u32 {
+    (5000 << n.min(4)).min(60_000)
 }
 
 /// A pessoa escolheu abrir com um clique só?

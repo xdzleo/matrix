@@ -202,6 +202,11 @@ fn a_lista_que_muda_nao_perde_ninguem() {
 }
 
 #[test]
+fn a_pasta_que_nao_volta_e_tentada_cada_vez_menos() {
+    assert_eq!([0, 1, 2, 3, 4, 40].map(espera_de_novo), [5000, 10_000, 20_000, 40_000, 60_000, 60_000]);
+}
+
+#[test]
 fn o_animado_so_vale_se_cobre_a_tela() {
     assert!(cobre_quase(&TV, &TV) && cobre_quase(&RECT { left: -1920, ..TV }, &TV));
     assert!(!cobre_quase(&LADO, &TV) && !cobre_quase(&RECT { right: 400, bottom: 400, ..TV }, &TV));
@@ -437,6 +442,11 @@ fn a_area_de_verdade() {
         std::fs::remove_file(&novo).unwrap();
         let ms2 = ate("o arquivo que saiu", &|a| !a.onde.contains_key(&k));
         eprintln!("arquivo novo na tela em {ms:.0} ms; o que saiu, em {ms2:.0} ms");
+
+        // A vigia que cai volta sozinha, mesmo sem nada ter mudado.
+        avisar(PASTA, 1);
+        ate("largar a vigia", &|a| a.vigias.is_empty());
+        ate("vigiar de novo", &|a| a.vigias.len() == 2);
 
         // Uma pasta nova já pede o nome, e fica onde se pediu.
         let casa = com(|a| motor::mais_perto(&a.grades, &a.onde.values().copied().collect(), Casa { tela: 0, c: a.grades[0].colunas - 1, l: 1 })).unwrap().unwrap();
