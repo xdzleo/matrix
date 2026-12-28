@@ -194,3 +194,58 @@ fn a_area_de_verdade() {
         let _ = DestroyWindow(eu);
     }
 }
+
+/// Outro programa copiando: o filho da prova de baixo.
+#[test]
+#[ignore = "é o filho de a_memoria_de_uma_imagem"]
+fn copia_de_fora() {
+    let Ok(n) = std::env::var("MATRIX_COPIA") else { return };
+    unsafe {
+        let i = GetModuleHandleW(None).unwrap();
+        let eu = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WINDOW_STYLE(0), 0, 0, 0, 0, HWND_MESSAGE, None, i, None).unwrap();
+        let _a = Aberta::nova(eu).unwrap();
+        EmptyClipboard().unwrap();
+        if n == "texto" { por(TEXTO, &utf16("de fora")) } else { por(DIB, &dib(3840, 2160)) }.unwrap();
+    }
+}
+
+/// Uma imagem 4K copiada por outro programa: aqui só pode ficar o que foi guardado, comprimido.
+#[test]
+#[ignore = "só na sessão 0: usa a área de transferência"]
+fn a_memoria_de_uma_imagem() {
+    use crate::vidro_solto::prova::*;
+    use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    let de_fora = |o_que: &str| {
+        let f = std::process::Command::new(std::env::current_exe().unwrap()).args(["--ignored", "--exact", "copiados::testes::copia_de_fora"]).env("MATRIX_COPIA", o_que).output().unwrap();
+        assert!(f.status.success());
+    };
+    unsafe {
+        let mut sessao = 9;
+        ProcessIdToSessionId(std::process::id(), &mut sessao).unwrap();
+        assert_eq!(sessao, 0, "esta área de transferência é da pessoa");
+        assert!(acertar(true));
+        de_fora("texto");
+        bombear_ate("o texto", || lista().len() == 1);
+        bombear(500);
+        let antes = memoria();
+        de_fora("imagem");
+        bombear_ate("a imagem", || lista().len() == 2);
+        bombear(1000);
+        let peso = lista()[0].peso as f64 / 1048576.;
+        let sobra = memoria() - antes - peso;
+        eprintln!("imagem 4K de outro programa: guardada {peso:.1} MB; além dela {sobra:+.1} MB");
+        let id = lista()[0].id;
+        de_fora("texto");
+        bombear_ate("o texto de novo", || lista()[0].mostra.mini.is_none());
+        bombear(500);
+        eprintln!("depois de um texto: {:+.1} MB", memoria() - antes - peso);
+        colar(id, 0);
+        bombear_ate("a imagem de volta", || lista()[0].id == id && ha(DIB));
+        bombear(1000);
+        eprintln!("colada de novo: {:+.1} MB", memoria() - antes - peso);
+        acertar(false);
+        bombear(500);
+        eprintln!("desligado: {:+.1} MB", memoria() - antes);
+        assert!(sobra < 4., "ficou a imagem crua");
+    }
+}

@@ -422,6 +422,13 @@ fn numero() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
 }
 
+/// O Windows deixa neste processo a última cópia lida, crua, até a área ser aberta de novo: 32 MB por foto 4K.
+fn soltar_a_crua(h: HWND, cruas: &[(u32, Vec<u8>)]) {
+    if cruas.iter().map(|c| c.1.len()).sum::<usize>() > 1 << 20 {
+        drop(Aberta::nova(h));
+    }
+}
+
 unsafe fn guardar(h: HWND) {
     let n = numero();
     if ATUAL.lock().unwrap_or_else(|e| e.into_inner()).0 == n {
@@ -431,6 +438,7 @@ unsafe fn guardar(h: HWND) {
         let Some(_a) = Aberta::nova(h) else { return };
         ler()
     };
+    soltar_a_crua(h, cru.as_deref().unwrap_or_default());
     if let Some(novo) = cru.and_then(|c| montar(c)) {
         let id = com(|v| entrar(v, novo));
         *ATUAL.lock().unwrap_or_else(|e| e.into_inner()) = (n, id);
@@ -454,6 +462,7 @@ unsafe fn na_area(h: HWND, id: u64) -> bool {
         let Some(_a) = Aberta::nova(h) else { return false };
         EmptyClipboard().is_ok() && cruas.iter().filter(|(f, b)| por(*f, b).is_ok()).count() > 0
     };
+    soltar_a_crua(h, &cruas);
     if feito {
         *ATUAL.lock().unwrap_or_else(|e| e.into_inner()) = (numero(), id);
     }
