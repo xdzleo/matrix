@@ -148,6 +148,7 @@ fn o_teclado_anda_e_acha() {
     assert_eq!(a.escolhidos.len(), 2);
     a.andar(0, 1, true, false);
     assert_eq!(a.escolhidos.len(), 2, "com Ctrl só o foco anda");
+    a.focar(a.coisas.first().map(|c| c.chave.clone()), false);
     a.procurar('C');
     assert_eq!(a.foco, Some(chave(&r, "Carta.txt")));
     a.procurar('a');
@@ -360,6 +361,11 @@ fn gasto() -> f64 {
     c as f64 / por_ms
 }
 
+
+unsafe extern "system" fn lisa(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    DefWindowProcW(h, m, wp, lp)
+}
+
 /// As janelas de verdade, por `scripts/area-separada.py`. Nada é aberto nem mandado para a Lixeira.
 #[test]
 #[ignore = "só na área de trabalho separada"]
@@ -407,6 +413,18 @@ fn a_area_de_verdade() {
             bombear(30);
             assert!(acima(outra, h), "a outra janela continua por cima");
         }
+        // Uma `WorkerW` como a do Explorer, de mentira: a nossa fica acima dela e abaixo da outra.
+        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(lisa), lpszClassName: w!("WorkerW"), ..Default::default() });
+        let dele = CreateWindowExW(WS_EX_TOOLWINDOW, w!("WorkerW"), w!(""), WS_POPUP | WS_VISIBLE, 0, 0, 800, 600, None, None, None, None).unwrap();
+        let _ = SetWindowPos(dele, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        let _ = SetWindowPos(outra, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        telas.iter().for_each(|t| ao_fundo(t.0));
+        assert!(telas.iter().all(|t| acima(outra, t.0) && acima(t.0, dele)), "entre a do Explorer e as dos programas");
+        // Uma de programa embaixo da dele (o meio de um Win+D) não é coberta.
+        let _ = SetWindowPos(dele, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        ao_fundo(h);
+        assert!(acima(outra, h));
+        let _ = DestroyWindow(dele);
         SendMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
         assert!(IsWindow(h).as_bool(), "o Alt+F4 não a fecha");
         let _ = DestroyWindow(outra);

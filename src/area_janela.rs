@@ -113,7 +113,7 @@ pub(super) unsafe fn acertar_telas() {
                 if t.r != m.rect {
                     // A imagem é do tamanho antigo: até a nova chegar, a cor.
                     (t.r, t.papel, t.pintura) = (m.rect, t.papel.map(|p| Papel { arquivos: Vec::new(), ..p }), None);
-                    let _ = SetWindowPos(t.hwnd, HWND_BOTTOM, m.rect.left, m.rect.top, w, h, SWP_NOACTIVATE);
+                    let _ = SetWindowPos(t.hwnd, None, m.rect.left, m.rect.top, w, h, SWP_NOACTIVATE | SWP_NOZORDER);
                 }
                 if t.k != k {
                     (t.k, t.letras) = (k, Letras::novas(k));
@@ -169,7 +169,8 @@ unsafe fn aparecer() {
     for (h, sim) in v.unwrap_or_default() {
         if sim != IsWindowVisible(h).as_bool() {
             if sim {
-                let _ = SetWindowPos(h, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                ao_fundo(h);
+                let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
             } else {
                 let _ = ShowWindow(h, SW_HIDE);
             }
@@ -257,6 +258,31 @@ pub(super) fn cobre_quase(r: &RECT, t: &RECT) -> bool {
 
 /* ---------------- atrás de todas ---------------- */
 
+/// Para o fundo, mas acima da área do Explorer: a `Progman` o Windows já mantém embaixo de tudo, e a `WorkerW`
+/// que aparece com alguns papéis de parede, não. Nunca passa por cima de uma janela de programa.
+pub(super) unsafe fn ao_fundo(h: HWND) {
+    let por = |depois: HWND| {
+        ERGUENDO.set(true);
+        let _ = SetWindowPos(h, depois, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        ERGUENDO.set(false);
+    };
+    por(HWND_BOTTOM);
+    let (mut dele, mut j) = (None, h);
+    while let Ok(a) = GetWindow(j, GW_HWNDPREV) {
+        if IsWindowVisible(a).as_bool() && !crate::monitors::encoberta(a) {
+            if do_explorer(a) {
+                dele = Some(a);
+            } else if classe(a) != CLASSE {
+                break;
+            }
+        }
+        j = a;
+    }
+    if let Some(d) = dele {
+        por(GetWindow(d, GW_HWNDPREV).unwrap_or(HWND_TOP));
+    }
+}
+
 /// O WIN+D põe a área do Explorer por cima de tudo, e a nossa ficaria atrás dela. Enquanto a dele está na
 /// frente, a nossa fica logo acima; quando outro programa volta, as duas descem.
 pub(super) unsafe fn acertar_altura(mudou: bool) {
@@ -290,7 +316,7 @@ pub(super) unsafe fn acertar_altura(mudou: bool) {
     } else if ERGUIDA.get() && !a_vista.iter().any(|(h, _)| *h == frente) {
         ERGUIDA.set(false);
         for (h, _) in &a_vista {
-            let _ = SetWindowPos(*h, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            ao_fundo(*h);
         }
     }
 }
@@ -438,7 +464,7 @@ unsafe extern "system" fn da_mestra(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
         // O Explorer renasceu, e a janela dele com ele.
         _ if m != 0 && m == BARRA_DE_NOVO.get() => {
             for t in com(|a| a.telas.iter().map(|t| t.hwnd).collect::<Vec<_>>()).unwrap_or_default() {
-                let _ = SetWindowPos(t, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                ao_fundo(t);
             }
             procurar_animados();
             acertar_altura(true);
@@ -1102,11 +1128,8 @@ unsafe extern "system" fn das_telas(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
         // ATRÁS DE TODAS, seja quem for que a mande para a frente: um clique dá a ela o teclado, e não o alto.
         WM_WINDOWPOSCHANGING if !ERGUENDO.get() => {
             let p = &mut *(lp.0 as *mut WINDOWPOS);
-            if ERGUIDA.get() {
-                p.flags |= SWP_NOZORDER;
-            } else {
-                p.hwndInsertAfter = HWND_BOTTOM;
-            }
+            // Recusar, e não trocar por HWND_BOTTOM: quem a sobe ativando (BringWindowToTop) passaria assim mesmo.
+            p.flags |= SWP_NOZORDER;
             return LRESULT(0);
         }
         WM_HOTKEY => {
