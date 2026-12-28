@@ -245,6 +245,8 @@ mod deep_link;
 mod hatch;
 mod instalador;
 mod imagem_disco;
+#[cfg(test)]
+mod som_medida;
 mod piloto;
 mod runtimes;
 mod library_screen;
