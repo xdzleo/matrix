@@ -210,7 +210,7 @@ fn maos() -> usize {
 /// A thread da busca, enquanto ela está aberta.
 fn responder() {
     base::devagar();
-    let mut feita = 0;
+    let (mut feita, mut lendo) = (0, false);
     let mut q = quadro();
     loop {
         if ABERTAS.load(Acquire) == 0 {
@@ -230,7 +230,8 @@ fn responder() {
         q = quadro();
         if !PARAR.load(Acquire) && q.pedido.as_ref().is_some_and(|p| p.0 == texto) {
             let nova = (texto, achados);
-            if q.resposta.as_ref() != Some(&nova) {
+            // O fim da primeira leitura também é notícia: o menu diz que ela está acontecendo.
+            if std::mem::replace(&mut lendo, q.montando > 0) != (q.montando > 0) || q.resposta.as_ref() != Some(&nova) {
                 q.resposta = Some(nova);
                 drop(q);
                 aviso();
@@ -775,6 +776,11 @@ fn serve(c: &Cabeca, serie: u64, diario: Option<u64>) -> bool {
     c.serie == serie && diario.is_none_or(|d| d == c.diario)
 }
 
+/// O diário ainda tem tudo o que veio depois deste ponto? Com o Matrix fechado, ele pode ter dado a volta.
+fn lembra(d: &USN_JOURNAL_DATA_V0, usn: i64) -> bool {
+    (d.FirstUsn..=d.NextUsn).contains(&usn)
+}
+
 /// O índice com o registro por cima.
 fn do_disco(d: &Disco, tem_diario: bool) -> Option<Volume> {
     let mut v = Volume::novo(d.raiz.clone(), d.de_dentro, Mapa::abrir(&arquivo(d, "idx")).ok()?);
@@ -821,6 +827,7 @@ impl Cuidado {
                 // O fim pela metade sai, para o que vier depois dele poder ser lido.
                 let _ = std::fs::OpenOptions::new().write(true).open(arquivo(&self.disco, "mud")).and_then(|f| f.set_len(vale as u64));
             }
+            self.falta = !self.h.as_ref().and_then(|h| diario(h.0).ok()).is_some_and(|d| lembra(&d, self.usn));
         }
     }
 
@@ -884,7 +891,13 @@ impl Cuidado {
     /// Abre o índice para a busca, em dia.
     fn acordar(&mut self, buf: &mut [u64]) {
         self.desistir_da_espera();
-        if self.falta || self.vivo.is_some() {
+        if self.vivo.is_some() {
+            return;
+        }
+        if self.falta {
+            // O velho ainda acha quase tudo, e a busca confere quem existe: serve até o novo chegar.
+            let deste = Mapa::abrir(&arquivo(&self.disco, "idx")).is_ok_and(|m| m.cabeca.serie == self.disco.serie);
+            self.vivo = deste.then(|| do_disco(&self.disco, self.h.is_some())).flatten().map(|v| Arc::new(RwLock::new(v)));
             return;
         }
         let Some(mut v) = do_disco(&self.disco, self.h.is_some()) else {
@@ -950,6 +963,8 @@ impl Cuidado {
                 self.desistiu = true;
             }
             self.situar();
+            // O diário deu a volta durante a própria montagem: outra em seguida daria no mesmo.
+            self.desistiu |= self.falta;
         }
         true
     }
@@ -976,7 +991,7 @@ fn publicar(v: &[Cuidado], aberta: bool) {
     let mut q = quadro();
     q.volumes = v.iter().filter_map(|c| c.vivo.clone()).collect();
     q.pronto = aberta;
-    q.montando = v.iter().filter(|c| c.falta && !c.desistiu && c.vivo.is_none()).count();
+    q.montando = v.iter().filter(|c| c.falta && !c.desistiu).count();
     q.geracao += 1;
     MUDOU.notify_all();
 }
@@ -988,6 +1003,8 @@ unsafe fn cuidar() {
     let mut v: Vec<Cuidado> = discos().into_iter().map(Cuidado::novo).collect();
     let mut aberta = false;
     publicar(&v, false);
+    let faltam = |v: &[Cuidado]| v.iter().filter(|c| c.falta && !c.desistiu).count();
+    let mut faltavam = faltam(&v);
     while ligado() {
         let querem = ABERTAS.load(Acquire) > 0;
         let mut mudou = false;
@@ -1035,6 +1052,17 @@ unsafe fn cuidar() {
             // Aberta, a cada mudança. Fechada, bem antes de o diário esquecer; com jogo, mais tarde.
             let espera = if aberta { 1 } else if JOGO.load(Acquire) { c.cabe / 2 } else { c.cabe / 4 };
             c.esperar(espera.max(1));
+        }
+        let agora_faltam = faltam(&v);
+        if agora_faltam != faltavam {
+            // O diário recusou a espera, ou uma montagem não deu: quem mostra tem de saber, e o que
+            // passou a faltar começa já, em vez de esperar o próximo toque.
+            let mais = agora_faltam > faltavam;
+            faltavam = agora_faltam;
+            publicar(&v, aberta);
+            if mais {
+                continue;
+            }
         }
         let mut punhos = vec![sino()];
         punhos.extend(v.iter().filter_map(|c| c.espera.as_ref()).map(|e| e.ev.0));
@@ -1115,6 +1143,8 @@ mod tests {
 
     /// Os discos do teste, no lugar dos do PC.
     pub(super) static DISCOS: Mutex<Option<Vec<Disco>>> = Mutex::new(None);
+    /// A pasta dos índices é uma só: um teste de cada vez nela.
+    static PASTA: Mutex<()> = Mutex::new(());
 
     fn ev(poe: bool, frn: u64, mae: u64, nome: &str) -> Evento {
         Evento { poe, pasta: false, frn, mae, nome: nome.as_bytes().to_vec() }
@@ -1169,6 +1199,10 @@ mod tests {
         assert!(serve(&c, 1, Some(7)) && serve(&c, 1, None));
         assert!(!serve(&c, 1, Some(8)), "o diário foi apagado e criado outra vez");
         assert!(!serve(&c, 2, Some(7)), "outro disco com a mesma letra");
+        let d = USN_JOURNAL_DATA_V0 { FirstUsn: 40, NextUsn: 60, ..Default::default() };
+        assert!(lembra(&d, 40) && lembra(&d, 60));
+        assert!(!lembra(&d, 39), "deu a volta com o Matrix fechado");
+        assert!(!lembra(&d, 61), "um ponto que ainda não existe");
     }
 
     /// O diário de verdade do disco dos temporários: criar, renomear, mover, outro nome (hard link) e
@@ -1205,6 +1239,23 @@ mod tests {
         // O diário foi apagado e criado outra vez: o número é outro, e o NTFS recusa o velho.
         c.diario ^= 1;
         assert!(c.alcancar(&mut buf).is_none());
+
+        // Um índice guardado: retoma de um ponto que o diário tem; de um que ele já esqueceu, ou de outro
+        // diário, pede montagem, e o velho serve enquanto isso.
+        let _pasta = PASTA.lock().unwrap_or_else(|e| e.into_inner());
+        criar_pasta().unwrap();
+        let disco = c.disco.clone();
+        for (diario, usn, falta) in [(d.UsnJournalID, d.NextUsn, false), (d.UsnJournalID, d.FirstUsn - 1, true), (d.UsnJournalID ^ 1, d.NextUsn, true)] {
+            let mut o = Obra::nova(RAIZ, 1);
+            o.por(1 << 40, RAIZ, b"guardado.txt", false);
+            o.gravar(&arquivo(&disco, "idx"), Cabeca { serie: disco.serie, diario, usn, quando: 1 }).unwrap();
+            let mut g = Cuidado::novo(disco.clone());
+            assert_eq!(g.falta, falta);
+            g.acordar(&mut buf);
+            assert!(g.vivo.is_some());
+            g.dormir();
+            let _ = (std::fs::remove_file(arquivo(&disco, "idx")), std::fs::remove_file(arquivo(&disco, "mud")));
+        }
         std::fs::remove_dir_all(raiz).unwrap();
     }
 
@@ -1250,6 +1301,7 @@ mod tests {
     #[test]
     fn percorre_busca_e_some_ao_desligar() {
         static AVISOS: AtomicUsize = AtomicUsize::new(0);
+        let _pasta = PASTA.lock().unwrap_or_else(|e| e.into_inner());
         let raiz = std::env::temp_dir().join(format!("matrix-indice-anda-{}", std::process::id()));
         std::fs::create_dir_all(raiz.join("Álbum de Viagem/dentro")).unwrap();
         std::fs::write(raiz.join("Álbum de Viagem/dentro/Praia do Sul.jpg"), vec![1; 5000]).unwrap();

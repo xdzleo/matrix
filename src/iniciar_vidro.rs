@@ -774,7 +774,8 @@ impl Painel {
             dito.remove(0);
         }
         let w = largura(f.normal, &dito) as f32;
-        let texto = if dito.is_empty() { escrever(f.normal, "Buscar apps e jogos", cabe as i32, b.h as i32, c.texto.alpha(0.5), false) } else { escrever(f.normal, &dito, cabe as i32 + 2, b.h as i32, c.texto, false) };
+        let convite = if crate::indice_arquivos::ligado() { "Buscar apps, jogos e arquivos" } else { "Buscar apps e jogos" };
+        let texto = if dito.is_empty() { escrever(f.normal, convite, cabe as i32, b.h as i32, c.texto.alpha(0.5), false) } else { escrever(f.normal, &dito, cabe as i32 + 2, b.h as i32, c.texto, false) };
         let lupa = escrever(f.sinal_maior, "\u{E721}", texto_x as i32, b.h as i32, c.texto.alpha(0.72), true);
         let botao = escrever(f.pequena, cena.botao, e.w as i32, e.h as i32, c.texto.alpha(0.9), true);
         self.casa.topo.paint(m.w, b.bottom() + 1., 1., |p: &mut Painter| {

@@ -283,7 +283,7 @@ fn grupos(v: Vai, ui: &UiState) -> Colunas {
             Secao::Xbox => vec![("Perfil", vec![0, 1, 4]), ("Contas guardadas", (lista::XBOX_ACTIONS..n).collect())],
             Secao::Nuvem => vec![("Onde guardar", (0..lista::NUVEM_AUTOMATICO).collect()), ("Sincronização", vec![lista::NUVEM_AUTOMATICO, lista::NUVEM_TODOS]), ("Avançado", vec![lista::NUVEM_CREDENCIAL, lista::NUVEM_SAIR])],
             Secao::Celular => vec![("", vec![0]), ("", vec![L_REMOTO, L_CONTROLES, L_ENERGIA])],
-            Secao::Sistema => vec![("", vec![0]), ("", vec![3, 4, L_VERSAO, L_ENERGIA, 2])],
+            Secao::Sistema => vec![("", vec![0, 5]), ("", vec![3, 4, L_VERSAO, L_ENERGIA, 2])],
             Secao::Emulators => vec![("Emuladores", (0..n).collect())],
             Secao::Tela => vec![("Tela", (0..telas).chain([L_RESOLUCAO]).collect()), ("Jogos", vec![telas, telas + 1]), ("Avançado", (telas + 2..n).collect())],
             Secao::Bloqueio => vec![("", (0..n).collect())],
