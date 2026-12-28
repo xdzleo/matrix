@@ -671,7 +671,12 @@ mod tests {
         }
         assert!(piores < Duration::from_millis(400), "{piores:?}: veio do relógio, não do NTFS");
         drop(a);
-        while r.vigia.seguro(&f) { assert_ne!(r.esperar(&arquivos, false, Some(Duration::from_secs(3))), Volta::Prazo, "fechou e não soltou"); }
+        // Fechar nem sempre faz a pasta avisar: o que se exige é a alça ir embora, com aviso ou sem.
+        let fechou = Instant::now();
+        while r.vigia.seguro(&f) {
+            assert!(fechou.elapsed() < Duration::from_secs(8), "fechou e não soltou");
+            r.esperar(&arquivos, false, Some(Duration::from_millis(100)));
+        }
         drop(r);
         std::fs::remove_dir_all(&d).unwrap();
     }
