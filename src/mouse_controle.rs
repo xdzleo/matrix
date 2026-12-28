@@ -626,7 +626,7 @@ unsafe fn laco() {
         }
         conferir_fechado(&mut e, &cru);
         // Sem o lugar do campo: o teclado fica embaixo, e a busca e a primeira fileira à vista.
-        if e.ativo && (crate::iniciar::teclado_pedido() || crate::arquivos::teclado_pedido()) {
+        if e.ativo && (crate::iniciar::teclado_pedido() || crate::arquivos::teclado_pedido() || crate::executar_vidro::teclado_pedido()) {
             abrir_teclado(&mut e, &cru, None);
         }
         combo(&mut e, &cru, agora);
@@ -655,6 +655,7 @@ unsafe fn laco() {
         e.teclado_antes = teclado_flutuante::aberto();
         crate::iniciar::teclado_esta(e.teclado_antes);
         crate::arquivos::teclado_esta(e.teclado_antes);
+        crate::executar_vidro::teclado_esta(e.teclado_antes);
     }
 }
 
@@ -738,6 +739,9 @@ unsafe fn pode_agir_porque() -> (Option<bool>, &'static str) {
     }
     if crate::copiados_vidro::e_ele(frente.0 as usize) {
         return (None, "o que foi copiado na frente");
+    }
+    if crate::executar_vidro::e_ele(frente.0 as usize) {
+        return if crate::executar_vidro::digitando() { (Some(false), "") } else { (None, "Executar na frente") };
     }
     let mut pid = 0u32;
     GetWindowThreadProcessId(frente, Some(&mut pid));

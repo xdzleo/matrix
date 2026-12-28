@@ -708,6 +708,7 @@ unsafe extern "system" fn ouvir(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
         MUDOU => crate::troca_vidro::mudou(),
         SUBIR => crate::troca_vidro::subir(wp.0 as i32),
         FECHAR => crate::troca_vidro::fechar(),
+        PEDIDO if wp.0 == WIN_R as usize => crate::executar_vidro::abrir(),
         PEDIDO if wp.0 == WIN_V as usize => crate::copiados_vidro::abrir(),
         _ => return DefWindowProcW(h, m, wp, lp),
     }
@@ -767,6 +768,11 @@ pub fn opcoes(ui: &crate::layout::UiState) -> u8 {
     [(ui.alt_tab, ALT_TAB), (ui.copiados, WIN_V), (ui.executar, WIN_R)].iter().filter(|o| o.0).fold(0, |a, o| a | o.1)
 }
 
+/// A janela do Matrix.
+pub fn painel() -> HWND {
+    HWND(PAINEL.load(Ordering::Acquire) as *mut _)
+}
+
 /// O gancho faz falta agora?
 pub fn quer_gancho() -> bool {
     OPCOES.load(Ordering::Acquire) != 0 && !PROTEGIDO.load(Ordering::Acquire)
@@ -776,6 +782,7 @@ pub fn destruir() {
     acertar(0, HWND::default(), &[]);
     crate::troca_vidro::destruir();
     crate::copiados_vidro::destruir();
+    crate::executar_vidro::destruir();
     let h = OUVINTE.swap(0, Ordering::AcqRel);
     if h != 0 {
         unsafe {

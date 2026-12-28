@@ -171,6 +171,24 @@ pub fn abrir_arquivo(caminho: &std::path::Path, tela: isize) {
     }
 }
 
+/// O que a pessoa escreveu no Executar. Nunca herda o administrador do Matrix: sem o caminho comum, não abre.
+/// `admin`: ela pediu, e quem pergunta é o Windows, a partir do Explorer.
+pub fn abrir_comando(alvo: &str, args: &str, pasta: &std::path::Path, tela: isize, admin: bool) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
+    if crate::area_da_pessoa::barrado(alvo) { return false; }
+    crate::foco_trava::liberar();
+    let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+    let onde = pasta.to_string_lossy();
+    let verbo = if admin { "runas" } else { "open" };
+    if crate::update_store::elevated() {
+        return !admin && crate::abrir_direto::abrir_com(std::path::Path::new(alvo), args, pasta, tela) || abrir_pela_area_de_trabalho_com(alvo, args, &onde, verbo);
+    }
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        windows::Win32::UI::Shell::ShellExecuteW(None, &HSTRING::from(verbo), &HSTRING::from(alvo), &HSTRING::from(args), &HSTRING::from(&*onde), SW_SHOWNORMAL).0 as usize > 32
+    }
+}
+
 fn nome_curto(caminho: &std::path::Path) -> Option<String> {
     use windows::Win32::Storage::FileSystem::GetShortPathNameW;
     let longo = HSTRING::from(crate::arquivos_motor::longo(caminho).as_os_str());
@@ -202,6 +220,10 @@ pub(crate) fn abrir_pela_area_de_trabalho(uri: &str, parametros: &str) -> bool {
     abrir_pela_area_de_trabalho_em(uri, parametros, "")
 }
 fn abrir_pela_area_de_trabalho_em(uri: &str, parametros: &str, pasta_de_trabalho: &str) -> bool {
+    abrir_pela_area_de_trabalho_com(uri, parametros, pasta_de_trabalho, "open")
+}
+
+fn abrir_pela_area_de_trabalho_com(uri: &str, parametros: &str, pasta_de_trabalho: &str, verbo: &str) -> bool {
     use windows::core::{Interface, BSTR, VARIANT};
     use windows::Win32::System::Com::*;
     use windows::Win32::UI::Shell::*;
@@ -220,7 +242,7 @@ fn abrir_pela_area_de_trabalho_em(uri: &str, parametros: &str, pasta_de_trabalho
             let fundo: IDispatch = vista.GetItemObject(SVGIO_BACKGROUND)?;
             let pasta: IShellFolderViewDual = fundo.cast()?;
             let shell: IShellDispatch2 = pasta.Application()?.cast()?;
-            shell.ShellExecute(&BSTR::from(uri), &VARIANT::from(BSTR::from(parametros)), &onde, &VARIANT::from(BSTR::from("open")), &VARIANT::from(1i32))?;
+            shell.ShellExecute(&BSTR::from(uri), &VARIANT::from(BSTR::from(parametros)), &onde, &VARIANT::from(BSTR::from(verbo)), &VARIANT::from(1i32))?;
             Ok(())
         })();
         if let Err(e) = &feito { eprintln!("abrir sem elevação falhou ({e}); abrindo direto"); }

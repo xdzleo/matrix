@@ -248,6 +248,20 @@ unsafe fn por(formato: u32, b: &[u8]) -> Result<()> {
     Err(Error::from(E_FAIL))
 }
 
+/// O texto copiado, para um campo daqui (ver `executar_vidro`).
+pub unsafe fn texto_da_area(h: HWND) -> Option<String> {
+    let _a = Aberta::nova(h)?;
+    let b = bytes(TEXTO, MAIOR_TEXTO)?;
+    let u: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|c| *c != 0).collect();
+    Some(String::from_utf16_lossy(&u))
+}
+
+pub unsafe fn por_texto(h: HWND, s: &str) -> bool {
+    let b: Vec<u8> = s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+    let Some(_a) = Aberta::nova(h) else { return false };
+    EmptyClipboard().is_ok() && por(TEXTO, &b).is_ok()
+}
+
 /* ---------------- comprimir ---------------- */
 
 unsafe fn comprimir(b: Vec<u8>) -> (Vec<u8>, usize) {

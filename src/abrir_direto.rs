@@ -93,21 +93,29 @@ unsafe fn pronta(caminho: &str) -> Option<Arc<Receita>> {
 /// ou o Windows recusou, e nada foi aberto.
 pub fn abrir(caminho: &str, tela: isize) -> bool {
     unsafe {
-        let Some(r) = pronta(caminho) else { return false };
-        let Some(token) = crate::elevacao::token_comum() else { return false };
-        match criar(&r, &token, lugar_na(tela)) {
-            Ok(p) => {
-                // Ele nasceu pelo serviço do Windows, e não daqui: sem isto a janela abriria atrás.
-                let _ = AllowSetForegroundWindow(p.dwProcessId);
-                let _ = CloseHandle(p.hThread);
-                let _ = CloseHandle(p.hProcess);
-                true
-            }
-            // O que pede administrador cai aqui (740), e o Explorer faz a pergunta de sempre.
-            Err(e) => {
-                eprintln!("abrir direto: {e}; vai pelo Explorer");
-                false
-            }
+        pronta(caminho).is_some_and(|r| lancar(&r, tela))
+    }
+}
+
+/// O mesmo para um programa com argumentos, que a pessoa escreveu (ver `executar`). `pasta`: a de trabalho.
+pub fn abrir_com(exe: &Path, args: &str, pasta: &Path, tela: isize) -> bool {
+    do_programa(exe.to_path_buf(), args.to_string(), Some(pasta.to_path_buf()), SW_SHOWNORMAL, None).is_some_and(|r| unsafe { lancar(&r, tela) })
+}
+
+unsafe fn lancar(r: &Receita, tela: isize) -> bool {
+    let Some(token) = crate::elevacao::token_comum() else { return false };
+    match criar(r, &token, lugar_na(tela)) {
+        Ok(p) => {
+            // Ele nasceu pelo serviço do Windows, e não daqui: sem isto a janela abriria atrás.
+            let _ = AllowSetForegroundWindow(p.dwProcessId);
+            let _ = CloseHandle(p.hThread);
+            let _ = CloseHandle(p.hProcess);
+            true
+        }
+        // O que pede administrador cai aqui (740), e o Explorer faz a pergunta de sempre.
+        Err(e) => {
+            eprintln!("abrir direto: {e}; vai pelo Explorer");
+            false
         }
     }
 }

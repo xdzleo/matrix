@@ -83,6 +83,21 @@ pub fn letra_assim(p: &Painter, f: HFONT, s: &str, r: Rect, cor: Color, formato:
     }
 }
 
+/// Quanto este texto ocupa nesta letra.
+pub fn largura(f: HFONT, s: &str) -> f32 {
+    thread_local! {
+        static DC: HDC = unsafe { CreateCompatibleDC(None) };
+    }
+    let u: Vec<u16> = s.encode_utf16().collect();
+    let mut t = SIZE::default();
+    DC.with(|dc| unsafe {
+        let antes = SelectObject(*dc, f);
+        let _ = GetTextExtentPoint32W(*dc, &u, &mut t);
+        SelectObject(*dc, antes);
+    });
+    t.cx as f32
+}
+
 /// O ícone do programa ou, enquanto ele não chega, a inicial do nome.
 pub fn icone(p: &Painter, fonte: HFONT, bitmap: isize, nome: &str, r: Rect, texto: Color) {
     match do_icone(bitmap) {
