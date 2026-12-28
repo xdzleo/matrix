@@ -3,7 +3,7 @@ use windows::{
     core::{GUID, PCWSTR},
     Win32::{Foundation::*, NetworkManagement::WiFi::*},
 };
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Network {
     pub interface: GUID,
     pub ssid: Vec<u8>,
@@ -80,7 +80,101 @@ fn wide(value: &str) -> Vec<u16> {
 fn string(value: &[u16]) -> String {
     String::from_utf16_lossy(&value[..value.iter().position(|&c| c == 0).unwrap_or(value.len())])
 }
+/// O rádio do Wi-Fi, somados todos os adaptadores.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Radio {
+    /// Este PC tem Wi-Fi.
+    pub tem: bool,
+    pub ligado: bool,
+    /// Desligado por uma chave do próprio PC: daqui não se liga.
+    pub travado: bool,
+}
+impl Client {
+    unsafe fn adaptadores(&self) -> Result<Vec<GUID>, String> {
+        let mut ptr = std::ptr::null_mut();
+        check(WlanEnumInterfaces(self.0, None, &mut ptr))?;
+        let lista = Memory(ptr);
+        if lista.0.is_null() {
+            return Ok(vec![]);
+        }
+        let n = ((*lista.0).dwNumberOfItems as usize).min(64);
+        Ok(std::slice::from_raw_parts((*lista.0).InterfaceInfo.as_ptr(), n).iter().map(|i| i.InterfaceGuid).collect())
+    }
+    /// O estado de cada banda do adaptador.
+    unsafe fn bandas(&self, i: &GUID) -> Result<Vec<WLAN_PHY_RADIO_STATE>, String> {
+        let (mut n, mut ptr) = (0, std::ptr::null_mut());
+        check(WlanQueryInterface(self.0, i, wlan_intf_opcode_radio_state, None, &mut n, &mut ptr, None))?;
+        let e = Memory(ptr as *mut WLAN_RADIO_STATE);
+        if e.0.is_null() || (n as usize) < std::mem::size_of::<WLAN_RADIO_STATE>() {
+            return Err("Wi-Fi indisponível".into());
+        }
+        let n = ((*e.0).dwNumberOfPhys as usize).min(64);
+        let bandas = (*e.0).PhyRadioState;
+        Ok(bandas[..n].to_vec())
+    }
+}
+fn somar(bandas: &[WLAN_PHY_RADIO_STATE]) -> Radio {
+    let livre = |b: &&WLAN_PHY_RADIO_STATE| b.dot11HardwareRadioState != dot11_radio_state_off;
+    Radio {
+        tem: true,
+        ligado: bandas.iter().filter(livre).any(|b| b.dot11SoftwareRadioState == dot11_radio_state_on),
+        travado: !bandas.is_empty() && bandas.iter().filter(livre).count() == 0,
+    }
+}
+/// Sem adaptador, ou sem o serviço do Wi-Fi (que o Windows nem sobe num PC sem ele): `tem` é falso.
+pub fn radio() -> Result<Radio, String> {
+    unsafe {
+        let (mut h, mut versao) = (HANDLE::default(), 0);
+        match WlanOpenHandle(2, None, &mut versao, &mut h) {
+            n if n == ERROR_SERVICE_NOT_ACTIVE.0 => return Ok(Radio::default()),
+            n => check(n)?,
+        }
+        let c = Client(h);
+        let todos = c.adaptadores()?;
+        if todos.is_empty() {
+            return Ok(Radio::default());
+        }
+        let mut bandas = Vec::new();
+        for i in &todos {
+            bandas.extend(c.bandas(i).unwrap_or_default());
+        }
+        Ok(somar(&bandas))
+    }
+}
+/// Liga ou desliga o rádio de todos os adaptadores, como a chave do Windows.
+pub fn ligar(quer: bool) -> Result<(), String> {
+    unsafe {
+        let c = Client::new()?;
+        let (mut aceitou, mut erro) = (false, None);
+        for i in c.adaptadores()? {
+            for b in c.bandas(&i)? {
+                match acertar_banda(&c, &i, b.dwPhyIndex, if quer { dot11_radio_state_on } else { dot11_radio_state_off }) {
+                    Ok(()) => aceitou = true,
+                    Err(e) => erro = Some(e),
+                }
+            }
+        }
+        // Uma banda que obedeceu já é o Wi-Fi ligado; desligado, só com todas.
+        match erro {
+            Some(e) if !(quer && aceitou) => Err(e),
+            None if !aceitou => Err("Este PC não tem Wi-Fi".into()),
+            _ => Ok(()),
+        }
+    }
+}
+unsafe fn acertar_banda(c: &Client, i: &GUID, banda: u32, estado: DOT11_RADIO_STATE) -> Result<(), String> {
+    let p = WLAN_PHY_RADIO_STATE { dwPhyIndex: banda, dot11SoftwareRadioState: estado, dot11HardwareRadioState: dot11_radio_state_unknown };
+    check(WlanSetInterface(c.0, i, wlan_intf_opcode_radio_state, std::mem::size_of_val(&p) as u32, &p as *const _ as *const _, None))
+}
+/// Desconecta o adaptador da rede dele. O perfil fica: a rede continua conhecida.
+pub fn desconectar(interface: &GUID) -> Result<(), String> {
+    unsafe { check(WlanDisconnect(Client::new()?.0, interface, None)) }
+}
 pub fn list() -> Result<Vec<Network>, String> {
+    listar(true)
+}
+/// `procurar`: pede ao rádio que olhe em volta outra vez; sem isso, o que o Windows já sabe.
+pub fn listar(procurar: bool) -> Result<Vec<Network>, String> {
     unsafe {
         let client = Client::new()?;
         let mut ptr = std::ptr::null_mut();
@@ -99,7 +193,9 @@ pub fn list() -> Result<Vec<Network>, String> {
         for interface in interfaces {
             // Scan is asynchronous; the cached list is immediately useful. Refresh
             // repeats enumeration, without a permanent scan/poll loop while gaming.
-            let _ = WlanScan(client.0, &interface.InterfaceGuid, None, None, None);
+            if procurar {
+                let _ = WlanScan(client.0, &interface.InterfaceGuid, None, None, None);
+            }
             let mut ptr = std::ptr::null_mut();
             /* UMA PLACA QUE RECUSA NÃO ESCONDE AS OUTRAS: o rádio desligado de um
              * adaptador USB (ou um virtual) fazia a lista inteira virar erro. */
@@ -250,6 +346,37 @@ mod tests {
         assert!(xml.contains("pass&amp;&lt;word"));
         assert!(!xml.contains("<name>not XML"));
         assert!(super::xml(&n, "short").is_err());
+    }
+
+    #[test]
+    fn o_radio_soma_as_bandas() {
+        let b = |s, h| WLAN_PHY_RADIO_STATE { dwPhyIndex: 0, dot11SoftwareRadioState: s, dot11HardwareRadioState: h };
+        let (sim, nao) = (dot11_radio_state_on, dot11_radio_state_off);
+        assert_eq!(somar(&[b(nao, sim), b(sim, sim)]), Radio { tem: true, ligado: true, travado: false });
+        assert_eq!(somar(&[b(nao, sim)]), Radio { tem: true, ligado: false, travado: false });
+        assert_eq!(somar(&[b(sim, nao)]), Radio { tem: true, ligado: false, travado: true }, "a chave do PC manda");
+        assert!(!somar(&[]).travado);
+    }
+
+    /// Grava em cada banda o estado que ela já tem, e só se nenhum Wi-Fi estiver em uso.
+    #[test]
+    #[ignore = "grava no Wi-Fi deste PC o mesmo estado que já estava"]
+    fn gravar_o_mesmo_estado_nao_muda_o_radio() {
+        println!("{:?}", radio());
+        if listar(false).map_or(true, |v| v.iter().any(|n| n.connected)) {
+            return println!("há Wi-Fi em uso (ou não dá para saber): nada gravado");
+        }
+        unsafe {
+            let c = Client::new().unwrap();
+            for i in c.adaptadores().unwrap() {
+                let programa = |v: &[WLAN_PHY_RADIO_STATE]| v.iter().map(|b| (b.dwPhyIndex, b.dot11SoftwareRadioState)).collect::<Vec<_>>();
+                let antes = c.bandas(&i).unwrap();
+                for b in &antes {
+                    println!("banda {}: {:?}", b.dwPhyIndex, acertar_banda(&c, &i, b.dwPhyIndex, b.dot11SoftwareRadioState));
+                }
+                assert_eq!(programa(&c.bandas(&i).unwrap()), programa(&antes));
+            }
+        }
     }
 
     /// Senha errada gravava o perfil e a rede nunca mais pedia senha: o perfil do

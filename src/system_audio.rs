@@ -30,6 +30,8 @@ pub struct Snapshot {
 pub enum Command {
     Refresh,
     Adjust(i8),
+    /// O volume, de 0 a 100: a barra que se arrasta.
+    Set(u8),
     Mute,
 }
 struct Signal {
@@ -152,6 +154,7 @@ impl Client {
                     std::ptr::null(),
                 )?;
             }
+            Command::Set(v) => volume.SetMasterVolumeLevelScalar(v.min(100) as f32 / 100., std::ptr::null())?,
             Command::Mute => volume.SetMute(!volume.GetMute()?.as_bool(), std::ptr::null())?,
         }
         Ok(())
@@ -228,6 +231,7 @@ impl Service {
                                     fake.percent =
                                         (fake.percent as i16 + d as i16).clamp(0, 100) as u8
                                 }
+                                Command::Set(v) => fake.percent = v.min(100),
                                 Command::Mute => fake.muted = !fake.muted,
                                 Command::Refresh => {}
                             }
@@ -352,6 +356,8 @@ mod tests {
         assert_eq!(next(&audio).percent, 100);
         assert!(audio.send(Command::Adjust(-100)));
         assert_eq!(next(&audio).percent, 0);
+        assert!(audio.send(Command::Set(37)));
+        assert_eq!(next(&audio).percent, 37);
         assert!(audio.send(Command::Mute));
         assert!(next(&audio).muted);
         assert!(audio.send(Command::Mute));

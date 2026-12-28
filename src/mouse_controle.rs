@@ -629,6 +629,11 @@ unsafe fn laco() {
         if e.ativo && (crate::iniciar::teclado_pedido() || crate::arquivos::teclado_pedido()) {
             abrir_teclado(&mut e, &cru, None);
         }
+        if e.ativo {
+            if let Some(onde) = crate::rapido::teclado_pedido() {
+                abrir_teclado(&mut e, &cru, Some(onde));
+            }
+        }
         combo(&mut e, &cru, agora);
         /* SEM CONTROLE (desligou, acabou a bateria) OU SEM VEZ, NADA FICA APERTADO: desligado no
          * meio de um arrasto, o botão do mouse ficava apertado até ele voltar. Também é a nova
@@ -655,6 +660,7 @@ unsafe fn laco() {
         e.teclado_antes = teclado_flutuante::aberto();
         crate::iniciar::teclado_esta(e.teclado_antes);
         crate::arquivos::teclado_esta(e.teclado_antes);
+        crate::rapido::teclado_esta(e.teclado_antes);
     }
 }
 
@@ -735,6 +741,12 @@ unsafe fn pode_agir_porque() -> (Option<bool>, &'static str) {
     }
     if crate::tarefas_painel::e_ele(frente.0 as usize) {
         return (None, "gerenciador de tarefas na frente");
+    }
+    if crate::rapido::e_ele(frente.0 as usize) {
+        return if crate::rapido::digitando() { (Some(false), "") } else { (None, "painel rápido na frente") };
+    }
+    if crate::calendario::e_ele(frente.0 as usize) {
+        return (None, "calendário na frente");
     }
     let mut pid = 0u32;
     GetWindowThreadProcessId(frente, Some(&mut pid));

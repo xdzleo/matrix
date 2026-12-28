@@ -1,5 +1,7 @@
 //! O que a tela de bloqueio mostra do PC: a rede, a bateria e a música. Lido fora da janela.
 use super::ajustes::Ajustes;
+use super::energia::bateria;
+pub use super::energia::Bateria;
 use std::sync::Arc;
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Sessao, GlobalSystemMediaTransportControlsSessionManager as Gerente,
@@ -7,7 +9,6 @@ use windows::Media::Control::{
 };
 use windows::Networking::Connectivity::{NetworkConnectivityLevel, NetworkInformation};
 use windows::Storage::Streams::DataReader;
-use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Rede {
@@ -16,12 +17,6 @@ pub struct Rede {
     pub sem_fio: bool,
     /// De 0 a 4.
     pub barras: u8,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Bateria {
-    pub cento: u8,
-    pub na_tomada: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -48,17 +43,6 @@ fn rede() -> Rede {
         sem_fio: p.IsWlanConnectionProfile().unwrap_or(false),
         barras: p.GetSignalBars().and_then(|b| b.Value()).unwrap_or(4).min(4),
     }
-}
-
-fn bateria() -> Option<Bateria> {
-    let mut s = SYSTEM_POWER_STATUS::default();
-    unsafe { GetSystemPowerStatus(&mut s) }.ok()?;
-    entender(&s)
-}
-
-fn entender(s: &SYSTEM_POWER_STATUS) -> Option<Bateria> {
-    // 128 é "sem bateria"; 255 é "não sei".
-    (s.BatteryFlag & 128 == 0 && s.BatteryFlag != 255 && s.BatteryLifePercent <= 100).then_some(Bateria { cento: s.BatteryLifePercent, na_tomada: s.ACLineStatus == 1 })
 }
 
 fn sessao() -> Option<Sessao> {
@@ -105,17 +89,4 @@ pub fn mandar(botao: usize) {
         _ => s.TrySkipNextAsync(),
     }
     .and_then(|r| r.get());
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pc_de_mesa_nao_mostra_bateria() {
-        let s = |f, c, t| SYSTEM_POWER_STATUS { BatteryFlag: f, BatteryLifePercent: c, ACLineStatus: t, ..Default::default() };
-        assert_eq!(entender(&s(128, 255, 1)), None);
-        assert_eq!(entender(&s(255, 255, 255)), None);
-        assert_eq!(entender(&s(8, 87, 1)), Some(Bateria { cento: 87, na_tomada: true }));
-    }
 }

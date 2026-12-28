@@ -66,6 +66,24 @@ fn entender(c: &SYSTEM_POWER_CAPABILITIES) -> Sabe {
     }
 }
 
+/// A carga, num PC que tem bateria.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Bateria {
+    pub cento: u8,
+    pub na_tomada: bool,
+}
+
+pub fn bateria() -> Option<Bateria> {
+    let mut s = SYSTEM_POWER_STATUS::default();
+    unsafe { GetSystemPowerStatus(&mut s) }.ok()?;
+    a_carga(&s)
+}
+
+fn a_carga(s: &SYSTEM_POWER_STATUS) -> Option<Bateria> {
+    // 128 é "sem bateria"; 255 é "não sei".
+    (s.BatteryFlag & 128 == 0 && s.BatteryFlag != 255 && s.BatteryLifePercent <= 100).then_some(Bateria { cento: s.BatteryLifePercent, na_tomada: s.ACLineStatus == 1 })
+}
+
 // ---- as regras -----------------------------------------------------------------------------------
 
 const SONO: GUID = GUID::from_u128(0x238C9FA8_0AAD_41ED_83F4_97BE242C8F20);
@@ -388,6 +406,14 @@ impl Drop for Despertador {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pc_de_mesa_nao_mostra_bateria() {
+        let s = |f, c, t| SYSTEM_POWER_STATUS { BatteryFlag: f, BatteryLifePercent: c, ACLineStatus: t, ..Default::default() };
+        assert_eq!(a_carga(&s(128, 255, 1)), None);
+        assert_eq!(a_carga(&s(255, 255, 255)), None);
+        assert_eq!(a_carga(&s(8, 87, 1)), Some(Bateria { cento: 87, na_tomada: true }));
+    }
 
     fn pc(f: impl FnOnce(&mut SYSTEM_POWER_CAPABILITIES)) -> Sabe {
         let mut c = SYSTEM_POWER_CAPABILITIES::default();

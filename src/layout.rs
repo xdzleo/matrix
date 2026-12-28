@@ -2059,6 +2059,8 @@ pub struct UiState {
     pub nascer_aqui: bool,
     /// Win+E abre os arquivos do Matrix no lugar do Explorer. Desligado de fábrica.
     pub arquivos_win_e: bool,
+    /// Win+A abre o painel rápido do Matrix (`rapido`). Desligado de fábrica.
+    pub painel_win_a: bool,
     /// Os arquivos do PC na busca do menu Iniciar (ver `indice_arquivos`).
     pub achar_arquivos: bool,
     /// A zona morta do mouse do controle, em %.
@@ -2295,6 +2297,7 @@ impl Default for UiState {
             arranjos: true,
             nascer_aqui: true,
             arquivos_win_e: false,
+            painel_win_a: false,
             achar_arquivos: true,
             zona_morta: 0,
             teclado_opacidade: crate::teclado_flutuante::OPACIDADE_DE_FABRICA,

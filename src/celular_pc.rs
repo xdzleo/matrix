@@ -372,16 +372,7 @@ fn mudar_som(c: &Value) -> Feito {
     let volume = c["volume"].as_f64().map(|n| (n / 100.0).clamp(0.0, 1.0) as f32);
     let mudo = c["mudo"].as_bool();
     if let Some(id) = c["saida"].as_str() { return crate::audio_outputs::select(id).map(|_| ()); }
-    if let Some(exe) = c["programa"].as_str() {
-        let faixa = mesa().map_err(recusa)?.into_iter().find(|p| p.exe.eq_ignore_ascii_case(exe)).ok_or("Esse programa parou de tocar")?;
-        for v in &faixa.controles {
-            unsafe {
-                if let Some(n) = volume { v.SetMasterVolume(n, std::ptr::null()).map_err(recusa)?; }
-                if let Some(m) = mudo { v.SetMute(m, std::ptr::null()).map_err(recusa)?; }
-            }
-        }
-        return Ok(());
-    }
+    if let Some(exe) = c["programa"].as_str() { return mudar_programa(exe, volume, mudo); }
     let mic = c["mic"].as_bool() == Some(true);
     unsafe {
         let (v, _) = volume_de(if mic { eCapture } else { eRender }).map_err(recusa)?;
@@ -393,8 +384,19 @@ fn mudar_som(c: &Value) -> Feito {
 }
 
 /// Um programa com o som aberto na saída atual, como no "Mixer de volume" do Windows.
-struct Faixa { exe: String, nome: String, volume: u8, mudo: bool, tocando: bool, controles: Vec<ISimpleAudioVolume> }
-fn mesa() -> windows::core::Result<Vec<Faixa>> {
+pub(crate) struct Faixa { pub exe: String, pub nome: String, pub volume: u8, pub mudo: bool, pub tocando: bool, pub controles: Vec<ISimpleAudioVolume> }
+/// O volume (0 a 1) e o mudo de um programa só. Também é o do painel rápido (`rapido`).
+pub(crate) fn mudar_programa(exe: &str, volume: Option<f32>, mudo: Option<bool>) -> Feito {
+    let faixa = mesa().map_err(recusa)?.into_iter().find(|p| p.exe.eq_ignore_ascii_case(exe)).ok_or("Esse programa parou de tocar")?;
+    for v in &faixa.controles {
+        unsafe {
+            if let Some(n) = volume { v.SetMasterVolume(n, std::ptr::null()).map_err(recusa)?; }
+            if let Some(m) = mudo { v.SetMute(m, std::ptr::null()).map_err(recusa)?; }
+        }
+    }
+    Ok(())
+}
+pub(crate) fn mesa() -> windows::core::Result<Vec<Faixa>> {
     let mut saida: Vec<Faixa> = Vec::new();
     unsafe {
         let g: IAudioSessionManager2 = aparelho(eRender)?.Activate(CLSCTX_ALL, None)?;

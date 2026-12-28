@@ -57,6 +57,8 @@ const FOTO: f32 = 30.;
 const BEIRA: f32 = 6.;
 /// O cartão, onde se diz em que ícone o cursor ou o foco está.
 pub const CARTAO: usize = usize::MAX;
+/// E o relógio, que abre o calendário.
+pub const RELOGIO: usize = usize::MAX - 1;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Cores {
@@ -87,6 +89,8 @@ pub struct Item {
     pub arquivos: bool,
     /// O do gerenciador de tarefas, igual.
     pub tarefas: bool,
+    /// O do painel rápido, igual.
+    pub rapido: bool,
     /// Um jogo: fica na ilha ao lado. Todos vêm antes dos apps.
     pub jogo: bool,
     /// No quick resume.
@@ -326,6 +330,8 @@ pub struct Vidro {
     vivos: Vec<Vivo>,
     cartao: Option<Letreiro>,
     relogio: Option<Letreiro>,
+    /// Onde a hora está na faixa, sem as dicas ao lado dela.
+    hora: Option<Rect>,
     /// A memória e o processador.
     medidores: Option<[Letreiro; 2]>,
     /// Os que estão indo embora: de onde tirar, e quando.
@@ -671,6 +677,7 @@ impl Vidro {
                 vivos: Vec::new(),
                 cartao: None,
                 relogio: None,
+                hora: None,
                 medidores: None,
                 saindo: Vec::new(),
                 sobre: None,
@@ -921,15 +928,15 @@ impl Vidro {
             };
             if nasceu || v.item.icone != item.icone || v.foto.stale() || v.fora.Size()?.X != i {
                 let img = do_icone(item.icone);
-                let letra = if item.telas || item.arquivos || item.tarefas {
-                    // Uma tela, uma pasta ou um pulso.
-                    sinal(if item.telas { "\u{E7F4}" } else if item.arquivos { "\u{E8B7}" } else { "\u{E9D9}" }, (i * CRESCE).ceil() as i32, cena.cores.texto)
+                let letra = if item.telas || item.arquivos || item.tarefas || item.rapido {
+                    // Uma tela, uma pasta, um pulso ou os ajustes.
+                    sinal(if item.telas { "\u{E7F4}" } else if item.arquivos { "\u{E8B7}" } else if item.rapido { "\u{E9E9}" } else { "\u{E9D9}" }, (i * CRESCE).ceil() as i32, cena.cores.texto)
                 } else if img.is_none() && !item.iniciar { escrever(self.fontes.normal, &item.inicial, i as i32, i as i32, cena.cores.texto, true) } else { None };
                 // Mais pontos do que se vê parado: ele cresce debaixo do cursor.
-                v.foto.paint(i, i, if img.is_some() || item.iniciar || item.telas || item.arquivos || item.tarefas { CRESCE } else { 1. }, |p: &mut Painter| match &img {
+                v.foto.paint(i, i, if img.is_some() || item.iniciar || item.telas || item.arquivos || item.tarefas || item.rapido { CRESCE } else { 1. }, |p: &mut Painter| match &img {
                     Some(b) => p.image_fit(b, p.area(), 1.),
                     None if item.iniciar => marca_do_windows(p, p.area()),
-                    None if item.telas || item.arquivos || item.tarefas => letra.iter().for_each(|l| p.image_fit(l, p.area(), 1.)),
+                    None if item.telas || item.arquivos || item.tarefas || item.rapido => letra.iter().for_each(|l| p.image_fit(l, p.area(), 1.)),
                     None => {
                         p.fill(p.area(), i / 4., Color::WHITE.alpha(0.16));
                         if let Some(l) = &letra {
@@ -1032,6 +1039,9 @@ impl Vidro {
     /// O destaque de quem está aí: um ícone ou o cartão.
     fn destaque(&self, i: usize) -> Option<Rect> {
         let k = self.k();
+        if i == RELOGIO {
+            return self.relogio_em().map(|r| r.inset((3. * k).round(), (3. * k).round()));
+        }
         if i != CARTAO {
             return self.vivos.get(i).map(|v| quadro(v.lugar, k));
         }
@@ -1119,6 +1129,7 @@ impl Vidro {
         let tela = cena.largura as f32;
         let hora = largura(self.fontes.normal, &cena.hora) as f32 + 1.;
         let cabe = tela - margem - u(LONGE) - fim - dentro * 2.;
+        self.hora = (hora <= cabe).then(|| rect(tela - margem - hora - dentro * 2., y, hora + dentro * 2., alto));
         if hora > cabe {
             return l.vidro.hide();
         }
@@ -1247,6 +1258,16 @@ impl Vidro {
             }
         }
         Ok(())
+    }
+
+    /// Onde a hora está, na faixa.
+    pub fn relogio_em(&self) -> Option<Rect> {
+        self.hora
+    }
+
+    /// Este `x` da faixa é do relógio? O canto da tela também vale.
+    pub fn no_relogio(&self, x: i32) -> bool {
+        self.hora.is_some_and(|r| x as f32 >= r.x)
     }
 
     fn k(&self) -> f32 {
