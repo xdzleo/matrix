@@ -68,7 +68,8 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use crate::barra_vidro::{posicoes, Cartao, Cena, Cores, Dica, Reservas, Vidro, CARTAO};
+use crate::barra_vidro::{posicoes, Cartao, Cena, Cores, Dica, Reservas, Miudo, Vidro, CARTAO, PRIMEIRO, RELOGIO};
+use crate::bandeja_barra;
 use crate::janelas_vivas::Fixado;
 use std::time::{Duration, Instant};
 use windows::core::{w, Interface, PCWSTR};
@@ -105,6 +106,8 @@ pub enum Acao {
     InstalarArquivo { titulo: String, setup: PathBuf },
     /// O gerenciador de tarefas, na barra desta tela.
     Tarefas(isize),
+    /// A central de avisos, na hora da barra desta tela.
+    Avisos(isize),
     /// Testar este modo numa tela (`\\.\DISPLAY2`), com a pergunta de 15 segundos.
     TrocarModo { tela: String, modo: crate::display_mode::Mode },
     /// O menu do botão direito dele (Win+X).
@@ -144,6 +147,8 @@ const SAIU_O_CURSOR: u32 = 0x02A3;
 const RELOGIO_DO_CURSOR: usize = 0x5656;
 /// O cursor parou num ícone: hora da prévia.
 const RELOGIO_DA_PREVIA: usize = 0x5658;
+/// O cursor parou num ícone de perto do relógio: hora do nome dele.
+const RELOGIO_DA_DICA: usize = 0x5659;
 /// Um ícone lido chegou (de outra thread).
 const CHEGOU_ICONE: u32 = WM_APP + 0x31;
 /// A tecla Windows foi tocada (da thread do gancho).
@@ -432,6 +437,8 @@ struct Barra {
     altura_fonte: i32,
     minuto: u16,
     cursor: Cursor,
+    /// Os ícones de perto do relógio, do último desenho.
+    bandeja: Vec<Miudo>,
 }
 
 /// O cursor em cima dos ícones: em qual, se está apertado, e quanto cada um já acendeu (0 a 1).
@@ -469,7 +476,7 @@ impl Cursor {
     /// acesa para a próxima vez.
     fn refazer(&mut self, n: usize, sobre: Option<usize>) {
         self.apertado &= sobre.is_some();
-        self.sobre = sobre.filter(|i| *i < n || *i == CARTAO);
+        self.sobre = sobre.filter(|i| *i < n || *i >= PRIMEIRO);
         self.luz = (0..n).map(|i| self.alvo(i)).collect();
     }
 }
@@ -502,6 +509,7 @@ impl Barra {
             altura_fonte: 0,
             minuto: u16::MAX,
             cursor: Cursor::default(),
+            bandeja: Vec::new(),
         }
     }
 
@@ -536,6 +544,12 @@ impl Barra {
             v.esconder();
         }
         let _ = KillTimer(self.hwnd, RELOGIO_DA_PREVIA);
+        let _ = KillTimer(self.hwnd, RELOGIO_DA_DICA);
+        if self.principal {
+            crate::bandeja::lugares(Vec::new());
+            bandeja_barra::passou(None, (0, 0));
+            crate::avisos_vidro::largar_dica();
+        }
         let _ = ShowWindow(self.hwnd, SW_HIDE);
     }
 
@@ -550,14 +564,58 @@ impl Barra {
         // Antes da primeira volta a barra ainda não sabe o tamanho que tem.
         if self.faixa.bottom > self.faixa.top {
             let cartao = self.cartao();
+            self.bandeja = if self.principal { bandeja_barra::a_mostrar() } else { Vec::new() };
             let (r, jogos, n) = (self.faixa, quantos_jogos(&self.itens), self.itens.len());
-            self.reservas = self.vidro.as_mut().unwrap().reservas(jogos, n, r.right - r.left, r.bottom - r.top, cartao.as_ref());
+            self.reservas = self.vidro.as_mut().unwrap().reservas(jogos, n, r.right - r.left, r.bottom - r.top, cartao.as_ref(), self.bandeja.len());
             // O cartão saiu com o foco nele: ele vai para o primeiro app.
             if self.foco == CARTAO && self.reservas.cartao == 0 {
                 self.foco = primeiro_app(&self.itens);
             }
+            // O programa do ícone em foco fechou.
+            if self.foco >= PRIMEIRO && self.foco < RELOGIO && self.foco - PRIMEIRO >= self.bandeja.len() {
+                self.foco = primeiro_app(&self.itens);
+            }
             let cena = self.cena(cartao);
             self.vidro.as_mut().unwrap().mostrar(cena);
+            if self.principal {
+                crate::bandeja::lugares((0..self.bandeja.len()).filter_map(|i| Some((self.bandeja[i].id, self.lugar_do_miudo(i)?))).collect());
+            }
+        }
+    }
+
+    /// Onde está este ícone de perto do relógio, na tela.
+    fn lugar_do_miudo(&self, i: usize) -> Option<RECT> {
+        let (r, f) = (self.vidro.as_ref()?.lugar_do_miudo(i)?, self.faixa);
+        Some(RECT { left: r.left + f.left, top: r.top + f.top, right: r.right + f.left, bottom: r.bottom + f.top })
+    }
+
+    /// Os lugares do foco depois do último ícone da fila.
+    fn depois_dos_apps(&self) -> Vec<usize> {
+        let relogio = self.vidro.is_some() && crate::avisos_de_fora::ligadas();
+        (0..self.bandeja.len()).map(|i| PRIMEIRO + i).chain(relogio.then_some(RELOGIO)).collect()
+    }
+
+    /// O nome do ícone `i` (de perto do relógio), em cima dele.
+    fn dizer_dica(&self, i: usize, pelo_controle: bool) {
+        let miudo = i.checked_sub(PRIMEIRO).and_then(|i| Some((self.bandeja.get(i)?.id, self.lugar_do_miudo(i)?)));
+        match miudo.and_then(|(id, r)| Some((bandeja_barra::dica(id, pelo_controle)?, r))) {
+            Some((texto, r)) => crate::avisos_vidro::dica(&texto, (r.left + r.right) / 2, &self.ancora()),
+            None => crate::avisos_vidro::largar_dica(),
+        }
+    }
+
+    /// Onde e com que cara abre o que nasce da hora.
+    fn ancora(&self) -> Ancora {
+        let r = self.faixa;
+        Ancora {
+            barra: self.hwnd.0 as usize,
+            tela: self.tela,
+            tudo: crate::monitors::rect_of_id(self.tela).unwrap_or(r),
+            faixa: r,
+            botao: r.right - (r.bottom - r.top),
+            cores: cores_do_vidro(crate::temas::no_xbox()),
+            fechado: self.fechado,
+            volta: if self.focada { self.anterior.0 as usize } else { self.frente },
         }
     }
 
@@ -626,6 +684,8 @@ impl Barra {
             cartao,
             reservas: self.reservas,
             hora: format!("{:02}:{:02}", t / 60, t % 60),
+            novas: crate::avisos_de_fora::novas() > 0,
+            bandeja: self.bandeja.clone(),
             uso: MEDIDOR.with(|m| m.borrow().uso()),
             dicas: self.dicas().into_iter().map(|(botao, cor, rotulo)| Dica { botao, rotulo, cor: tinta(cor), anel: xbox }).collect(),
         }
@@ -644,6 +704,10 @@ impl Barra {
             vec![("B", vermelho, "Desfazer"), ("A", verde, "Pronto"), ("X", azul, "Dividir"), ("+", cinza, "Encaixar"), ("=", cinza, "Arranjo")]
         } else if self.foco == CARTAO {
             vec![("B", vermelho, "Voltar"), ("A", verde, "Perfil")]
+        } else if self.foco == RELOGIO {
+            vec![("B", vermelho, "Voltar"), ("A", verde, "Avisos")]
+        } else if self.foco >= PRIMEIRO {
+            vec![("B", vermelho, "Voltar"), ("X", azul, "Menu"), ("A", verde, "Abrir")]
         } else {
             let abrir = match self.itens.get(self.foco).filter(|i| i.janelas.is_empty()).and_then(|i| i.jogo.as_ref()) {
                 Some(j) if j.guardado => "Retomar",
@@ -697,6 +761,7 @@ impl Barra {
         if !self.focada {
             return;
         }
+        self.dizer_dica(self.foco, true);
         match self.previa_de(self.foco).filter(|_| self.arrumando.is_none()) {
             Some(p) => crate::barra_previa::mostrar(p),
             None => crate::barra_previa::fechar(),
@@ -1135,7 +1200,7 @@ pub fn atualizar(console: HMONITOR, passiva: bool, outras: bool) {
                     continue;
                 }
                 let mut mudou = outro_perfil && b.principal || era_principal != b.principal || eram_varias != b.varias_telas;
-                if !focada && !e_barra(frente.0 as usize) && !crate::iniciar::e_ele(frente.0 as usize) && !crate::telas_painel::e_ele(frente.0 as usize) && !crate::arquivos::e_ele(frente.0 as usize) && !crate::tarefas_painel::e_ele(frente.0 as usize) && !crate::arranjo_completar::e_ela(frente.0 as usize) && b.frente != frente.0 as usize {
+                if !focada && !e_barra(frente.0 as usize) && !crate::iniciar::e_ele(frente.0 as usize) && !crate::telas_painel::e_ele(frente.0 as usize) && !crate::arquivos::e_ele(frente.0 as usize) && !crate::tarefas_painel::e_ele(frente.0 as usize) && !crate::central_avisos::e_ela(frente.0 as usize) && !crate::arranjo_completar::e_ela(frente.0 as usize) && b.frente != frente.0 as usize {
                     b.frente = frente.0 as usize;
                     mudou = true;
                 }
@@ -1168,7 +1233,7 @@ pub fn atualizar(console: HMONITOR, passiva: bool, outras: bool) {
                     if let Some(i) = b.itens.get(b.foco).and_then(|velho| mesmo_item(velho, &itens)) {
                         b.foco = i;
                     }
-                    if b.foco != CARTAO {
+                    if b.foco < PRIMEIRO {
                         b.foco = b.foco.min(itens.len().saturating_sub(1));
                     }
                     b.itens = itens;
@@ -1505,6 +1570,16 @@ pub fn ancora_dos_arquivos(tela: isize) -> Option<Ancora> {
     ancora_em(tela, |i| i.arquivos)
 }
 
+/// O da central de avisos, que nasce da hora.
+pub fn ancora_dos_avisos(tela: isize) -> Option<Ancora> {
+    BARRAS.with(|b| b.borrow().iter().find(|b| b.tela == tela && b.vidro.is_some()).map(Barra::ancora))
+}
+
+/// A barra da tela do console, à vista: os avisos aparecem em cima dela.
+pub fn ancora_do_console() -> Option<Ancora> {
+    BARRAS.with(|b| b.try_borrow().ok()?.iter().find(|b| b.principal && b.vidro.is_some() && (b.passiva || b.focada)).map(Barra::ancora))
+}
+
 /// O do gerenciador de tarefas.
 pub fn ancora_das_tarefas(tela: isize) -> Option<Ancora> {
     ancora_em(tela, |i| i.tarefas)
@@ -1649,12 +1724,12 @@ pub fn entrada(kind: crate::input::Kind) -> Option<Acao> {
         let n = b.itens.len();
         let acao = match kind {
             Kind::Move(Direction::Left) if n > 0 => {
-                b.foco = vizinho(b.foco, n, b.reservas.cartao > 0, false);
+                b.foco = vizinho(b.foco, n, b.reservas.cartao > 0, &b.depois_dos_apps(), false);
                 b.escolha = None;
                 None
             }
             Kind::Move(Direction::Right) if n > 0 => {
-                b.foco = vizinho(b.foco, n, b.reservas.cartao > 0, true);
+                b.foco = vizinho(b.foco, n, b.reservas.cartao > 0, &b.depois_dos_apps(), true);
                 b.escolha = None;
                 None
             }
@@ -1663,6 +1738,14 @@ pub fn entrada(kind: crate::input::Kind) -> Option<Acao> {
                 None
             }
             Kind::Accept if b.foco == CARTAO => Some(Acao::Perfil),
+            Kind::Accept if b.foco == RELOGIO => Some(Acao::Avisos(b.tela)),
+            Kind::Accept | Kind::Alternate if b.foco >= PRIMEIRO && b.foco < RELOGIO => {
+                let i = b.foco - PRIMEIRO;
+                if let (Some(id), Some(r)) = (b.bandeja.get(i).map(|m| m.id), b.lugar_do_miudo(i)) {
+                    bandeja_barra::controle(id, kind == Kind::Alternate, ((r.left + r.right) / 2, (r.top + r.bottom) / 2));
+                }
+                None
+            }
             Kind::Accept => b.alvo_do_foco().map(Acao::Trazer).or_else(|| b.itens.get(b.foco).and_then(|i| acao_de(i, b.anterior.0 as usize, b.tela))),
             Kind::Alternate => b.alvo_do_foco().map(|h| fechar_ou_forcar(h, Instant::now())),
             Kind::Search => {
@@ -1689,12 +1772,11 @@ pub fn entrada(kind: crate::input::Kind) -> Option<Acao> {
 }
 
 /// O próximo foco para um lado, dando a volta. O cartão, quando há, vem antes do primeiro ícone.
-fn vizinho(foco: usize, n: usize, cartao: bool, direita: bool) -> usize {
-    let c = cartao as usize;
-    let total = n + c;
-    let lugar = if foco == CARTAO { 0 } else { foco + c };
-    let lugar = (lugar + if direita { 1 } else { total - 1 }) % total;
-    if cartao && lugar == 0 { CARTAO } else { lugar - c }
+/// Depois do último vêm os `depois`: os de perto do relógio e a hora.
+fn vizinho(foco: usize, n: usize, cartao: bool, depois: &[usize], direita: bool) -> usize {
+    let ordem: Vec<usize> = cartao.then_some(CARTAO).into_iter().chain(0..n).chain(depois.iter().copied()).collect();
+    let lugar = ordem.iter().position(|o| *o == foco).unwrap_or(0);
+    ordem[(lugar + if direita { 1 } else { ordem.len() - 1 }) % ordem.len()]
 }
 
 /// A janela seguinte (ou a anterior) entre as do ícone, dando a volta.
@@ -1806,6 +1888,14 @@ fn icone_em(b: &Barra, x: i32) -> Option<usize> {
     if b.reservas.no_cartao(x, b.faixa.bottom - b.faixa.top) {
         return Some(CARTAO);
     }
+    if let Some(v) = &b.vidro {
+        if let Some(i) = v.miudo_em(x) {
+            return Some(PRIMEIRO + i);
+        }
+        if crate::avisos_de_fora::ligadas() && v.na_hora(x) {
+            return Some(RELOGIO);
+        }
+    }
     b.posicoes().iter().position(|(px, lado)| x >= *px && x < px + lado)
 }
 
@@ -1869,6 +1959,31 @@ unsafe fn cursor(h: HWND, onde: Option<(i32, i32)>, f: impl FnOnce(&Barra) -> (O
     });
 }
 
+/// O ícone de perto do relógio debaixo deste `x` da barra, e o ponto na tela.
+fn miudo_em(h: HWND, lp: LPARAM) -> Option<(u32, (i32, i32))> {
+    let (x, y) = ((lp.0 & 0xffff) as i16 as i32, (lp.0 >> 16 & 0xffff) as i16 as i32);
+    BARRAS.with(|b| {
+        let b = b.try_borrow().ok()?;
+        let b = b.iter().find(|b| b.hwnd == h)?;
+        let i = b.vidro.as_ref()?.miudo_em(x)?;
+        Some((b.bandeja.get(i)?.id, (b.faixa.left + x, b.faixa.top + y)))
+    })
+}
+
+/// O cursor andou (ou saiu): o dono do ícone debaixo dele fica sabendo, e o nome espera ele parar.
+unsafe fn passou_na_bandeja(h: HWND, lp: Option<LPARAM>) {
+    let em = lp.and_then(|l| miudo_em(h, l));
+    thread_local!(static ERA: Cell<Option<u32>> = const { Cell::new(None) });
+    let id = em.map(|e| e.0);
+    if ERA.replace(id) != id {
+        crate::avisos_vidro::largar_dica();
+        let _ = if id.is_some() { SetTimer(h, RELOGIO_DA_DICA, bandeja_barra::PARADO.as_millis() as u32, None) != 0 } else { KillTimer(h, RELOGIO_DA_DICA).is_ok() };
+    }
+    if em.is_some() || id.is_none() {
+        bandeja_barra::passou(id, em.map_or((0, 0), |e| e.1));
+    }
+}
+
 /// Refaz o desenho da barra desta janela, se ninguém está no meio de mexer nela.
 fn repintar_a(h: HWND, f: impl FnOnce(&mut Barra)) {
     BARRAS.with(|b| {
@@ -1889,6 +2004,20 @@ unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
             atalho_da_frente(h, wp.0);
             LRESULT(0)
         }
+        // Num ícone de perto do relógio, quem decide é o dono dele.
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP if miudo_em(h, lp).is_some() => {
+            let _ = KillTimer(h, RELOGIO_DA_DICA);
+            crate::avisos_vidro::largar_dica();
+            crate::barra_previa::fechar();
+            let onde = ((lp.0 & 0xffff) as i16 as i32, (lp.0 >> 16 & 0xffff) as i16 as i32);
+            cursor(h, Some(onde), |b| (icone_em(b, onde.0), matches!(m, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN)));
+            if let Some((id, onde)) = miudo_em(h, lp) {
+                if bandeja_barra::botao(m, id, onde) {
+                    repintar_a(h, |_| ());
+                }
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
             let (x, y) = ((lp.0 & 0xffff) as i16 as i32, (lp.0 >> 16 & 0xffff) as i16 as i32);
             cursor(h, Some((x, y)), |b| (icone_em(b, x), false));
@@ -1899,6 +2028,7 @@ unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
                 let b = b.iter().find(|b| b.hwnd == h)?;
                 match icone_em(b, x)? {
                     CARTAO => (m == WM_LBUTTONUP).then_some(Acao::Perfil),
+                    RELOGIO => (m == WM_LBUTTONUP).then_some(Acao::Avisos(b.tela)),
                     i => acao_do_mouse(b.itens.get(i)?, b.frente, b.tela, m),
                 }
             });
@@ -1918,6 +2048,7 @@ unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_MOUSEMOVE | WM_LBUTTONDOWN => {
+            passou_na_bandeja(h, Some(lp));
             let (x, y) = ((lp.0 & 0xffff) as i16 as i32, (lp.0 >> 16 & 0xffff) as i16 as i32);
             // O botão que desceu fora da barra (um arrasto que passa por ela) não aperta nada.
             cursor(h, Some((x, y)), |b| {
@@ -1927,6 +2058,7 @@ unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         SAIU_O_CURSOR => {
+            passou_na_bandeja(h, None);
             cursor(h, None, |_| (None, false));
             LRESULT(0)
         }
@@ -1941,6 +2073,16 @@ unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
                     let _ = KillTimer(h, RELOGIO_DO_CURSOR);
                 }
                 let _ = InvalidateRect(h, None, false);
+            });
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == RELOGIO_DA_DICA => {
+            let _ = KillTimer(h, RELOGIO_DA_DICA);
+            BARRAS.with(|b| {
+                let Ok(b) = b.try_borrow() else { return };
+                if let Some((b, i)) = b.iter().find(|b| b.hwnd == h).and_then(|b| Some((b, b.cursor.sobre?))) {
+                    b.dizer_dica(i, false);
+                }
             });
             LRESULT(0)
         }
@@ -2660,7 +2802,8 @@ mod tests {
 
     #[test]
     fn o_controle_da_a_volta_pelo_cartao() {
-        let anda = |cartao, direita| { let (mut f, mut v) = (0, vec![]); for _ in 0..4 { f = vizinho(f, 3, cartao, direita); v.push(f); } v };
+        let anda = |cartao, direita| { let (mut f, mut v) = (0, vec![]); for _ in 0..4 { f = vizinho(f, 3, cartao, &[], direita); v.push(f); } v };
+        assert_eq!((vizinho(2, 3, true, &[PRIMEIRO, RELOGIO], true), vizinho(PRIMEIRO, 3, true, &[PRIMEIRO, RELOGIO], true), vizinho(RELOGIO, 3, true, &[PRIMEIRO, RELOGIO], true), vizinho(0, 3, false, &[PRIMEIRO], false)), (PRIMEIRO, RELOGIO, CARTAO, PRIMEIRO));
         assert_eq!(anda(false, true), [1, 2, 0, 1]);
         assert_eq!(anda(false, false), [2, 1, 0, 2]);
         assert_eq!(anda(true, true), [1, 2, CARTAO, 0]);

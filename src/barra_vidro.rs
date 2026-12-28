@@ -57,6 +57,46 @@ const FOTO: f32 = 30.;
 const BEIRA: f32 = 6.;
 /// O cartão, onde se diz em que ícone o cursor ou o foco está.
 pub const CARTAO: usize = usize::MAX;
+/// E a hora, que abre a central de avisos.
+pub const RELOGIO: usize = usize::MAX - 1;
+/// O lugar de cada ícone de perto do relógio, o desenho dele e a beirada da ilha.
+const MIUDO: f32 = 30.;
+const DESENHO: f32 = 18.;
+const BEIRADA: f32 = 6.;
+
+/// O primeiro deles, onde a barra diz em que ícone o cursor ou o foco está.
+pub const PRIMEIRO: usize = usize::MAX / 2;
+
+/// Os pontos do ícone, com a cor já multiplicada pelo alfa.
+#[derive(PartialEq)]
+pub struct Imagem {
+    pub w: u32,
+    pub h: u32,
+    pub bgra: Vec<u8>,
+}
+
+/// Um lugar na ilha. Sem `id`, o que passa para os seguintes.
+#[derive(Clone, Default)]
+pub struct Miudo {
+    pub id: u32,
+    pub imagem: Option<std::sync::Arc<Imagem>>,
+}
+
+impl PartialEq for Miudo {
+    fn eq(&self, o: &Self) -> bool {
+        self.id == o.id
+            && match (&self.imagem, &o.imagem) {
+                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+impl std::fmt::Debug for Miudo {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "Miudo({})", self.id)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Cores {
@@ -123,6 +163,8 @@ pub struct Reservas {
     pub cartao: i32,
     /// Com o nome e os pontos, e não só a foto.
     pub inteiro: bool,
+    /// A largura da ilha dos ícones de perto do relógio; 0 sem ela.
+    pub bandeja: i32,
 }
 
 impl Reservas {
@@ -155,6 +197,10 @@ pub struct Cena {
     pub cartao: Option<Cartao>,
     pub reservas: Reservas,
     pub hora: String,
+    /// Há aviso que a pessoa ainda não viu: a hora fica da cor do tema.
+    pub novas: bool,
+    /// Os ícones de perto do relógio (`bandeja_barra`).
+    pub bandeja: Vec<Miudo>,
     pub uso: Option<Uso>,
     /// Da direita para a esquerda; as que não cabem saem.
     pub dicas: Vec<Dica>,
@@ -199,7 +245,7 @@ fn repartir(jogos: usize, n: usize, largura: i32, altura: i32, cartao: Option<(f
     let (inteiro, foto) = cartao.unwrap_or_default();
     [(inteiro, true), (inteiro, false), (foto, false), (0., false)]
         .into_iter()
-        .map(|(w, medidores)| Reservas { esquerda: esquerda(w), direita: direita(medidores), cartao: w as i32, inteiro: w > foto })
+        .map(|(w, medidores)| Reservas { esquerda: esquerda(w), direita: direita(medidores), cartao: w as i32, inteiro: w > foto, bandeja: 0 })
         .find(|r| posicoes(jogos, n, largura, altura, *r).first().is_none_or(|p| p.1 >= (APERTADO * k) as i32))
         .unwrap_or_default()
 }
@@ -328,6 +374,9 @@ pub struct Vidro {
     relogio: Option<Letreiro>,
     /// A memória e o processador.
     medidores: Option<[Letreiro; 2]>,
+    bandeja: Option<Letreiro>,
+    /// Onde está cada ícone dela, na janela.
+    miudos: Vec<Rect>,
     /// Os que estão indo embora: de onde tirar, e quando.
     saindo: Vec<(ContainerVisual, Visual, Instant)>,
     sobre: Option<usize>,
@@ -672,6 +721,8 @@ impl Vidro {
                 cartao: None,
                 relogio: None,
                 medidores: None,
+                bandeja: None,
+                miudos: Vec::new(),
                 saindo: Vec::new(),
                 sobre: None,
                 fontes: Fontes::default(),
@@ -714,12 +765,20 @@ impl Vidro {
     }
 
     /// O que as pontas guardam com estes ícones. A hora conta pela mais larga: a barra não anda com o minuto.
-    pub fn reservas(&mut self, jogos: usize, n: usize, tela: i32, altura: i32, cartao: Option<&Cartao>) -> Reservas {
+    pub fn reservas(&mut self, jogos: usize, n: usize, tela: i32, altura: i32, cartao: Option<&Cartao>, miudos: usize) -> Reservas {
         unsafe { self.fontes.acertar(altura) };
         let (f, k) = (&self.fontes, altura as f32 / ALTURA);
         let digito = (0..10).map(|d| largura(f.normal, &d.to_string())).max().unwrap_or(0);
         let hora = (digito * 4 + largura(f.normal, ":")) as f32 + 1. + (18. * k).round() * 2.;
-        repartir(jogos, n, tela, altura, cartao.map(|c| medir_cartao(f, k, c)), hora, medidor_curto(f, k))
+        let ilha = if miudos == 0 { 0. } else { ((MIUDO * miudos as f32 + BEIRADA * 2.) * k).round() };
+        let medir = |mais: f32| repartir(jogos, n, tela, altura, cartao.map(|c| medir_cartao(f, k, c)), hora + mais, medidor_curto(f, k));
+        if ilha > 0. {
+            let r = medir(ilha + (FOLGA * k).round());
+            if r != Reservas::default() {
+                return Reservas { bandeja: ilha as i32, ..r };
+            }
+        }
+        medir(0.)
     }
 
     /// Leva a barra para esta cena, mexendo só no que mudou.
@@ -768,8 +827,12 @@ impl Vidro {
         if andaram || mudou(&|a| a.itens != cena.itens) {
             self.itens(cena, k, &m, do_zero)?;
         }
-        if andaram || mudou(&|a| a.hora != cena.hora || a.dicas != cena.dicas) {
+        if andaram || mudou(&|a| a.hora != cena.hora || a.dicas != cena.dicas || a.novas != cena.novas) {
             self.dizer_hora(cena, k, &m, do_zero)?;
+        }
+        // A ilha dela encosta na do relógio, que cresce com os botões do controle.
+        if andaram || mudou(&|a| a.bandeja != cena.bandeja || a.hora != cena.hora || a.dicas != cena.dicas) {
+            self.dizer_bandeja(cena, k, &m, do_zero)?;
         }
         if andaram || mudou(&|a| a.hora != cena.hora || a.dicas != cena.dicas || a.uso != cena.uso) {
             self.dizer_uso(cena, k, &m, do_zero)?;
@@ -814,7 +877,7 @@ impl Vidro {
             self.luz_do_cursor(&g, area, k)?;
             Ok(g)
         };
-        let (cartao, relogio, memoria, processador, jogos, apps) = (ilha(0.)?, ilha(1.)?, ilha(1.)?, ilha(1.)?, ilha(0.5)?, ilha(0.5)?);
+        let (cartao, relogio, bandeja, memoria, processador, jogos, apps) = (ilha(0.)?, ilha(1.)?, ilha(1.)?, ilha(1.)?, ilha(1.)?, ilha(0.5)?, ilha(0.5)?);
         self.jogos = Some(jogos);
         let letreiro = |vidro: Glass| -> Result<Letreiro> {
             let folha = self.gfx.layer()?;
@@ -823,6 +886,8 @@ impl Vidro {
         };
         (self.cartao, self.relogio) = (Some(letreiro(cartao)?), Some(letreiro(relogio)?));
         self.medidores = Some([letreiro(memoria)?, letreiro(processador)?]);
+        self.bandeja = Some(letreiro(bandeja)?);
+        self.miudos.clear();
         let branco = Color::WHITE;
         let raio = 14. * k;
         let placa = Gota::nova(&self.gfx, area, raio, branco.alpha(0.13), branco.alpha(0.16), 1.)?;
@@ -1032,6 +1097,13 @@ impl Vidro {
     /// O destaque de quem está aí: um ícone ou o cartão.
     fn destaque(&self, i: usize) -> Option<Rect> {
         let k = self.k();
+        if (PRIMEIRO..RELOGIO).contains(&i) {
+            return self.miudos.get(i - PRIMEIRO).map(|r| r.inset((1.5 * k).round(), (4. * k).round()));
+        }
+        if i == RELOGIO {
+            let v = &self.relogio.as_ref()?.vidro;
+            return v.visible().then(|| v.target().rect.inset((3. * k).round(), (3. * k).round()));
+        }
         if i != CARTAO {
             return self.vivos.get(i).map(|v| quadro(v.lugar, k));
         }
@@ -1118,7 +1190,8 @@ impl Vidro {
         let Some(l) = &self.relogio else { return Ok(()) };
         let tela = cena.largura as f32;
         let hora = largura(self.fontes.normal, &cena.hora) as f32 + 1.;
-        let cabe = tela - margem - u(LONGE) - fim - dentro * 2.;
+        let bandeja = if cena.reservas.bandeja > 0 { cena.reservas.bandeja as f32 + u(FOLGA) } else { 0. };
+        let cabe = tela - margem - u(LONGE) - fim - dentro * 2. - bandeja;
         if hora > cabe {
             return l.vidro.hide();
         }
@@ -1133,7 +1206,7 @@ impl Vidro {
             w += mais;
             dicas.push((d, r));
         }
-        let texto = escrever(self.fontes.normal, &cena.hora, hora as i32, alto as i32, cena.cores.texto, false);
+        let texto = escrever(self.fontes.normal, &cena.hora, hora as i32, alto as i32, if cena.novas { cena.cores.acento } else { cena.cores.texto }, false);
         l.folha.paint(w, alto, 1., |p| {
             let mut x = w - hora;
             if let Some(t) = &texto {
@@ -1162,6 +1235,52 @@ impl Vidro {
         l.vidro.move_to(Shape { rect: rect(tela - margem - w - dentro * 2., y, w + dentro * 2., alto), radius: alto / 2. }, mola)
     }
 
+    /// Os ícones de perto do relógio, à esquerda dele.
+    fn dizer_bandeja(&mut self, cena: &Cena, k: f32, m: &Motion, primeira: bool) -> Result<()> {
+        let u = |v: f32| (v * k).round();
+        let (_, y, alto) = Self::vaga(cena, k);
+        self.miudos.clear();
+        let (Some(l), Some(hora)) = (&self.bandeja, &self.relogio) else { return Ok(()) };
+        let w = cena.reservas.bandeja as f32;
+        if w <= 0. || cena.bandeja.is_empty() {
+            return l.vidro.hide();
+        }
+        let fim = if hora.vidro.visible() { hora.vidro.target().rect.x - u(FOLGA) } else { cena.largura as f32 - u(MARGEM) };
+        let (x, cada) = (fim - w, (w - u(BEIRADA) * 2.) / cena.bandeja.len() as f32);
+        let lado = u(DESENHO);
+        let mais = escrever(self.fontes.sinal_maior, "\u{E712}", cada as i32, alto as i32, cena.cores.texto, true);
+        l.folha.paint(w, alto, 1., |p| {
+            for (i, v) in cena.bandeja.iter().enumerate() {
+                let a = rect(u(BEIRADA) + cada * i as f32, 0., cada, alto);
+                match &v.imagem {
+                    Some(g) => p.points_fit((g.w, g.h, &g.bgra), rect((a.cx() - lado / 2.).round(), ((alto - lado) / 2.).round(), lado, lado), 1.),
+                    None => mais.iter().for_each(|b| p.image_at(b, a.x.round(), 0.)),
+                }
+            }
+        })?;
+        self.miudos = (0..cena.bandeja.len()).map(|i| rect(x + u(BEIRADA) + cada * i as f32, y, cada, alto)).collect();
+        l.folha.visual.SetOffset(Vector3 { X: x, Y: y, Z: 0. })?;
+        let mola = m.panel().filter(|_| !primeira && l.vidro.visible());
+        l.vidro.show()?;
+        l.vidro.move_to(Shape { rect: rect(x, y, w, alto), radius: alto / 2. }, mola)
+    }
+
+    /// O ícone de perto do relógio neste `x` da faixa.
+    pub fn miudo_em(&self, x: i32) -> Option<usize> {
+        self.miudos.iter().position(|r| x as f32 >= r.x && (x as f32) < r.right())
+    }
+
+    /// Onde ele está, a partir do canto da faixa.
+    pub fn lugar_do_miudo(&self, i: usize) -> Option<RECT> {
+        let sobra = (SOBRA * self.k()).round();
+        self.miudos.get(i).map(|r| RECT { left: r.x as i32, top: (r.y - sobra) as i32, right: r.right() as i32, bottom: (r.bottom() - sobra) as i32 })
+    }
+
+    /// Este `x` da faixa é da hora? O canto da tela também vale.
+    pub fn na_hora(&self, x: i32) -> bool {
+        self.relogio.as_ref().is_some_and(|l| l.vidro.visible() && x as f32 >= l.vidro.target().rect.x)
+    }
+
     /// A memória e o processador, à esquerda do relógio. Com os botões do controle à vista o
     /// lugar é deles, e com muitos apps os medidores encurtam antes de sair.
     fn dizer_uso(&mut self, cena: &Cena, k: f32, m: &Motion, primeira: bool) -> Result<()> {
@@ -1173,7 +1292,7 @@ impl Vidro {
         let numero = largura(f.normal, "100%") as f32 + 1.;
         let tela = cena.largura as f32;
         // Onde a ilha do relógio começa.
-        let direita = tela - u(MARGEM) - u(18.) * 2. - (largura(f.normal, &cena.hora) as f32 + 1.) - folga;
+        let direita = tela - u(MARGEM) - u(18.) * 2. - (largura(f.normal, &cena.hora) as f32 + 1.) - folga - if cena.reservas.bandeja > 0 { cena.reservas.bandeja as f32 + folga } else { 0. };
         let uso = cena.uso.as_ref().filter(|_| cena.dicas.is_empty());
         let curto = medidor_curto(f, k);
         let em_uso = uso.map_or(0., |u| largura(f.pequena, &u.total).max(largura(f.pequena, &u.usada)) as f32 + 1.);
@@ -1295,7 +1414,12 @@ impl Vidro {
         let (m, k) = (movimento(), self.k());
         let (Some(apps), Some(jogos), Some(cartao), Some(lugar), false) = (&self.apps, &self.jogos, &self.cartao, self.destaque(i), m.reduced) else { return Ok(()) };
         let ilha = match self.vivos.get(i) {
-            None => &cartao.vidro,
+            None if i == CARTAO => &cartao.vidro,
+            None => match (&self.relogio, &self.bandeja) {
+                (Some(r), _) if i == RELOGIO => &r.vidro,
+                (_, Some(b)) => &b.vidro,
+                _ => return Ok(()),
+            },
             Some(v) => {
                 scale(&v.foto.visual, None, 0.8, m.feedback(), Duration::ZERO)?;
                 if v.item.jogo { jogos } else { apps }

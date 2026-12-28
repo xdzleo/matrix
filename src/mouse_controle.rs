@@ -733,6 +733,9 @@ unsafe fn pode_agir_porque() -> (Option<bool>, &'static str) {
     if crate::telas_painel::e_ele(frente.0 as usize) {
         return (None, "painel das telas na frente");
     }
+    if crate::central_avisos::e_ela(frente.0 as usize) {
+        return (None, "central de avisos na frente");
+    }
     if crate::tarefas_painel::e_ele(frente.0 as usize) {
         return (None, "gerenciador de tarefas na frente");
     }

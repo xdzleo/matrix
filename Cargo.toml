@@ -235,6 +235,9 @@ features = [
   "Win32_System_Variant",
   # As notificações do Windows (mensagem e chamada do WhatsApp) e o clique nos botões delas.
   "UI_Notifications",
+  # Os avisos dos outros programas (`avisos_de_fora`) e o nome de quem avisou.
+  "UI_Notifications_Management",
+  "ApplicationModel",
   "Data_Xml_Dom",
   "Foundation",
 ]

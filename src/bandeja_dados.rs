@@ -126,13 +126,7 @@ pub fn ler_onde(b: &[u8]) -> Option<Onde> {
     Some(Onde { o_que: u32_em(b, 4)?, janela: alca(u32_em(b, 16)?), uid: u32_em(b, 20)?, guid: guid_em(b, 24)? })
 }
 
-/// Os pontos do ícone, com a cor já multiplicada pelo alfa.
-#[derive(PartialEq)]
-pub struct Imagem {
-    pub w: u32,
-    pub h: u32,
-    pub bgra: Vec<u8>,
-}
+pub use crate::barra_vidro::Imagem;
 
 #[derive(Clone)]
 pub struct Icone {

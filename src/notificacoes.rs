@@ -15,7 +15,7 @@ use windows::Data::Xml::Dom::XmlDocument;
 use windows::Foundation::TypedEventHandler;
 use windows::UI::Notifications::{ToastActivatedEventArgs, ToastNotification, ToastNotificationManager, ToastNotifier};
 
-const AUMID: &str = "Vitrine.Console";
+pub const AUMID: &str = "Vitrine.Console";
 
 /// Um aviso de jogo: o fim (ou a falha) de um download, de uma extração, de uma instalação.
 #[derive(Clone, Debug, PartialEq, Eq)]

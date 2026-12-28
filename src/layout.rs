@@ -2059,6 +2059,9 @@ pub struct UiState {
     pub nascer_aqui: bool,
     /// Win+E abre os arquivos do Matrix no lugar do Explorer. Desligado de fábrica.
     pub arquivos_win_e: bool,
+    /// Os ícones de perto do relógio e os avisos dos outros programas (ver `bandeja` e `avisos_de_fora`).
+    pub icones_relogio: bool,
+    pub avisos_de_fora: bool,
     /// Os arquivos do PC na busca do menu Iniciar (ver `indice_arquivos`).
     pub achar_arquivos: bool,
     /// A zona morta do mouse do controle, em %.
@@ -2295,6 +2298,8 @@ impl Default for UiState {
             arranjos: true,
             nascer_aqui: true,
             arquivos_win_e: false,
+            icones_relogio: false,
+            avisos_de_fora: false,
             achar_arquivos: true,
             zona_morta: 0,
             teclado_opacidade: crate::teclado_flutuante::OPACIDADE_DE_FABRICA,
