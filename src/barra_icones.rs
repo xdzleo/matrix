@@ -106,6 +106,7 @@ pub fn pedir(chave: &str, lados: &[i32]) {
                 crate::iniciar::chegou_icone();
                 crate::tarefas_painel::chegou_icone();
                 crate::troca_vidro::chegou_icone();
+                crate::central_avisos::chegou_icone();
             }
         });
         Mutex::new(tx)

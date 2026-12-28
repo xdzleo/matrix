@@ -34,6 +34,7 @@ mod registro;
 mod janela_nova;
 mod arranjo;
 mod arranjo_completar;
+mod central_avisos;
 mod telas_painel;
 mod arquivos;
 mod arquivos_acoes;
@@ -70,6 +71,11 @@ mod loja_api;
 mod prioridade_rede;
 mod reserva_disco;
 mod instalado_onde;
+mod avisos_de_fora;
+mod avisos_vidro;
+mod bandeja;
+mod bandeja_barra;
+mod bandeja_dados;
 mod barra_tarefas;
 mod foco_trava;
 mod saida_da_pessoa;
@@ -645,6 +651,8 @@ fn save_prefs(ui: &layout::UiState) {
         alt_tab: ui.alt_tab,
         copiados: ui.copiados,
         executar: ui.executar,
+        icones_relogio: ui.icones_relogio,
+        avisos_de_fora: ui.avisos_de_fora,
         achar_arquivos: ui.achar_arquivos,
         zona_morta: ui.zona_morta,
         teclado_opacidade: ui.teclado_opacidade,
@@ -2559,6 +2567,11 @@ fn main() -> windows::core::Result<()> {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(abrir_comum::ARG)) {
         std::process::exit(abrir_comum::processo(&std::env::args_os().skip(2).collect::<Vec<_>>()));
     }
+    // As notificações dos outros programas, lidas à parte: ver `avisos_de_fora`.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(avisos_de_fora::ARG)) {
+        avisos_de_fora::processo();
+        return Ok(());
+    }
     if let Some(link) = std::env::args().skip_while(|a| a != "--nxm").nth(1) {
         nexus::recolher_link(&link);
         return Ok(());
@@ -4048,6 +4061,8 @@ unsafe fn run() -> windows::core::Result<()> {
     ui.alt_tab = preferences.alt_tab;
     ui.copiados = preferences.copiados;
     ui.executar = preferences.executar;
+    ui.icones_relogio = preferences.icones_relogio;
+    ui.avisos_de_fora = preferences.avisos_de_fora;
     ui.achar_arquivos = preferences.achar_arquivos;
     ui.zona_morta = preferences.zona_morta;
     ui.teclado_opacidade = preferences.teclado_opacidade;
@@ -5370,7 +5385,7 @@ unsafe fn run() -> windows::core::Result<()> {
     // Uma barra de tarefas que uma versão antiga deixou escondida (a Vitrine caiu com um jogo
     // cobrindo a TV) volta agora, se estiver numa tela de verdade; e ao fechar, a guarda solta
     // todas como o Explorer as queria.
-    struct Barras; impl Drop for Barras { fn drop(&mut self) { area::encerrar(); mouse_controle::encerrar(); iniciar::destruir(); telas_painel::destruir(); arquivos::destruir(); tarefas_painel::destruir(); rapido::destruir(); calendario::destruir(); programas_painel::destruir(); teclas::destruir(); modo_jogo::encerrar(); barra_console::destruir(); vizinho_smooth::devolver_tudo(); barra_tarefas::soltar_tudo(); guarda_tv::restaurar_barras(); } }
+    struct Barras; impl Drop for Barras { fn drop(&mut self) { area::encerrar(); mouse_controle::encerrar(); iniciar::destruir(); telas_painel::destruir(); arquivos::destruir(); tarefas_painel::destruir(); rapido::destruir(); calendario::destruir(); programas_painel::destruir(); teclas::destruir(); avisos_de_fora::destruir(); central_avisos::destruir(); avisos_vidro::destruir(); bandeja::destruir(); modo_jogo::encerrar(); barra_console::destruir(); vizinho_smooth::devolver_tudo(); barra_tarefas::soltar_tudo(); guarda_tv::restaurar_barras(); } }
     guarda_tv::restaurar_barras();
     let _barras = Barras;
     if !background_test && !console_test { modo_jogo::recuperar(); }
@@ -5555,6 +5570,13 @@ unsafe fn run() -> windows::core::Result<()> {
                         programas_painel::desinstalar(*p);
                     }
                 }
+                barra_console::Acao::Avisos(tela)=>{
+                    barra_previa::fechar();
+                    if let Some(ancora)=barra_console::ancora_dos_avisos(tela) {
+                        barra_console::soltar(false);
+                        central_avisos::abrir(ancora);
+                    }
+                }
                 barra_console::Acao::TrocarModo{tela,modo}=>{
                     if active_game.is_some() {
                         telas_painel::dizer("Feche o jogo antes de trocar o modo da tela");
@@ -5716,6 +5738,8 @@ unsafe fn run() -> windows::core::Result<()> {
             calendario::vigiar();
             if !background_test && !console_test { area::manter(ui.area_de_trabalho); }
             programas_painel::vigiar();
+            central_avisos::vigiar();
+            bandeja::ligar(ui.icones_relogio && ui.esconder_barra && !background_test && !console_test, ui.avisos_de_fora);
             // Com a opção desligada ou sem jogo, é uma comparação e mais nada.
             modo_jogo::acertar((ui.modo_jogo && active_game.is_some() && !background_test && !console_test).then(|| {
                 let (pid, janela) = game_window.as_ref().map_or((0, 0), |g| (g.pid, g.hwnd as usize));
@@ -7571,6 +7595,11 @@ unsafe fn run() -> windows::core::Result<()> {
          * o que só é lido ao desenhar espera a pessoa voltar. Fora da frente, o cartão sai na
          * janela das conquistas, por cima do jogo: a notificação do Windows não aparece em
          * quem a desligou, e vai só para a central. */
+        // Os dos outros programas: em vidro na barra (`avisos_vidro`) ou, com o Matrix na frente, no cartão dele.
+        for (titulo, texto) in avisos_de_fora::volta(ui.avisos_de_fora && ui.esconder_barra && !background_test && !console_test, active_game.is_some(), na_frente) {
+            ui.social.banner = Some((titulo, texto, Instant::now()));
+            dirty = true;
+        }
         for aviso in notificacoes::dos_jogos() {
             if shot.is_some() { continue; }
             ps5_guia::avisar(&mut ui, ps5_icones::BAIXAR, &aviso.titulo, &aviso.texto);
@@ -8372,6 +8401,12 @@ unsafe fn run() -> windows::core::Result<()> {
                 dirty=true;
                 continue;
             }
+            /* E A CENTRAL DE AVISOS. */
+            if central_avisos::aberta() && !matches!(event.kind,input::Kind::Guide|input::Kind::GuideHold|input::Kind::ControllerChanged(_)) {
+                barra_acoes.extend(central_avisos::entrada(event.kind));
+                dirty=true;
+                continue;
+            }
             /* A BARRA DO CONSOLE EM FOCO fica com os botões (o Xbox/PS continua daqui). */
             if barra_console::focada() && !matches!(event.kind,input::Kind::Guide|input::Kind::GuideHold|input::Kind::ControllerChanged(_)) {
                 if let Some(acao)=barra_console::entrada(event.kind) { barra_acoes.push(acao); }
@@ -8847,6 +8882,10 @@ unsafe fn run() -> windows::core::Result<()> {
             dirty=true;
         } else if (pending.guide || pending.guide_hold) && copiados_vidro::aberto() {
             copiados_vidro::fechar();
+            if !pending.guide_hold {pending.guide=false;pending.guide_at=None;}
+            dirty=true;
+        } else if (pending.guide || pending.guide_hold) && central_avisos::aberta() {
+            central_avisos::fechar();
             if !pending.guide_hold {pending.guide=false;pending.guide_at=None;}
             dirty=true;
         } else if (pending.guide || pending.guide_hold) && barra_console::focada() {
@@ -11331,6 +11370,14 @@ unsafe fn run() -> windows::core::Result<()> {
                     }
                     /* TELA CHEIA SEMPRE. Desligar tira as marcas de escala que a
                      * Vitrine pôs; as resoluções corrigidas ficam (há a cópia .vitrine.bak). */
+                    (layout::SettingsSection::Tela, row) if row > settings_screen::screen_choices(&ui).len() + 14 => {
+                        ui.avisos_de_fora = !ui.avisos_de_fora;
+                        save_prefs(&ui);
+                    }
+                    (layout::SettingsSection::Tela, row) if row > settings_screen::screen_choices(&ui).len() + 13 => {
+                        ui.icones_relogio = !ui.icones_relogio;
+                        save_prefs(&ui);
+                    }
                     (layout::SettingsSection::Tela, row) if row > settings_screen::screen_choices(&ui).len() + 12 => {
                         ui.executar = !ui.executar;
                         save_prefs(&ui);

@@ -2266,4 +2266,4 @@ unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
 
 #[cfg(test)]
 #[path = "arquivos_testes.rs"]
-mod testes;
+pub(crate) mod testes;

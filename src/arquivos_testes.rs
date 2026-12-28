@@ -66,7 +66,7 @@ fn as_medidas_servem_em_toda_tela() {
 
 /* ---------------- na área separada ---------------- */
 
-fn bombear(ms: u64) {
+pub(crate) fn bombear(ms: u64) {
     let ate = Instant::now() + Duration::from_millis(ms);
     while Instant::now() < ate {
         passar();
@@ -98,7 +98,7 @@ fn ate(f: impl Fn(&Janela) -> bool) -> Duration {
 fn pronta(j: &Janela) -> bool {
     j.a.chegou && !j.a.lendo && j.a.leitura.is_none()
 }
-fn ancora(w: i32, h: i32, altura: i32) -> Ancora {
+pub(crate) fn ancora(w: i32, h: i32, altura: i32) -> Ancora {
     let k = altura;
     Ancora {
         barra: 0,
@@ -128,7 +128,7 @@ fn abrir_em(p: &Path, a: Ancora, fundo: Option<windows::UI::Composition::Composi
     }
     com(|j| j.painel.entrar((500., 500.)));
 }
-fn separada() {
+pub(crate) fn separada() {
     assert!(std::env::var_os("MATRIX_AREA_SEPARADA").is_some(), "rode por scripts/area-separada.py");
     crate::covers::init_com();
 }
@@ -495,7 +495,7 @@ fn resumo(nome: &str, mut v: Vec<f64>) {
     v.sort_by(f64::total_cmp);
     eprintln!("{nome:<58} mediana {:>8.2}  pior {:>8.2}  ({} vezes)", v[v.len() / 2], v[v.len() - 1], v.len());
 }
-fn privada() -> f64 {
+pub(crate) fn privada() -> f64 {
     use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
     let mut c = PROCESS_MEMORY_COUNTERS_EX::default();
     let n = std::mem::size_of_val(&c) as u32;
@@ -967,7 +967,7 @@ fn medir_a_memoria() {
 }
 
 /// O que o compositor do Windows mostra deste desenho.
-fn fotografar(v: &windows::UI::Composition::Visual, w: u32, h: u32) -> Vec<u8> {
+pub(crate) fn fotografar(v: &windows::UI::Composition::Visual, w: u32, h: u32) -> Vec<u8> {
     use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem};
     use windows::Graphics::DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat};
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
