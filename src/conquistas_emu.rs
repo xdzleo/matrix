@@ -82,6 +82,15 @@ pub(crate) fn dev_hdd0(dir: &Path) -> PathBuf {
     }
 }
 
+/// Onde eles nascem e mudam, para o Windows avisar.
+pub fn lugar(system: System, dir: &Path) -> crate::vigia_arquivos::Lugar {
+    let (pasta, nomes): (PathBuf, &'static [&'static str]) = match system {
+        System::Ps3 => (dev_hdd0(dir).join("home"), &["tropusr.dat"]),
+        _ => (raiz_xenia(dir).join("content"), &["*.gpd"]),
+    };
+    crate::vigia_arquivos::Lugar { pasta, fundo: true, grava: true, nomes }
+}
+
 /// Os arquivos de conquista de todos os jogos deste emulador.
 pub fn arquivos(system: System, dir: &Path) -> Vec<PathBuf> {
     match system {

@@ -159,7 +159,8 @@ fn atraso_do_aviso() {
     let (mut ms, mut errados) = (Vec::new(), 0);
     let alca = crate::wake::handle().unwrap();
     for n in 1..=reps {
-        std::thread::sleep(Duration::from_millis(100 + u64::from(n) * 377 % 700));
+        // Espalhadas por um ciclo inteiro do relógio de antes (1,5 s; 2 s no Switch), sem favorecer nenhum lado.
+        std::thread::sleep(Duration::from_millis(100 + u64::from(n) * 1237 % if formato == "switch" { 2000 } else { 1500 }));
         let quando = Instant::now();
         match formato {
             "log" => {

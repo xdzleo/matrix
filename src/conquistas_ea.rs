@@ -313,6 +313,12 @@ impl Vigia {
         Some(Self { exe: exe.to_path_buf(), ponto, nomes, arquivo, preso: None, vistos: HashSet::new() })
     }
 
+    /// O número fica na memória do jogo, e ninguém avisa: olha-se. Com o jogo ouvido é uma leitura de
+    /// 128 bytes, dez por segundo; antes dele, a procura do processo, que é cara, fica espaçada.
+    pub fn de_novo_em(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(if self.preso.is_some() { 100 } else { 1500 })
+    }
+
     /// Uma olhada: as que o jogo pediu vão para o arquivo. Devolve as que já eram da pessoa
     /// antes, para não virarem aviso.
     ///
