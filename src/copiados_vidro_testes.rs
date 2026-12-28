@@ -59,6 +59,7 @@ fn a_lista_de_verdade() {
         clica(Onde::Tudo);
         assert_eq!(estado().2, 2, "os fixados ficam");
         assert!(com(|p| p.lista.iter().any(|c| c.id == imagem.0)).unwrap());
+        bombear(1200);
         eprintln!("aberto e parado: {:.3} ms de processador por segundo", parado(3000));
         clica(Onde::Item(1));
         assert!(!aberto(), "escolher fecha");

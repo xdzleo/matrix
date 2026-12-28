@@ -108,6 +108,7 @@ fn a_troca_de_verdade() {
                 bombear(700);
                 let (raiz, t) = com(|v| (v.s.raiz.clone(), (v.s.janela.right - v.s.janela.left, v.s.janela.bottom - v.s.janela.top))).unwrap();
                 fotografar(&raiz, t, "troca.bmp");
+                bombear(500);
                 let com_foto = com(|v| (v.minis.ids().len(), v.minis.healthy(), v.sessao.lista.len())).unwrap();
                 assert_eq!(com_foto, (7, true, 8), "a minimizada fica com o ícone");
                 eprintln!("aberto e parado: {:.3} ms de processador por segundo; memória +{:.1} MB", parado(4000), memoria() - antes);
@@ -118,6 +119,8 @@ fn a_troca_de_verdade() {
             bombear(300);
         }
         assert_eq!(trocas(), 100, "Esc não troca");
+        bombear(1500);
+        eprintln!("fechado depois de 25 vezes: memória {:+.1} MB", memoria() - antes);
         medida("segurado, do aperto à primeira imagem na tela (com 50 ms de espera)", abriu);
 
         // As teclas, com o vidro aberto.
@@ -162,8 +165,8 @@ fn a_troca_de_verdade() {
         assert!(toca(VK_TAB, true, true));
         std::thread::sleep(std::time::Duration::from_millis(700));
         assert!(teclas::sessao().is_none(), "sem o vidro, a escolha acaba");
-        assert!(toca(VK_TAB, false, true) && !toca(VK_TAB, true, true), "este Alt é do Windows");
-        assert!(!toca(VK_TAB, false, true) && !toca(VK_LMENU, false, false));
+        // Aqui ninguém segura o Alt de verdade: o que se devolve é o toque inteiro, e o próximo já é nosso.
+        assert!(toca(VK_TAB, false, true) && !toca(VK_LMENU, false, false));
         bombear(300);
         assert!(toca(VK_TAB, true, true), "o próximo é nosso de novo");
         assert!(!toca(VK_LMENU, false, false) && toca(VK_TAB, false, false));

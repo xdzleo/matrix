@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use windows::core::w;
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::{ScreenToClient, DT_LEFT, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK};
+use windows::Win32::Graphics::Gdi::{ScreenToClient, DT_EDITCONTROL, DT_LEFT, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -308,7 +308,7 @@ impl Painel {
                     p.image_at(&b, tudo.x.round(), tudo.y.round());
                 }
             } else {
-                letra_assim(p, s.fontes.normal, "Nada guardado ainda.\nO que você copiar aparece aqui, até o Matrix fechar.", rect(20. * k, (TITULO + 12.) * k, w - 40. * k, 80. * k), fraco, DT_LEFT | DT_WORDBREAK);
+                letra_assim(p, s.fontes.normal, "Nada guardado ainda.\nO que você copiar aparece aqui, até o Matrix fechar.", rect(20. * k, (TITULO + 12.) * k, w - 40. * k, 80. * k), fraco, DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL);
             }
             for i in self.a_vista() {
                 let (c, l) = (&self.lista[i], linha(w, i - self.topo, k));
@@ -326,7 +326,7 @@ impl Painel {
                         letra(p, s.fontes.pequena, &c.mostra.detalhe, rect(tx, l.y, fim - tx, l.h), fraco);
                     }
                     None => {
-                        letra_assim(p, s.fontes.normal, &c.mostra.texto, rect(x, l.y + 8. * k, fim - x, 40. * k), texto, DT_LEFT | DT_WORDBREAK);
+                        letra_assim(p, s.fontes.normal, &c.mostra.texto, rect(x, l.y + 8. * k, fim - x, 40. * k), texto, DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL);
                         letra(p, s.fontes.pequena, &c.mostra.detalhe, rect(x, l.y + 49. * k, fim - x, 18. * k), fraco);
                     }
                 }

@@ -59,7 +59,7 @@ fn a_repetida_sobe_e_a_fixada_nao_sai() {
 
 #[test]
 fn o_resumo_de_um_texto() {
-    assert_eq!(resumo(&utf16("  um\r\n\r\n\tdois   três ")), ("um dois três".into(), "22 letras".into()));
+    assert_eq!(resumo(&utf16("  um\r\n\r\n\tdois   três ")), ("um dois três".into(), "21 letras".into()));
     assert_eq!(resumo(&utf16(" \n ")).0, "(só espaços)");
     assert_eq!(resumo(&utf16("a")).1, "1 letra");
     let (s, d) = resumo(&utf16(&"palavra ".repeat(20_000)));
@@ -165,12 +165,15 @@ fn a_area_de_verdade() {
         let foto = dib(3840, 2160);
         let vazio = memoria();
         let mut v = Vec::new();
+        let mut v_id = 0;
         for n in 0..8u8 {
             let mut f = foto.clone();
             f[60] = n;
             copiar(&[(DIB, f)]);
             let t = Instant::now();
-            bombear_ate("guardar a imagem", || lista().len() == n as usize + 1);
+            let de = v_id;
+            bombear_ate("guardar a imagem", || lista().first().is_some_and(|c| c.id != de));
+            v_id = lista()[0].id;
             v.push(t.elapsed().as_secs_f64() * 1e3);
         }
         medida("imagem 4K, até estar guardada (com 40 ms de espera)", v);
@@ -178,7 +181,7 @@ fn a_area_de_verdade() {
         let pesos: Vec<usize> = lista().iter().map(|c| c.peso).collect();
         copiar(&[(TEXTO, utf16("fim"))]);
         bombear_ate("o fim", || topo("fim"));
-        eprintln!("8 imagens 4K ({} MB cruas): {:.1} MB guardados; memória {:+.1} MB", 8 * 3840 * 2160 * 4 >> 20, pesos.iter().sum::<usize>() as f64 / 1048576., memoria() - vazio);
+        eprintln!("{} imagens 4K guardadas, de 8 ({} MB cruas): {:.1} MB; memória {:+.1} MB", pesos.len(), pesos.len() * 3840 * 2160 * 4 >> 20, pesos.iter().sum::<usize>() as f64 / 1048576., memoria() - vazio);
         assert!(pesos.iter().sum::<usize>() <= PESO);
 
         // Desligado, não ouve e não guarda nada.
