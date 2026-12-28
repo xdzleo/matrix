@@ -742,6 +742,12 @@ impl Vidro {
         self.fundo = Some(b);
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn raiz(&self) -> Visual {
+        self._alvo.Root().unwrap()
+    }
+
     /// Põe a janela sobre a faixa. `aparecer`: ela estava escondida, e sobe da borda.
     pub fn lugar(&self, faixa: RECT, aparecer: bool) {
         let k = (faixa.bottom - faixa.top) as f32 / ALTURA;

@@ -263,9 +263,20 @@ struct Cartao {
     saindo: bool,
 }
 
+#[cfg(test)]
+thread_local!(pub static ANCORA: RefCell<Option<Ancora>> = const { RefCell::new(None) });
+
+fn ancora() -> Option<Ancora> {
+    #[cfg(test)]
+    if let Some(a) = ANCORA.with(|a| a.borrow().clone()) {
+        return Some(a);
+    }
+    crate::barra_console::ancora_do_console()
+}
+
 /// Um aviso chegou. Sem a barra à vista não há de onde ele nascer, e ele fica só na lista.
 pub fn cartao(a: DeFora) {
-    let cabe = crate::barra_console::ancora_do_console().is_some() && ESPERAM.with(|e| e.borrow().len()) < FILA;
+    let cabe = ancora().is_some() && ESPERAM.with(|e| e.borrow().len()) < FILA;
     if !cabe {
         return avisos_de_fora::acabou(&a);
     }
@@ -279,7 +290,7 @@ fn proximo() {
         return;
     }
     let Some(a) = ESPERAM.with(|e| e.borrow_mut().pop_front()) else { return };
-    let montado = crate::barra_console::ancora_do_console().ok_or(Error::from(E_FAIL)).and_then(|n| unsafe { montar(a.clone(), n) });
+    let montado = ancora().ok_or(Error::from(E_FAIL)).and_then(|n| unsafe { montar(a.clone(), n) });
     match montado {
         Ok(c) => {
             CARTAO.with(|v| *v.borrow_mut() = Some(c));

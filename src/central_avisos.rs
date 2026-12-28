@@ -109,13 +109,27 @@ pub fn abrir(ancora: Ancora) -> bool {
         fechar();
         return true;
     }
+    let Some(h) = mostrar(ancora) else { return false };
+    unsafe {
+        if !SetForegroundWindow(h).as_bool() || GetForegroundWindow() != h {
+            crate::barra_console::tomar_frente(h);
+        }
+    }
+    fora::vistos();
+    fora::reler();
+    crate::barra_console::repintar_todas();
+    true
+}
+
+/// Monta e mostra, sem pedir a frente.
+fn mostrar(ancora: Ancora) -> Option<HWND> {
     encerrar();
     crate::avisos_vidro::largar_cartoes();
     let p = match unsafe { Central::nova(ancora, fora::todos()) } {
         Ok(p) => p,
         Err(e) => {
             eprintln!("avisos: a central não montou ({e})");
-            return false;
+            return None;
         }
     };
     let h = p.hwnd;
@@ -125,14 +139,8 @@ pub fn abrir(ancora: Ancora) -> bool {
     unsafe {
         let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
         com(Central::entrar);
-        if !SetForegroundWindow(h).as_bool() || GetForegroundWindow() != h {
-            crate::barra_console::tomar_frente(h);
-        }
     }
-    fora::vistos();
-    fora::reler();
-    crate::barra_console::repintar_todas();
-    true
+    Some(h)
 }
 
 /// Fecha e devolve a frente a quem estava com ela.
