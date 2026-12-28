@@ -295,17 +295,17 @@ pub(crate) mod tests {
         let p = d.gravar("mede.iso", &imagem(&[SEM_AVISO]));
         let mediana = |nome: &str, mut v: Vec<f64>| { v.sort_by(f64::total_cmp); println!("{nome}: mediana {:.1} ms, pior {:.1} ms ({} rodadas)", v[v.len() / 2], v[v.len() - 1], v.len()); };
         let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
-        let (mut m, mut s) = (Vec::new(), Vec::new());
-        for _ in 0..10 {
-            let t = Instant::now(); let r = montar_antigo(&p).unwrap(); lista(&r.0); m.push(ms(t));
-            let t = Instant::now(); desmontar_antigo(&p); s.push(ms(t));
+        // Alternados, para a carga do PC pesar igual nos dois. Poucas voltas do antigo: são segundos cada.
+        let (mut am, mut asa, mut m, mut s) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..5 {
+            let t = Instant::now(); let r = montar_antigo(&p).unwrap(); lista(&r.0); am.push(ms(t));
+            let t = Instant::now(); desmontar_antigo(&p); asa.push(ms(t));
+            for _ in 0..5 {
+                let t = Instant::now(); let r = montar(&p).unwrap(); lista(r.raiz()); m.push(ms(t));
+                let t = Instant::now(); drop(r); s.push(ms(t));
+            }
         }
-        mediana("PowerShell, montar", m); mediana("PowerShell, desmontar", s);
-        let (mut m, mut s) = (Vec::new(), Vec::new());
-        for _ in 0..50 {
-            let t = Instant::now(); let r = montar(&p).unwrap(); lista(r.raiz()); m.push(ms(t));
-            let t = Instant::now(); drop(r); s.push(ms(t));
-        }
+        mediana("PowerShell, montar", am); mediana("PowerShell, desmontar", asa);
         mediana("direto, montar", m); mediana("direto, desmontar", s);
     }
 }
