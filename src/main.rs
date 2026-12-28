@@ -207,6 +207,8 @@ mod loja_windows;
 #[cfg(test)]
 mod scroll_regression_tests;
 #[cfg(test)]
+mod conquistas_medida;
+#[cfg(test)]
 mod fuzz_texto;
 #[cfg(test)]
 mod macaco_controle;
