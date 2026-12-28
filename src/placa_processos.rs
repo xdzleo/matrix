@@ -9,8 +9,6 @@ use windows::Win32::System::Threading::PROCESS_QUERY_INFORMATION;
 
 struct Placa {
     luid: LUID,
-    /// O lugar dela no PC (barramento, aparelho, função).
-    onde: Option<(u32, u32, u32)>,
     motores: u32,
     /// Os pedaços de memória que são da placa, e não emprestados da RAM.
     dela: Vec<u32>,
@@ -54,30 +52,40 @@ unsafe fn perguntar(tipo: D3DKMT_QUERYSTATISTICS_TYPE, luid: LUID, h: HANDLE, qu
     D3DKMTQueryStatistics(&q).is_ok().then_some(q.QueryResult)
 }
 
-/// Onde a placa está encaixada. As que são só programa não dizem.
-unsafe fn encaixe(h: u32) -> Option<(u32, u32, u32)> {
-    let mut e = D3DKMT_ADAPTERADDRESS::default();
-    let mut q = D3DKMT_QUERYADAPTERINFO { hAdapter: h, Type: KMTQAITYPE_ADAPTERADDRESS, pPrivateDriverData: &mut e as *mut _ as *mut _, PrivateDriverDataSize: std::mem::size_of_val(&e) as u32 };
-    D3DKMTQueryAdapterInfo(&mut q).is_ok().then_some((e.BusNumber, e.DeviceNumber, e.FunctionNumber))
+unsafe fn dizer<T: Default>(h: u32, o_que: KMTQUERYADAPTERINFOTYPE) -> Option<T> {
+    let mut e = T::default();
+    let mut q = D3DKMT_QUERYADAPTERINFO { hAdapter: h, Type: o_que, pPrivateDriverData: &mut e as *mut _ as *mut _, PrivateDriverDataSize: std::mem::size_of::<T>() as u32 };
+    D3DKMTQueryAdapterInfo(&mut q).is_ok().then_some(e)
 }
 
-/// A MESMA PLACA PODE VIR DUAS VEZES, com nomes diferentes (um monitor virtual faz isso) e a conta inteira em
-/// cada uma: somadas, um programa parecia usar o dobro da memória. Vale a primeira de cada encaixe.
+/// Quem é a placa: se está mesmo encaixada no PC, e a identificação dela (fabricante, modelo, montadora, revisão).
+type Identidade = (bool, [u32; 7]);
+
+/// UM MONITOR VIRTUAL APARECE COMO OUTRA PLACA, igual à de verdade que o desenha e com a conta inteira dela
+/// repetida: somadas, um programa parecia usar o dobro da memória. Ela não tem encaixe. Duas placas iguais têm um
+/// encaixe cada, e contam as duas.
+fn e_repetida(esta: &Identidade, todas: &[Identidade]) -> bool {
+    !esta.0 && todas.iter().any(|o| o.0 && o.1 == esta.1)
+}
+
 unsafe fn achar_placas() -> Vec<Placa> {
     let mut lista = [D3DKMT_ADAPTERINFO::default(); 16];
     let mut e = D3DKMT_ENUMADAPTERS2 { NumAdapters: lista.len() as u32, pAdapters: lista.as_mut_ptr() };
     if D3DKMTEnumAdapters2(&mut e).is_err() {
         return Vec::new();
     }
-    let mut v: Vec<Placa> = Vec::new();
-    for a in &lista[..(e.NumAdapters as usize).min(lista.len())] {
-        if let Some(r) = perguntar(D3DKMT_QUERYSTATISTICS_ADAPTER, a.AdapterLuid, HANDLE::default(), 0) {
+    let lista = &lista[..(e.NumAdapters as usize).min(lista.len())];
+    let quem = |a: &D3DKMT_ADAPTERINFO| {
+        let encaixe: Option<[u32; 3]> = dizer(a.hAdapter, KMTQAITYPE_ADAPTERADDRESS);
+        (encaixe.is_some_and(|e| e[0] != u32::MAX), dizer(a.hAdapter, KMTQAITYPE_PHYSICALADAPTERDEVICEIDS).unwrap_or_default())
+    };
+    let todas: Vec<Identidade> = lista.iter().map(quem).collect();
+    let mut v = Vec::new();
+    for (a, q) in lista.iter().zip(&todas) {
+        if let Some(r) = perguntar(D3DKMT_QUERYSTATISTICS_ADAPTER, a.AdapterLuid, HANDLE::default(), 0).filter(|_| !e_repetida(q, &todas)) {
             let i = r.AdapterInformation;
             let da_placa = |s: &u32| perguntar(D3DKMT_QUERYSTATISTICS_SEGMENT, a.AdapterLuid, HANDLE::default(), *s).is_some_and(|r| r.SegmentInformation.Aperture == 0);
-            let onde = encaixe(a.hAdapter);
-            if onde.is_none() || !v.iter().any(|p| p.onde == onde) {
-                v.push(Placa { luid: a.AdapterLuid, onde, motores: i.NodeCount, dela: (0..i.NbSegments).filter(da_placa).collect() });
-            }
+            v.push(Placa { luid: a.AdapterLuid, motores: i.NodeCount, dela: (0..i.NbSegments).filter(da_placa).collect() });
         }
         let _ = D3DKMTCloseAdapter(&D3DKMT_CLOSEADAPTER { hAdapter: a.hAdapter });
     }
@@ -132,5 +140,18 @@ impl Placas {
             self.clientes.retain(|q, c| c.as_ref().map_or(vivos.contains(q), |c| c.visto == volta));
             r
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn so_a_placa_de_mentira_sai_da_conta() {
+        let ids = |m| [0, 0x10de, m, 0, 0, 0, 1];
+        let todas = [(false, ids(5090)), (true, ids(610)), (true, ids(5090)), (false, ids(7)), (true, ids(5090))];
+        let ficam: Vec<usize> = (0..todas.len()).filter(|i| !e_repetida(&todas[*i], &todas)).collect();
+        assert_eq!(ficam, [1, 2, 3, 4]);
     }
 }

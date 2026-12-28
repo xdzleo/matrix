@@ -208,7 +208,7 @@ fn os_que_nao_podem_atrasar() {
         "steam.exe", "steamwebhelper.exe", "EpicGamesLauncher.exe", "Discord.exe", "ms-teams.exe", "obs64.exe", "parsecd.exe", "sunshine.exe", "lowlat.exe",
         "RTSS.exe", "NVIDIA Overlay.exe", "nvcontainer.exe", "RadeonSoftware.exe", "AMDRSServ.exe", "DS4Windows.exe", "lghub.exe", "iCUE.exe", "RgbStudio.exe",
         "AquaComputerServiceHelper.exe", "MsMpEng.exe", "rustc.exe", "cl.exe", "link.exe", "python.exe", "node.exe", "qbittorrent.exe", "setup.exe",
-        "go.exe", "vlc.exe", "Session.exe", "WhatsApp.Root.exe", "msiexec.exe", "MSIAfterburner.exe", "tailscale-ipn.exe",
+        "go.exe", "vlc.exe", "Session.exe", "WhatsApp.Root.exe", "msiexec.exe", "MSIAfterburner.exe", "tailscale-ipn.exe", "TimerRes.exe", "TabTip.exe",
     ] {
         assert!(de_fora(n), "{n}");
     }
@@ -243,7 +243,9 @@ fn o_gastador_de_mentira_entra_e_volta() {
     let vazio = HashSet::new();
     let mut c = caderno(&f);
     for _ in 0..3 {
-        let procs = l.ler();
+        let mut procs = l.ler();
+        // Quem roda os testes costuma ser um terminal, e o que um terminal abre fica de fora.
+        procs.iter_mut().filter(|p| p.quem == f.quem()).for_each(|p| p.pai = 0);
         let (disco, gastam) = r.anotar(&procs);
         let eu = procs.iter().find(|p| p.quem.pid == std::process::id()).unwrap().quem;
         let podem = escolher(&Cena { procs: &procs, eu, jogo: &jogo, frente: 0, som: &vazio, a_vista: &vazio, disco: &disco });

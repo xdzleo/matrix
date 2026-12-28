@@ -101,14 +101,18 @@ fn medida(nome: &str, mut v: Vec<f64>) {
     eprintln!("{nome}: mediana {:.2} ms, pior {:.2} ({} vezes)", v[v.len() / 2], v[v.len() - 1], v.len());
 }
 
-/// O processador que este processo gastou, em ms.
+/// Milissegundos de processador do teste até aqui, contados em ciclos: o relógio dos processos anda de 15,6 em
+/// 15,6 ms, grosso demais para dizer quanto custa ficar parado.
 fn gasto() -> f64 {
-    unsafe {
-        let mut t = [FILETIME::default(); 4];
-        let [a, b, c, d] = &mut t;
-        windows::Win32::System::Threading::GetProcessTimes(windows::Win32::System::Threading::GetCurrentProcess(), a, b, c, d).unwrap();
-        (crate::processos_nt::tempo(t[2]) + crate::processos_nt::tempo(t[3])) as f64 / 1e4
-    }
+    static POR_MS: std::sync::LazyLock<f64> = std::sync::LazyLock::new(|| unsafe {
+        let (c, t) = (std::arch::x86_64::_rdtsc(), Instant::now());
+        std::thread::sleep(Duration::from_millis(200));
+        (std::arch::x86_64::_rdtsc() - c) as f64 / (t.elapsed().as_secs_f64() * 1e3)
+    });
+    let por_ms = *POR_MS;
+    let mut c = 0;
+    unsafe { windows::Win32::System::WindowsProgramming::QueryProcessCycleTime(windows::Win32::System::Threading::GetCurrentProcess(), &mut c).unwrap() };
+    c as f64 / por_ms
 }
 
 /// O vidro inteiro num arquivo, tirado do compositor: nada passa pela tela.
@@ -204,6 +208,15 @@ fn o_painel_de_verdade() {
             SendMessageW(HWND(a.barra as *mut _), m, WPARAM(0), no_botao);
         }
         assert_eq!(barra::cliques(), [barra::Acao::Tarefas(id)]);
+
+        // A régua: o mesmo laço, com a barra na tela e o painel nunca aberto.
+        bombear(1500);
+        let parado = || {
+            let (g, t) = (gasto(), Instant::now());
+            bombear(10_000);
+            (gasto() - g) / t.elapsed().as_secs_f64()
+        };
+        eprintln!("antes de abrir: {:.2} ms de processador por segundo", parado());
 
         let t = Instant::now();
         assert!(super::abrir(ancora()));
@@ -318,10 +331,7 @@ fn o_painel_de_verdade() {
         assert!(!aberto());
         bombear(1500);
         assert!(!IsWindow(h).as_bool() && com(|_| ()).is_none(), "a janela e o painel se foram");
-        let (g, t) = (gasto(), Instant::now());
-        bombear(10_000);
-        let s = t.elapsed().as_secs_f64();
-        eprintln!("fechado por {s:.1} s: {:.2} ms de processador por segundo", (gasto() - g) / s);
+        eprintln!("fechado: {:.2} ms de processador por segundo", parado());
 
         // Abrir e fechar várias vezes, e perder a frente.
         medida("abrir de novo", (0..20).map(|i| { let t = Instant::now(); assert!(super::abrir(ancora())); let v = t.elapsed().as_secs_f64() * 1e3; bombear(if i % 2 == 0 { 30 } else { 400 }); super::fechar(); bombear(if i % 3 == 0 { 20 } else { 400 }); v }).collect());

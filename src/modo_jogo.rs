@@ -53,6 +53,8 @@ const FORA: &[&str] = &[
     "lghub", "logi", "lcore", "corsair", "icue", "steelseries", "hyperx", "ngenuity", "armoury", "asus", "aura", "rog", "roglive", "msicenter", "msi.", "dragon", "gigabyte", "rgbs", "rgbf",
     "openrgb", "signalrgb", "nzxt", "cam", "lian", "l-connect", "aqua", "fancontrol", "fanctrl", "argus", "wooting", "roccat", "elgato", "streamdeck", "touch", "wacom", "tablet",
     "autohotkey", "xmouse", "powertoys", "smooth",
+    // Quem o dono pôs para cuidar do próprio PC enquanto joga.
+    "timerres", "settimerres", "islc", "intelligent standby", "processlasso", "processgovernor", "bitsum", "throttlestop", "cpumetrics", "tabtip",
     // Antivírus e rede.
     "msmpeng", "avast", "avg", "avp", "kasper", "bdagent", "bdserv", "bdredline", "bitdefender", "mbam", "malwarebytes", "norton", "mcafee", "ekrn", "egui", "eset", "sophos",
     "tailscale", "zerotier", "wireguard", "openvpn", "nordvpn", "protonvpn", "expressvpn", "mullvad", "radmin", "hamachi", "cloudflare", "warp",
