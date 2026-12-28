@@ -286,6 +286,8 @@ pub fn reler(pronto: fn()) {
         }
         LENDO.store(false, Release);
         pronto();
+        // O clique num deles não procura mais nada (ver `abrir_direto`).
+        crate::abrir_direto::preparar(retrato().apps.iter().filter(|a| a.id != ARQUIVOS).map(|a| format!(r"shell:AppsFolder\{}", a.id)));
     });
     if feito.is_err() {
         LENDO.store(false, Release);

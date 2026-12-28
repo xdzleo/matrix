@@ -129,6 +129,7 @@ mod download_cli;
 mod torrent;
 mod dstorage;
 mod launch;
+mod abrir_direto;
 mod game_session;
 mod process_exit;
 mod console_guard;
@@ -5377,7 +5378,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     alternar::garantir(alternar::Esperado::App{exe,nome:atalho.file_stem().map(|n|n.to_string_lossy().into_owned()).unwrap_or_default()},hwnd);
                     // Quem abre é o Explorer, e ele demora a responder: o laço não espera.
                     foco_trava::liberar();
-                    let _=std::thread::Builder::new().name("matrix-abrir".into()).spawn(move||launch::abrir_sem_admin(&atalho.to_string_lossy()));
+                    let _=std::thread::Builder::new().name("matrix-abrir".into()).spawn(move||launch::abrir_na_tela(&atalho.to_string_lossy(),tela));
                 }
                 barra_console::Acao::Fechar(alvo)=>alternar::fechar(alvo),
                 barra_console::Acao::Forcar(alvo)=>alternar::forcar(alvo),
@@ -5438,7 +5439,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     encaixe::nascer_em(exe.clone(),tela,barra_console::pelo_controle()&&!$dividida);
                     alternar::garantir(alternar::Esperado::App{exe,nome},hwnd);
                     foco_trava::liberar();
-                    let _=std::thread::Builder::new().name("matrix-abrir".into()).spawn(move||launch::abrir_arquivo(&caminho));
+                    let _=std::thread::Builder::new().name("matrix-abrir".into()).spawn(move||launch::abrir_arquivo(&caminho,tela));
                 }
                 barra_console::Acao::InstalarArquivo{titulo,setup}=>{
                     if background_test||console_test{eprintln!("instalar, SÓ TESTE");}
@@ -5472,7 +5473,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     encaixe::nascer_em(exe.clone(),tela,barra_console::pelo_controle()&&!$dividida);
                     alternar::garantir(alternar::Esperado::App{exe,nome},hwnd);
                     foco_trava::liberar();
-                    let _=std::thread::Builder::new().name("matrix-abrir".into()).spawn(move||launch::abrir_sem_admin(&format!(r"shell:AppsFolder\{id}")));
+                    let _=std::thread::Builder::new().name("matrix-abrir".into()).spawn(move||launch::abrir_na_tela(&format!(r"shell:AppsFolder\{id}"),tela));
                 }
                 barra_console::Acao::Bloquear=>if background_test||console_test{eprintln!("bloquear, SÓ TESTE");}else{bloqueio::chamar::bloquear();}
                 barra_console::Acao::Energia(acao)=>{
@@ -9135,7 +9136,7 @@ unsafe fn run() -> windows::core::Result<()> {
                         encaixe::nascer_em(app.exe(),monitors::of_window(hwnd).0 as isize,!dividida);
                         mouse_controle::abrindo();
                         alternar::garantir(alternar::Esperado::App{exe:app.exe(),nome:app.nome.clone()},hwnd);
-                        launch::abrir_sem_admin(&app.endereco());
+                        launch::abrir_na_tela(&app.endereco(),monitors::of_window(hwnd).0 as isize);
                         ui.status=format!("Abrindo {}",app.nome);
                     }
                 }

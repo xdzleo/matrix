@@ -177,6 +177,7 @@ fn fixados(de_novo: bool) -> Arc<Vec<Fixado>> {
     }
     let f = Arc::new(crate::barra_console::ler_fixados());
     *FIXADOS.lock().unwrap_or_else(|e| e.into_inner()) = Some(f.clone());
+    crate::abrir_direto::preparar(f.iter().map(|f| f.atalho.to_string_lossy().into_owned()));
     f
 }
 

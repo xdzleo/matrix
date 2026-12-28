@@ -138,10 +138,13 @@ pub fn hand_to_system(uri: &str) {
 
 /// Abre um arquivo ou atalho como a pessoa abriria pela área de trabalho: sem herdar o
 /// administrador da Vitrine (ver `abrir_pela_area_de_trabalho`). Os fixados da barra do console.
-pub fn abrir_sem_admin(caminho: &str) {
+pub fn abrir_sem_admin(caminho: &str) { abrir_na_tela(caminho, 0) }
+
+/// O mesmo, na tela de quem pediu. Direto sempre que dá (ver `abrir_direto`); o resto, pelo Explorer.
+pub fn abrir_na_tela(caminho: &str, tela: isize) {
     if crate::area_da_pessoa::barrado(caminho) { return; }
     crate::foco_trava::liberar();
-    if crate::update_store::elevated() && abrir_pela_area_de_trabalho(caminho, "") {
+    if crate::update_store::elevated() && (crate::abrir_direto::abrir(caminho, tela) || abrir_pela_area_de_trabalho(caminho, "")) {
         return;
     }
     unsafe {
@@ -151,7 +154,7 @@ pub fn abrir_sem_admin(caminho: &str) {
 
 /// Um arquivo escolhido na janela dos arquivos: com o programa dele, sem o administrador, e a pasta dele
 /// como a de trabalho, porque há programa que procura as peças ali.
-pub fn abrir_arquivo(caminho: &std::path::Path) {
+pub fn abrir_arquivo(caminho: &std::path::Path, tela: isize) {
     let texto = caminho.to_string_lossy().into_owned();
     if crate::area_da_pessoa::barrado(&texto) { return; }
     // Quase nenhum programa entende um caminho de mais de 260 letras: vai o nome curto, se o disco o tiver.
@@ -159,7 +162,7 @@ pub fn abrir_arquivo(caminho: &std::path::Path) {
     let texto = curto.unwrap_or(texto);
     let pasta = std::path::Path::new(&texto).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
     crate::foco_trava::liberar();
-    if crate::update_store::elevated() && abrir_pela_area_de_trabalho_em(&texto, "", &pasta) {
+    if crate::update_store::elevated() && (crate::abrir_direto::abrir(&texto, tela) || abrir_pela_area_de_trabalho_em(&texto, "", &pasta)) {
         return;
     }
     unsafe {
@@ -195,7 +198,7 @@ pub fn e_endereco(uri: &str) -> bool {
  * de trabalho → o navegador de topo → a vista → o `IShellDispatch2` dela. É a
  * técnica que a própria Microsoft descreve (Raymond Chen, "How can I launch an
  * unelevated process from my elevated process"). */
-fn abrir_pela_area_de_trabalho(uri: &str, parametros: &str) -> bool {
+pub(crate) fn abrir_pela_area_de_trabalho(uri: &str, parametros: &str) -> bool {
     abrir_pela_area_de_trabalho_em(uri, parametros, "")
 }
 fn abrir_pela_area_de_trabalho_em(uri: &str, parametros: &str, pasta_de_trabalho: &str) -> bool {

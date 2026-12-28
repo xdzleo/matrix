@@ -130,42 +130,23 @@ fn linha_de_comando(exe: &Path, args: &[std::ffi::OsString]) -> Vec<u16> {
     out
 }
 
-/// Abre um programa com os direitos comuns da pessoa, e não os de administrador daqui: o
-/// Ryujinx se recusa a rodar elevado, e um emulador que lê arquivos baixados não precisa
-/// disso. `None`: não houve como (sem a área de trabalho da pessoa, por exemplo).
-pub fn abrir_comum(exe: &Path, args: &[std::ffi::OsString], pasta: &Path) -> Option<windows::Win32::Foundation::HANDLE> {
-    use windows::core::{w, HSTRING, PWSTR};
-    use windows::Win32::{Foundation::*, Security::*, System::Diagnostics::ToolHelp::*, System::Threading::*};
-    use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, GetShellWindow, GetWindowThreadProcessId};
-    struct Fecha(HANDLE);
-    impl Drop for Fecha {
-        fn drop(&mut self) {
-            unsafe { let _ = CloseHandle(self.0); }
-        }
+pub struct Fecha(pub windows::Win32::Foundation::HANDLE);
+impl Drop for Fecha {
+    fn drop(&mut self) {
+        unsafe { let _ = windows::Win32::Foundation::CloseHandle(self.0); }
     }
+}
+
+/// Os direitos comuns da pessoa, copiados de um programa dela que já os tem.
+pub fn token_comum() -> Option<Fecha> {
+    use windows::Win32::{Foundation::*, Security::*, System::Diagnostics::ToolHelp::*, System::Threading::*};
+    use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
     unsafe {
         let mut eu = HANDLE::default();
         OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut eu).ok()?;
         let eu = Fecha(eu);
         let sessao: u32 = do_token(eu.0, TokenSessionId)?;
-        // O Explorer da pessoa; no modo console ele pode não estar aberto, e o `sihost` está.
-        let mut pids = Vec::new();
-        let mut pid = 0;
-        GetWindowThreadProcessId(GetShellWindow(), Some(&mut pid));
-        pids.push(pid);
-        if let Ok(foto) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).map(Fecha) {
-            let mut p = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-            let mut mais = Process32FirstW(foto.0, &mut p).is_ok();
-            while mais {
-                let fim = p.szExeFile.iter().position(|c| *c == 0).unwrap_or(p.szExeFile.len());
-                let nome = String::from_utf16_lossy(&p.szExeFile[..fim]).to_lowercase();
-                if matches!(nome.as_str(), "explorer.exe" | "sihost.exe") {
-                    pids.push(p.th32ProcessID);
-                }
-                mais = Process32NextW(foto.0, &mut p).is_ok();
-            }
-        }
-        let token = pids.into_iter().filter(|p| *p != 0).find_map(|pid| {
+        let de = |pid: u32| {
             let processo = Fecha(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?);
             let mut t = HANDLE::default();
             OpenProcessToken(processo.0, TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY, &mut t).ok()?;
@@ -179,7 +160,39 @@ pub fn abrir_comum(exe: &Path, args: &[std::ffi::OsString], pasta: &Path) -> Opt
             let mut copia = HANDLE::default();
             DuplicateTokenEx(t.0, TOKEN_ALL_ACCESS, None, SecurityImpersonation, TokenPrimary, &mut copia).ok()?;
             Some(Fecha(copia))
-        })?;
+        };
+        // O Explorer da pessoa, pela janela dele: sem percorrer os processos todos.
+        let mut pid = 0;
+        GetWindowThreadProcessId(GetShellWindow(), Some(&mut pid));
+        if let Some(t) = Some(pid).filter(|p| *p != 0).and_then(de) {
+            return Some(t);
+        }
+        // No modo console ele pode não estar aberto, e o `sihost` está.
+        let foto = Fecha(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?);
+        let mut p = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut mais = Process32FirstW(foto.0, &mut p).is_ok();
+        while mais {
+            let fim = p.szExeFile.iter().position(|c| *c == 0).unwrap_or(p.szExeFile.len());
+            let nome = String::from_utf16_lossy(&p.szExeFile[..fim]).to_lowercase();
+            if matches!(nome.as_str(), "explorer.exe" | "sihost.exe") {
+                if let Some(t) = de(p.th32ProcessID) {
+                    return Some(t);
+                }
+            }
+            mais = Process32NextW(foto.0, &mut p).is_ok();
+        }
+        None
+    }
+}
+
+/// Abre um programa com os direitos comuns da pessoa, e não os de administrador daqui: o
+/// Ryujinx se recusa a rodar elevado, e um emulador que lê arquivos baixados não precisa
+/// disso. `None`: não houve como (sem a área de trabalho da pessoa, por exemplo).
+pub fn abrir_comum(exe: &Path, args: &[std::ffi::OsString], pasta: &Path) -> Option<windows::Win32::Foundation::HANDLE> {
+    use windows::core::{w, HSTRING, PWSTR};
+    use windows::Win32::{Foundation::*, System::Threading::*, UI::WindowsAndMessaging::AllowSetForegroundWindow};
+    unsafe {
+        let token = token_comum()?;
         let mut linha = linha_de_comando(exe, args);
         let mut area: Vec<u16> = w!("winsta0\\default").as_wide().iter().copied().chain([0]).collect();
         let inicio = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, lpDesktop: PWSTR(area.as_mut_ptr()), ..Default::default() };
