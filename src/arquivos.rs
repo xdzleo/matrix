@@ -31,6 +31,8 @@ const SAIU: u32 = 0x02A3;
 const CHEGOU: u32 = WM_APP + 0x61;
 /// Um ícone ficou pronto.
 const CHEGOU_ICONE: u32 = WM_APP + 0x62;
+/// O compositor mostrou uma pintura; `wp` diz qual.
+const MOSTRADA: u32 = WM_APP + 0x63;
 const RELOGIO_DO_FIM: usize = 0x5681;
 /// A pasta mudou: hora de ler de novo.
 const RELOGIO_DE_RELER: usize = 0x5682;
@@ -38,6 +40,15 @@ const RELOGIO_DE_RELER: usize = 0x5682;
 const RELOGIO_DA_ESPERA: usize = 0x5683;
 /// Vários ícones chegam juntos: um desenho para todos.
 const RELOGIO_DOS_ICONES: usize = 0x5684;
+/// Parada por este tempo, a janela devolve o que o pincel guardou.
+const RELOGIO_DO_DESCANSO: usize = 0x5685;
+const DESCANSO_MS: u32 = 250;
+/// Há uma pintura devida, e o aviso da anterior ainda não veio.
+const RELOGIO_DA_PINTURA: usize = 0x5686;
+/// Sem o aviso do compositor por este tempo (a tela apagada não avisa), pinta-se assim mesmo.
+const ESPERA_DA_PINTURA: Duration = Duration::from_millis(50);
+/// E com o processador tomado por um jogo, a lista não fica parada mais do que isto.
+const PACIENCIA: Duration = Duration::from_millis(150);
 const FOLGA_DA_FRENTE: Duration = Duration::from_millis(900);
 const ESPERA_MS: u32 = 180;
 const DUPLO: Duration = Duration::from_millis(500);
@@ -151,6 +162,11 @@ struct Janela {
     pergunta: Option<PathBuf>,
     volta: usize,
     aberto_em: Instant,
+    pintou_em: Instant,
+    /// Quantas vezes se pintou, e até qual delas o compositor já mostrou.
+    pinturas: u32,
+    mostradas: u32,
+    falta_pintar: bool,
 }
 
 thread_local! {
@@ -339,8 +355,26 @@ fn encerrar() {
         CHEGARAM.lock().unwrap_or_else(|e| e.into_inner()).clear();
         unsafe {
             let _ = DestroyWindow(h);
+            // O compositor só solta as folhas daqui a um instante, e a memória delas só pode voltar depois.
+            SetTimer(None, 0, DESCANSO_MS, Some(devolver));
         }
     }
+}
+
+/// Fechada, a janela devolve ao Windows o que ele guardava por causa dela.
+unsafe extern "system" fn devolver(_: HWND, _: u32, relogio: usize, _: u32) {
+    let _ = KillTimer(None, relogio);
+    if aberto() || JANELA.with(|j| j.try_borrow().map_or(true, |j| j.is_some())) {
+        return;
+    }
+    if let Some(g) = crate::barra_vidro::compositor() {
+        g.trim();
+    }
+    // As listas e os ícones já foram soltos, mas o Windows segura o espaço vazio para o próximo pedido.
+    // Este é o pedido oficial para devolvê-lo: versão 1, sem opções, em todas as pilhas de memória.
+    use windows::Win32::System::Memory::{HeapOptimizeResources, HeapSetInformation};
+    let info = [1u32, 0];
+    let _ = HeapSetInformation(None, HeapOptimizeResources, Some(info.as_ptr().cast()), std::mem::size_of_val(&info));
 }
 
 /// Algumas vezes por segundo: a frente foi para outro lugar sem a janela ser avisada?
@@ -522,7 +556,7 @@ impl Janela {
                 avisar(CHEGOU_ICONE);
             }
         });
-        Ok(Janela { hwnd, painel, medidas, lugar, m, a: Aberta::default(), busca: String::new(), lugares: Vec::new(), lateral_subiu: 0., icones, foco: None, sobre: None, apertou: None, clicou_em: None, ponto: None, controle, recado: String::new(), pergunta: None, volta: ancora.volta, ancora, aberto_em: Instant::now() })
+        Ok(Janela { hwnd, painel, medidas, lugar, m, a: Aberta::default(), busca: String::new(), lugares: Vec::new(), lateral_subiu: 0., icones, foco: None, sobre: None, apertou: None, clicou_em: None, ponto: None, controle, recado: String::new(), pergunta: None, volta: ancora.volta, ancora, aberto_em: Instant::now(), pintou_em: Instant::now(), pinturas: 0, mostradas: 0, falta_pintar: false })
     }
 
     fn aba(&mut self) -> &mut Aba {
@@ -1029,7 +1063,8 @@ impl Janela {
 
     /* ---- o que se vê ---- */
 
-    fn linha(&self, i: u32, pedidos: &mut [Vec<icones::Pedido>; 2]) -> Linha {
+    /// `n`: o lugar na lista; `i`: qual dos lidos.
+    fn linha(&self, n: usize, i: u32, pedidos: &mut [Vec<icones::Pedido>; 2]) -> Linha {
         let i = i as usize;
         let (d, t) = (&self.a.dados, self.a.dados.itens[i]);
         let ext = if t.pasta() { String::new() } else { extensao(d, i) };
@@ -1037,15 +1072,21 @@ impl Janela {
         let lado = self.medidas.icone();
         // De um arquivo na nuvem, só o ícone da extensão: abri-lo o baixaria.
         let p = icones::do_item(&caminho, t.pasta(), if t.na_nuvem() { "" } else { &ext }, lado);
-        let mut icone = self.icones.pegar(&p.chave);
-        pedidos[0].push(p);
-        if !t.pasta() && !t.na_nuvem() && icones::tem_miniatura(&ext) {
-            let m = icones::da_miniatura(&caminho, t.data, lado);
-            icone = self.icones.pegar(&m.chave).or(icone);
-            pedidos[1].push(m);
-        }
+        let mini = (!t.pasta() && !t.na_nuvem() && icones::tem_miniatura(&ext)).then(|| icones::da_miniatura(&caminho, t.data, lado));
+        let numero = |p: &icones::Pedido| {
+            use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+            BuildHasherDefault::<DefaultHasher>::default().hash_one(&p.chave).max(1)
+        };
         let tam = if t.pasta() { crate::arquivos_indice::tamanho_da_pasta(&caminho) } else { Some(t.tamanho) };
-        Linha { nome: d.nome(i), tipo: tipo(&ext, t.pasta(), t.ligacao()), data: data(t.data), tamanho: tam.map_or(String::new(), tamanho), fraco: t.oculto(), ligacao: t.ligacao(), icone: Imagem(icone) }
+        let mut l = Linha { nome: d.nome(i), tipo: tipo(&ext, t.pasta(), t.ligacao()), data: data(t.data), tamanho: tam.map_or(String::new(), tamanho), fraco: t.oculto(), ligacao: t.ligacao(), icone: Imagem { chave: numero(mini.as_ref().unwrap_or(&p)), ..Default::default() } };
+        if self.painel.pintada(self.pasta_na_tela(), &self.medidas, n, &l) {
+            return l;
+        }
+        let pronto = |p: &icones::Pedido| self.icones.pegar(&p.chave).map(|b| Imagem { chave: numero(p), pontos: Some(b), vem: false });
+        l.icone = mini.as_ref().and_then(pronto).or_else(|| pronto(&p)).unwrap_or_else(|| Imagem { vem: self.icones.vem(&p.chave), ..Default::default() });
+        pedidos[0].push(p);
+        pedidos[1].extend(mini);
+        l
     }
 
     fn lateral(&self) -> Vec<Lateral> {
@@ -1126,7 +1167,7 @@ impl Janela {
         let c = self.medidas.colunas;
         let com_sobra = vista.start.saturating_sub(c)..(vista.end + c).min(n);
         let mut pedidos: [Vec<icones::Pedido>; 2] = Default::default();
-        let linhas: Vec<(usize, Linha)> = com_sobra.map(|i| (i, self.linha(self.a.vistos[i], &mut pedidos))).collect();
+        let linhas: Vec<(usize, Linha)> = com_sobra.map(|i| (i, self.linha(i, self.a.vistos[i], &mut pedidos))).collect();
         let [mut p, minis] = pedidos;
         p.extend(minis);
         self.icones.querer(p);
@@ -1146,7 +1187,7 @@ impl Janela {
             lateral: self.lateral(),
             lateral_subiu: 0.,
             ordem: (self.m.ordem as usize, self.m.inverso),
-            pasta: if self.a.chegou { self.a.vez } else { 0 },
+            pasta: self.pasta_na_tela(),
             total: n,
             rolagem: a.aqui.rolagem,
             linhas,
@@ -1166,9 +1207,55 @@ impl Janela {
         cena
     }
 
+    fn pasta_na_tela(&self) -> u64 {
+        if self.a.chegou { self.a.vez } else { 0 }
+    }
+
+    /// Pinta agora, ou assim que a pintura anterior estiver na tela: rolando depressa, o que ficou no meio
+    /// não seria visto, e pintá-lo empilhava folhas à espera (170 MB; com o processador ocupado, 276).
     fn repintar(&mut self) {
+        let espera = self.pintou_em.elapsed();
+        // Duas podem andar juntas: a janela vazia não atrasa a lista que chega logo depois dela.
+        if self.pinturas.wrapping_sub(self.mostradas) >= 2 && espera < ESPERA_DA_PINTURA || self.painel.ocupado() && espera < PACIENCIA {
+            if !std::mem::replace(&mut self.falta_pintar, true) {
+                unsafe { SetTimer(self.hwnd, RELOGIO_DA_PINTURA, 10, None) };
+            }
+            return;
+        }
+        self.pintar();
+    }
+
+    /// A pintura anterior chegou ao compositor.
+    fn mostrada(&mut self, vez: u32) {
+        self.mostradas = vez;
+        if self.falta_pintar {
+            self.repintar();
+        }
+    }
+
+    fn pintar(&mut self) {
+        self.falta_pintar = false;
+        self.pintar_ja();
+        self.pinturas = self.pinturas.wrapping_add(1);
+        self.pintou_em = Instant::now();
+        let (h, vez) = (self.hwnd.0 as usize, self.pinturas as usize);
+        let pediu = self.painel.quando_mostrar(move || {
+            let _ = unsafe { PostMessageW(HWND(h as *mut _), MOSTRADA, WPARAM(vez), LPARAM(0)) };
+        });
+        if !pediu {
+            self.mostradas = self.pinturas;
+        }
+        unsafe { SetTimer(self.hwnd, RELOGIO_DO_DESCANSO, DESCANSO_MS, None) };
+    }
+
+    fn pintar_ja(&mut self) {
         let c = self.cena();
         self.painel.mostrar(c);
+        if std::mem::take(&mut self.painel.refazer_icones) {
+            let c = self.cena();
+            self.painel.mostrar(c);
+            self.painel.refazer_icones = false;
+        }
         // A lista andou debaixo de um cursor parado.
         if let (Some(p), None) = (self.ponto, self.apertou) {
             self.sobre = self.em(p);
@@ -1635,6 +1722,10 @@ unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
             });
             return LRESULT(0);
         }
+        MOSTRADA => {
+            com(|j| j.mostrada(wp.0 as u32));
+            return LRESULT(0);
+        }
         CHEGOU => {
             pedir(com(Janela::chegou));
             return LRESULT(0);
@@ -1652,6 +1743,16 @@ unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
             let _ = KillTimer(h, wp.0);
             match wp.0 {
                 RELOGIO_DO_FIM if !aberto() => encerrar(),
+                RELOGIO_DA_PINTURA => {
+                    com(|j| {
+                        if std::mem::take(&mut j.falta_pintar) {
+                            j.repintar();
+                        }
+                    });
+                }
+                RELOGIO_DO_DESCANSO => {
+                    com(|j| j.painel.descansar());
+                }
                 RELOGIO_DOS_ICONES => {
                     ICONE_A_CAMINHO.store(false, Ordering::Release);
                     com(Janela::repintar);

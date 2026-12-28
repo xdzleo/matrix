@@ -157,12 +157,13 @@ impl<'a> Painter<'a> {
         });
         self.line(g, width, col);
     }
-    fn upload(&self, b: &Bitmap) -> Option<ID2D1Bitmap1> {
+    fn upload(&self, w: u32, h: u32, bgra: &[u8]) -> Option<ID2D1Bitmap1> {
+        assert_eq!(bgra.len(), (w * h * 4) as usize);
         unsafe {
             self.dc.CreateBitmap(
-                D2D_SIZE_U { width: b.w, height: b.h },
-                Some(b.bgra.as_ptr() as _),
-                b.w * 4,
+                D2D_SIZE_U { width: w, height: h },
+                Some(bgra.as_ptr() as _),
+                w * 4,
                 &D2D1_BITMAP_PROPERTIES1 {
                     pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
                     dpiX: 96.0,
@@ -175,15 +176,22 @@ impl<'a> Painter<'a> {
     }
     /// The whole image inside `a`, keeping its shape.
     pub fn image_fit(&self, b: &Bitmap, a: Rect, opacity: f32) {
-        let Some(img) = self.upload(b) else { return };
-        let k = (a.w / b.w as f32).min(a.h / b.h as f32);
-        let to = r(a.center(b.w as f32 * k, b.h as f32 * k));
+        self.points_fit((b.w, b.h, &b.bgra), a, opacity)
+    }
+    /// The same, from pixels kept anywhere: width, height, premultiplied BGRA.
+    pub fn points_fit(&self, (w, h, bgra): (u32, u32, &[u8]), a: Rect, opacity: f32) {
+        let Some(img) = self.upload(w, h, bgra) else { return };
+        let k = (a.w / w as f32).min(a.h / h as f32);
+        let to = r(a.center(w as f32 * k, h as f32 * k));
         unsafe { self.dc.DrawBitmap(&img, Some(&to), opacity, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None) }
     }
     /// The image with its corner at a point, pixel for pixel.
     pub fn image_at(&self, b: &Bitmap, x: f32, y: f32) {
-        let Some(img) = self.upload(b) else { return };
-        let to = r(rect(x, y, b.w as f32 / self.scale, b.h as f32 / self.scale));
+        self.points_at((b.w, b.h, &b.bgra), x, y)
+    }
+    pub fn points_at(&self, (w, h, bgra): (u32, u32, &[u8]), x: f32, y: f32) {
+        let Some(img) = self.upload(w, h, bgra) else { return };
+        let to = r(rect(x, y, w as f32 / self.scale, h as f32 / self.scale));
         unsafe { self.dc.DrawBitmap(&img, Some(&to), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None) }
     }
     /// Black pixels of a rounded, blurred box: the shadow texture.

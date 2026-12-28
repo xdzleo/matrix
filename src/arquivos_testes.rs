@@ -146,6 +146,7 @@ fn escrever(s: &str) {
     });
 }
 fn clicar(o: Onde) {
+    em_dia();
     let (h, p) = com(|j| {
         let r = j.painel.cena.as_ref().unwrap().lugar(o).unwrap_or_else(|| panic!("{o:?} não se vê"));
         let (x, y) = (r.cx() + j.medidas.canto.0, r.cy() + j.medidas.canto.1);
@@ -158,7 +159,16 @@ fn clicar(o: Onde) {
         }
     }
 }
+/// O que ficou para o quadro seguinte, já.
+fn em_dia() {
+    com(|j| {
+        if j.falta_pintar {
+            j.pintar();
+        }
+    });
+}
 fn na_tela_agora() -> Vec<String> {
+    em_dia();
     com(|j| j.painel.cena.as_ref().unwrap().linhas.iter().map(|l| l.1.nome.clone()).collect()).unwrap()
 }
 fn foco() -> Option<Onde> {
@@ -212,6 +222,8 @@ fn a_janela_dos_arquivos_de_verdade() {
             let primeira = j.a.dados.nome(ordem[0] as usize);
             CHEGARAM.lock().unwrap().extend([(vez, Volta::Ordenada(ordem)), (vez, Volta::Aviso(Aviso::Mudou))]);
             j.chegou();
+            assert!(j.falta_pintar || j.pinturas > 0);
+            j.pintar();
             assert_eq!(j.painel.cena.as_ref().unwrap().linhas[0].1.nome, primeira);
         }
     });
@@ -546,6 +558,306 @@ fn medir_o_explorer() {
 }
 
 /* ---------------- as fotos ---------------- */
+
+/* ---------------- a memória, com a barra e o Iniciar já carregados ---------------- */
+
+/// Em MB: a privada do processo, o que está em uso nas pilhas de memória (`HeapAlloc`, onde vive o que é do
+/// Rust), o que elas ocupam, e as threads.
+#[derive(Clone, Copy)]
+struct Conta {
+    privada: f64,
+    usado: f64,
+    pilhas: f64,
+    threads: u32,
+}
+fn conta() -> Conta {
+    use windows::Win32::System::Diagnostics::ToolHelp::*;
+    use windows::Win32::System::Memory::{GetProcessHeaps, HeapSummary, HEAP_SUMMARY};
+    let mut v = [HANDLE::default(); 256];
+    let n = unsafe { GetProcessHeaps(&mut v) } as usize;
+    let (mut usado, mut pilhas) = (0, 0);
+    for h in &v[..n.min(256)] {
+        let mut s = HEAP_SUMMARY { cb: std::mem::size_of::<HEAP_SUMMARY>() as u32, ..Default::default() };
+        if unsafe { HeapSummary(*h, 0, &mut s) }.as_bool() {
+            usado += s.cbAllocated;
+            pilhas += s.cbCommitted;
+        }
+    }
+    let mut threads = 0;
+    unsafe {
+        let f = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).unwrap();
+        let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut ha = Process32FirstW(f, &mut e).is_ok();
+        while ha {
+            if e.th32ProcessID == std::process::id() {
+                threads = e.cntThreads;
+            }
+            ha = Process32NextW(f, &mut e).is_ok();
+        }
+        let _ = CloseHandle(f);
+    }
+    Conta { privada: privada(), usado: usado as f64 / 1048576., pilhas: pilhas as f64 / 1048576., threads }
+}
+fn dizer(nome: &str) -> Conta {
+    let c = conta();
+    let nosso = com(|j| {
+        let f = j.painel.folhas().map(|b| b as f64 / 1048576.);
+        format!("  | lista {:.1} icones {:.1} folhas {:.1}+{:.1}+{:.1}", j.a.dados.bytes() as f64 / 1048576., j.icones.bytes() as f64 / 1048576., f[0], f[1], f[2])
+    });
+    eprintln!("{nome:<34} privada {:>6.1}  pilhas {:>5.1} (em uso {:>5.1})  fora delas {:>6.1}  threads {:>3}{}", c.privada, c.pilhas, c.usado, c.privada - c.pilhas, c.threads, nosso.unwrap_or_default());
+    c
+}
+/// O que não está nas pilhas: os pedaços privados por tamanho, e os objetos do desenho antigo do Windows.
+fn mapa(nome: &str) {
+    use windows::Win32::System::Memory::*;
+    let mut v: std::collections::BTreeMap<usize, usize> = Default::default();
+    let (mut em, mut m) = (0usize, MEMORY_BASIC_INFORMATION::default());
+    while unsafe { VirtualQuery(Some(em as *const _), &mut m, std::mem::size_of_val(&m)) } != 0 {
+        if m.State == MEM_COMMIT && m.Type == MEM_PRIVATE {
+            *v.entry(m.RegionSize.next_power_of_two() >> 10).or_default() += m.RegionSize >> 10;
+        }
+        em = m.BaseAddress as usize + m.RegionSize;
+    }
+    let gdi = { use windows::Win32::System::Threading::*; unsafe { GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) } };
+    eprintln!("  {nome}: gdi {gdi}, KB por tamanho: {v:?}");
+}
+/// Roda `passo` de `a_cada` em `a_cada` por `dura`, atendendo a janela, e conta o pior da memória.
+fn usar(nome: &str, dura: u64, a_cada: u64, mut passo: impl FnMut(u32)) {
+    static PIOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static VAI: AtomicBool = AtomicBool::new(true);
+    PIOR.store(0, Ordering::Relaxed);
+    VAI.store(true, Ordering::Relaxed);
+    let olha = std::thread::spawn(|| {
+        while VAI.load(Ordering::Relaxed) {
+            PIOR.fetch_max((privada() * 1024.) as usize, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    });
+    let (t, mut tempos) = (Instant::now(), Vec::new());
+    let mut i = 0;
+    while t.elapsed() < Duration::from_millis(dura) {
+        let p = Instant::now();
+        passo(i);
+        passar();
+        tempos.push(ms(p.elapsed()));
+        i += 1;
+        while p.elapsed() < Duration::from_millis(a_cada) {
+            passar();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    let fim = privada();
+    VAI.store(false, Ordering::Relaxed);
+    olha.join().unwrap();
+    tempos.sort_by(f64::total_cmp);
+    eprintln!("  {nome:<42} pico {:>6.1}  no fim {fim:>6.1}  | passo mediana {:.2} pior {:.2} ms ({})", PIOR.load(Ordering::Relaxed) as f64 / 1024., tempos[tempos.len() / 2], tempos[tempos.len() - 1], tempos.len());
+}
+/// A barra e o menu Iniciar de verdade, abertos e fechados uma vez, como no Matrix ligado.
+fn como_no_matrix() {
+    use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTOPRIMARY};
+    let tela = unsafe { MonitorFromWindow(GetDesktopWindow(), MONITOR_DEFAULTTOPRIMARY) };
+    crate::barra_console::atualizar(tela, true, false);
+    crate::iniciar::preparar(tela.0 as isize);
+    bombear(4000);
+    dizer("a barra");
+    crate::iniciar::preparar(tela.0 as isize);
+    assert!(crate::iniciar::abrir(crate::barra_console::ancora(tela.0 as isize).expect("a barra"), Vec::new(), false));
+    bombear(2500);
+    dizer("o Iniciar aberto");
+    crate::iniciar::fechar();
+    bombear(4000);
+}
+fn fechar_e_dizer(antes: Conta) {
+    fechar();
+    bombear(700);
+    assert!(JANELA.with(|j| j.borrow().is_none()));
+    let ja = dizer("fechada agora");
+    bombear(5000);
+    let depois = dizer("fechada ha 5 s");
+    eprintln!("  sobra: na hora {:+.1}, depois {:+.1} MB (em uso nas pilhas {:+.1})", ja.privada - antes.privada, depois.privada - antes.privada, depois.usado - antes.usado);
+}
+
+/// `-- --ignored medir_a_memoria --nocapture`, com MATRIX_MEDIR e MATRIX_PARTE (tudo, vezes, icones).
+#[test]
+#[ignore = "mede, na área de trabalho separada"]
+fn medir_a_memoria() {
+    use crate::input::{Direction, Kind};
+    separada();
+    let raiz = raiz();
+    let icos = raiz.join("icos");
+    if !icos.join("1199.ico").exists() {
+        std::fs::create_dir_all(&icos).unwrap();
+        for n in 0..1200u32 {
+            let mut v: Vec<u8> = vec![0, 0, 1, 0, 1, 0, 64, 64, 0, 0, 1, 0, 32, 0];
+            v.extend((40 + 64 * 64 * 4 + 64 * 8u32).to_le_bytes());
+            v.extend(22u32.to_le_bytes());
+            for c in [40u32, 64, 128, 1 | 32 << 16, 0, 0, 0, 0, 0, 0] {
+                v.extend(c.to_le_bytes());
+            }
+            for p in 0..64 * 64u32 {
+                v.extend([(n * 7) as u8, (p % 64 * 4) as u8, (p / 64 * 4) as u8, 255]);
+            }
+            v.extend([0; 64 * 8]);
+            std::fs::write(icos.join(format!("{n}.ico")), v).unwrap();
+        }
+    }
+    let tela = || ancora(3840, 2160, 120);
+    let abrir = |p: &str, grade: bool| {
+        let t = Instant::now();
+        abrir_em(&raiz.join(p), tela(), None, grade);
+        ate(|j| j.painel.cena.as_ref().is_some_and(|c| !c.linhas.is_empty()));
+        let primeira = ms(t.elapsed());
+        ate(pronta);
+        (primeira, ms(t.elapsed()))
+    };
+    dizer("o programa so");
+    como_no_matrix();
+    let antes = dizer("ANTES de abrir os arquivos");
+    match std::env::var("MATRIX_PARTE").as_deref() {
+        // Quanto é só do Windows, por ter lido ícones: sem janela nenhuma.
+        Ok("icones") => {
+            let i = Icones::novo(|| ());
+            mapa("antes");
+            for (de, ate) in [(0, 60), (60, 600), (60, 600), (600, 1200)] {
+                let i = Icones::novo(|| ());
+                for l in (de..ate).step_by(30) {
+                    i.querer((l..l + 30).map(|n| icones::do_item(&icos.join(format!("{n}.ico")), false, "ico", 276)).collect());
+                    while i.faltam() > 0 {
+                        bombear(5);
+                    }
+                }
+                dizer(&format!("{} icones lidos", ate - de));
+                eprintln!("  guardados {:.1} MB", i.bytes() as f64 / 1048576.);
+                drop(i);
+                bombear(1500);
+                dizer("largados");
+                mapa("largados");
+            }
+        }
+        // O que fazia a primeira medida chegar a 170 MB: cada pedaço dela, separado.
+        Ok("rajada") => {
+            for _ in 0..15 {
+                abrir("100", false);
+            }
+            dizer("15 aberturas sem atender a fila");
+            bombear(2000);
+            dizer("2 s depois");
+            let h = com(|j| j.hwnd).unwrap();
+            for i in 0..300 {
+                unsafe { SendMessageW(h, WM_MOUSEWHEEL, WPARAM((if i % 100 < 90 { -120i16 } else { 120 } as u16 as usize) << 16), LPARAM(0)) };
+                passar();
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            dizer("300 passos da roda");
+            for _ in 0..10 {
+                for c in ["f", "o", "t", "\u{8}", "\u{8}", "\u{8}"] {
+                    escrever(c);
+                }
+            }
+            dizer("60 letras sem atender a fila");
+            for i in 1..=4 {
+                bombear(500);
+                dizer(&format!("{} ms depois", i * 500));
+            }
+            com(|j| j.repintar());
+            for _ in 0..10 {
+                for c in ["f", "o", "t", "\u{8}", "\u{8}", "\u{8}"] {
+                    escrever(c);
+                    passar();
+                }
+            }
+            dizer("60 letras atendendo a fila");
+            bombear(1000);
+            dizer("1 s depois");
+            fechar_e_dizer(antes);
+        }
+        // Descer nos cartões e voltar: quanto até todos os ícones estarem de novo na tela.
+        Ok("volta") => {
+            abrir("icos", true);
+            bombear(2000);
+            com(|j| j.controle = true);
+            let completa = || {
+                bombear(30);
+                ate(|j| j.painel.sem_icone() == 0)
+            };
+            let (mut nova, mut uma, mut tres) = (Vec::new(), Vec::new(), Vec::new());
+            for _ in 0..12 {
+                for _ in 0..3 {
+                    drop(entrada(Kind::Pagina(true)));
+                    nova.push(30. + ms(completa()));
+                }
+                drop(entrada(Kind::Pagina(false)));
+                uma.push(30. + ms(completa()));
+                drop(entrada(Kind::Pagina(false)));
+                drop(entrada(Kind::Pagina(false)));
+                tres.push(30. + ms(completa()));
+                for _ in 0..3 {
+                    drop(entrada(Kind::Pagina(true)));
+                }
+                completa();
+            }
+            resumo("pagina nova: até todos os ícones (ms, 30 é o piso)", nova);
+            resumo("voltar uma pagina", uma);
+            resumo("voltar tres paginas", tres);
+            fechar_e_dizer(antes);
+        }
+        // Abrir e fechar muitas vezes: cresce?
+        Ok("vezes") => {
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            for v in 1..=30 {
+                let (x, y) = abrir("100000", false);
+                a.push(x);
+                b.push(y);
+                bombear(300);
+                fechar();
+                bombear(500);
+                if [1, 2, 3, 5, 10, 20, 30].contains(&v) {
+                    dizer(&format!("fechada, {v} vezes"));
+                }
+            }
+            bombear(4000);
+            dizer("fechada ha 4 s");
+            resumo("abrir 100000: até a primeira linha (ms)", a);
+            resumo("abrir 100000: até a lista completa (ms)", b);
+        }
+        _ => {
+            mapa("antes");
+            abrir("100", false);
+            bombear(2000);
+            dizer("aberta, 100 itens");
+            fechar_e_dizer(antes);
+            abrir("100000", false);
+            bombear(2000);
+            dizer("aberta, 100 mil itens");
+            com(|j| j.controle = true);
+            usar("direcional, um item a cada 16 ms, 8 s", 8000, 16, |_| drop(entrada(Kind::Move(Direction::Down))));
+            usar("gatilho, uma pagina a cada 50 ms, 8 s", 8000, 50, |i| drop(entrada(Kind::Pagina(i / 100 % 2 == 0))));
+            let h = com(|j| j.hwnd).unwrap();
+            usar("roda, um passo a cada 8 ms, 6 s", 6000, 8, |_| drop(unsafe { SendMessageW(h, WM_MOUSEWHEEL, WPARAM((-120i16 as u16 as usize) << 16), LPARAM(0)) }));
+            dizer("depois de rolar");
+            usar("pulo pela barra a cada 5 ms, 4 s", 4000, 5, |i| {
+                com(|j| {
+                    j.aba().aqui.rolagem = j.medidas.fim(j.total()) * (i as usize * 37 % 60) / 60;
+                    j.repintar();
+                });
+            });
+            usar("letras sem parar, 2 s", 2000, 0, |i| escrever(["f", "o", "\u{8}", "\u{8}"][i as usize % 4]));
+            dizer("depois da rajada");
+            bombear(2000);
+            dizer("parada ha 2 s");
+            fechar_e_dizer(antes);
+            abrir("icos", true);
+            bombear(2000);
+            dizer("aberta, cartoes");
+            usar("cartoes, uma fileira a cada 60 ms, 10 s", 10000, 60, |_| drop(entrada(Kind::Move(Direction::Down))));
+            dizer("depois de 10 s de cartoes");
+            fechar_e_dizer(antes);
+            mapa("no fim");
+        }
+    }
+    crate::iniciar::destruir();
+    crate::barra_console::destruir();
+}
 
 /// O que o compositor do Windows mostra deste desenho.
 fn fotografar(v: &windows::UI::Composition::Visual, w: u32, h: u32) -> Vec<u8> {

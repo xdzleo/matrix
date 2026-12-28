@@ -9,13 +9,13 @@
 use crate::barra_vidro::{escrever, escrever_assim, largura, movimento, Cores, Fontes, Gota, ALTURA};
 use crate::controller_glyphs::{Button, Family};
 use crate::smooth::cores::{rgb, Color};
-use crate::smooth::gfx::{Gfx, Layer};
+use crate::smooth::gfx::{Gfx, Layer, Mark};
 use crate::smooth::molas::Motion;
 use crate::smooth::pecas::{bloom, glide};
 use crate::smooth::pincel::{Bitmap, Painter};
 use crate::smooth::vidro::{fade, go, ui_color, Backdrop, Glass, GlassStyle, Palette, Shape};
 use crate::smooth::{rect, Rect};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -168,12 +168,19 @@ impl Medidas {
     }
 }
 
-/// O ícone de uma linha. Igual é a mesma imagem, e não uma parecida.
+/// O ícone de uma linha: de quem ele é, e os pontos só até serem pintados. Depois eles já estão na folha, e
+/// guardá-los de novo dobraria a memória.
 #[derive(Clone, Default)]
-pub struct Imagem(pub Option<Arc<Bitmap>>);
+pub struct Imagem {
+    /// Zero: ainda não há ícone.
+    pub chave: u64,
+    pub pontos: Option<Arc<crate::arquivos_icones::Foto>>,
+    /// Ele foi pedido e está a caminho.
+    pub vem: bool,
+}
 impl PartialEq for Imagem {
     fn eq(&self, o: &Imagem) -> bool {
-        self.0.as_ref().map(Arc::as_ptr) == o.0.as_ref().map(Arc::as_ptr)
+        self.chave == o.chave
     }
 }
 
@@ -435,6 +442,10 @@ pub struct Painel {
     fontes: Fontes,
     botoes: Botoes,
     pub cena: Option<Cena>,
+    /// O fim das duas últimas pinturas.
+    marcas: VecDeque<Mark>,
+    /// Uma linha precisou ser refeita sem os pontos do ícone dela: falta uma volta.
+    pub refazer_icones: bool,
     /// Quantas linhas foram desenhadas desde sempre (para medir).
     pub desenhadas: usize,
 }
@@ -525,7 +536,7 @@ impl Painel {
         let (topo, cabecalho, vazio, rodape, puxador, pergunta) = (folha()?, folha()?, folha()?, folha()?, folha()?, folha()?);
         let mut fontes = Fontes::default();
         unsafe { fontes.acertar((k * ALTURA).round() as i32) };
-        Ok(Painel { gfx, alvo, vidro, luz, aceso: false, gota, anel, topo, cabecalho, vazio, rodape, puxador, pergunta, lateral, lateral_corte, corte, lista, base: 0, vivas: Vec::new(), livres: Vec::new(), saindo: Vec::new(), fontes, botoes: Botoes::default(), cena: None, desenhadas: 0 })
+        Ok(Painel { gfx, alvo, vidro, luz, aceso: false, gota, anel, topo, cabecalho, vazio, rodape, puxador, pergunta, lateral, lateral_corte, corte, lista, base: 0, vivas: Vec::new(), livres: Vec::new(), saindo: Vec::new(), fontes, botoes: Botoes::default(), cena: None, marcas: VecDeque::new(), refazer_icones: false, desenhadas: 0 })
     }
 
     pub fn entrar(&self, de: (f32, f32)) {
@@ -571,7 +582,33 @@ impl Painel {
             .collect()
     }
 
-    pub fn mostrar(&mut self, cena: Cena) {
+    /// A linha `i` já está pintada exatamente assim? Então o ícone dela não precisa mais dos pontos.
+    pub fn pintada(&self, pasta: u64, medidas: &Medidas, i: usize, l: &Linha) -> bool {
+        self.cena.as_ref().is_some_and(|c| (c.pasta, &c.medidas) == (pasta, medidas)) && self.vivas.iter().any(|v| v.i == i && v.linha == *l && !v.folha.stale())
+    }
+
+    /// Há duas pinturas ainda sendo feitas? Outra por cima só empilharia folhas à espera.
+    pub fn ocupado(&self) -> bool {
+        self.marcas.len() == 2 && !self.marcas[0].done()
+    }
+
+    /// O aviso de que o que foi pintado até agora chegou ao compositor do Windows.
+    pub fn quando_mostrar(&self, avisar: impl Fn() + Send + 'static) -> bool {
+        let pedir = || -> Result<()> {
+            self.gfx.compositor.RequestCommitAsync()?.SetCompleted(&windows::Foundation::AsyncActionCompletedHandler::new(move |_, _| {
+                avisar();
+                Ok(())
+            }))
+        };
+        pedir().is_ok()
+    }
+
+    /// Nada se mexe há um tempo: o que o pincel guardava para a próxima linha volta para o Windows.
+    pub fn descansar(&self) {
+        self.gfx.trim();
+    }
+
+    pub fn mostrar(&mut self, mut cena: Cena) {
         if self.gfx.recover() {
             self.cena = None;
             self.vivas.iter_mut().for_each(|v| v.linha.nome = "\0".into());
@@ -589,7 +626,25 @@ impl Painel {
         if let Err(e) = self.refazer(&cena) {
             eprintln!("arquivos: o painel não se refez ({e})");
         }
+        cena.linhas.iter_mut().for_each(|l| l.1.icone.pontos = None);
         self.cena = Some(cena);
+        if self.marcas.len() == 2 {
+            self.marcas.pop_front();
+        }
+        self.marcas.extend(self.gfx.mark());
+    }
+
+    /// Quantas linhas ainda estão sem o ícone.
+    #[cfg(test)]
+    pub fn sem_icone(&self) -> usize {
+        self.vivas.iter().filter(|v| v.linha.icone.chave == 0).count()
+    }
+
+    /// Os pontos das folhas: as linhas à vista, as que esperam outra linha e o resto.
+    #[cfg(test)]
+    pub fn folhas(&self) -> [usize; 3] {
+        let resto = [&self.topo, &self.cabecalho, &self.vazio, &self.rodape, &self.puxador, &self.pergunta, &self.lateral];
+        [self.vivas.iter().map(|v| v.folha.bytes()).sum(), self.livres.iter().map(Layer::bytes).sum(), resto.iter().map(|l| l.bytes()).sum()]
     }
 
     fn refazer(&mut self, c: &Cena) -> Result<()> {
@@ -646,6 +701,10 @@ impl Painel {
         let rolagem = |c: &Cena| c.medidas.subiu(c.total, c.rolagem);
         let subiu = rolagem(c);
         let fileira = (subiu / med.linha as f64) as usize;
+        let no_lugar = |i: usize, base: usize| {
+            let y = ((i / med.colunas) as f64 - base as f64) * med.linha as f64;
+            Vector3 { X: med.item(i, usize::MAX / 2, 0).x - med.lista.x, Y: y as f32, Z: 0. }
+        };
         let em = |base: usize| (base as f64 * med.linha as f64 - subiu) as f32;
         let era = antes.map(rolagem);
         let anda = era.map_or(0., |e| subiu - e);
@@ -653,9 +712,15 @@ impl Painel {
         let salto = outra || anda.abs() > med.lista.h as f64 * 0.9;
         if salto || fileira.abs_diff(self.base) > LONGE {
             self.base = fileira;
-            for v in self.vivas.drain(..) {
-                v.folha.visual.SetIsVisible(false)?;
-                self.livres.push(v.folha);
+            if outra {
+                for v in self.vivas.drain(..) {
+                    v.folha.visual.SetIsVisible(false)?;
+                    self.livres.push(v.folha);
+                }
+            }
+            // As que continuam à vista só mudam de lugar.
+            for v in &self.vivas {
+                v.folha.visual.SetOffset(no_lugar(v.i, self.base))?;
             }
             let de = em(self.base) as f64 + if outra { 0. } else if salto { anda.signum() * med.linha as f64 * 1.5 } else { anda };
             match m.follow().filter(|_| !outra) {
@@ -684,6 +749,8 @@ impl Painel {
         for (i, l) in &c.linhas {
             let n = match achadas.remove(i) {
                 Some(n) if self.vivas[n].linha == *l && !self.vivas[n].folha.stale() => continue,
+                // Só o texto mudou, e o ícone está sendo lido de novo: ela espera por ele, sem piscar.
+                Some(n) if l.icone.vem && l.icone.chave == 0 && self.vivas[n].linha.icone.chave != 0 && self.vivas[n].linha.nome == l.nome && !self.vivas[n].folha.stale() => continue,
                 Some(n) => n,
                 None => {
                     let folha = match self.livres.pop() {
@@ -694,9 +761,7 @@ impl Painel {
                             f
                         }
                     };
-                    let r = med.item(*i, usize::MAX / 2, 0);
-                    let y = ((*i / med.colunas) as f64 - self.base as f64) * med.linha as f64;
-                    folha.visual.SetOffset(Vector3 { X: r.x - med.lista.x, Y: y as f32, Z: 0. })?;
+                    folha.visual.SetOffset(no_lugar(*i, self.base))?;
                     folha.visual.SetIsVisible(true)?;
                     self.vivas.push(Viva { i: *i, linha: Linha::default(), folha });
                     self.vivas.len() - 1
@@ -704,11 +769,16 @@ impl Painel {
             };
             let r = med.item(*i, usize::MAX / 2, 0);
             self.pintar_linha(&self.vivas[n].folha, l, r.w, c)?;
-            self.vivas[n].linha = l.clone();
+            let mut feita = l.clone();
+            if feita.icone.chave != 0 && feita.icone.pontos.take().is_none() {
+                feita.icone.chave = 0;
+                self.refazer_icones = true;
+            }
+            self.vivas[n].linha = feita;
             self.desenhadas += 1;
         }
-        // Uma janela que já foi de cartões não guarda as folhas deles.
-        self.livres.truncate(48);
+        // Rolando, a fileira que sai é a que entra: mais do que isso seria folha parada.
+        self.livres.truncate(med.colunas.max(2));
         Ok(())
     }
 
@@ -718,9 +788,9 @@ impl Painel {
         let lado = m.icone() as f32;
         folha.paint(w, m.linha, 1., |p: &mut Painter| {
             let r = if m.grade { rect(((w - lado) / 2.).round(), m.u(10.), lado, lado) } else { rect(m.u(14.), ((m.linha - lado) / 2.).round(), lado, lado) };
-            match &l.icone.0 {
-                Some(b) if b.w as f32 <= lado && b.h as f32 <= lado && (b.w.max(b.h)) as f32 >= lado * 0.6 && !l.fraco => p.image_at(b, r.x + ((lado - b.w as f32) / 2.).round(), r.y + ((lado - b.h as f32) / 2.).round()),
-                Some(b) => p.image_fit(b, r, forte),
+            match &l.icone.pontos {
+                Some(b) if b.w as f32 <= lado && b.h as f32 <= lado && (b.w.max(b.h)) as f32 >= lado * 0.6 && !l.fraco => p.points_at(b.pontos(), r.x + ((lado - b.w as f32) / 2.).round(), r.y + ((lado - b.h as f32) / 2.).round()),
+                Some(b) => p.points_fit(b.pontos(), r, forte),
                 // Enquanto o ícone não chega, uma marca do lugar dele.
                 None => p.fill(r.inset(lado * 0.14, lado * 0.08), m.u(5.), Color::WHITE.alpha(0.08)),
             }
@@ -909,7 +979,10 @@ impl Painel {
                 x -= m.u(12.);
             }
             letra(p, f.pequena, &c.rodape, rect(m.u(BORDA) + m.u(6.), 0., (x - m.u(BORDA) - m.u(12.)).max(0.), h), cor.texto.alpha(0.66), Lado::Esquerda);
-        })
+        })?;
+        // A folha com os botões de todos os controles tem meio mega, e os daqui já foram recortados.
+        self.botoes.folha = None;
+        Ok(())
     }
 
     fn rolar_puxador(&self, c: &Cena, antes: Option<&Cena>, m: &Motion) -> Result<()> {
