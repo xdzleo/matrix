@@ -33,6 +33,8 @@ static THREAD: AtomicU32 = AtomicU32::new(0);
 static TELAS: AtomicU32 = AtomicU32::new(0);
 const MUDOU: u32 = WM_APP + 41;
 const PERGUNTE: u32 = WM_APP + 42;
+const PEGUE: u32 = WM_APP + 43;
+const LARGUE: u32 = WM_APP + 44;
 /// A janela posta, a tela, o arranjo e o pedaço dela (Win+setas).
 static PERGUNTA: std::sync::Mutex<Option<(isize, isize, arranjo::Arranjo, usize)>> = std::sync::Mutex::new(None);
 
@@ -91,6 +93,25 @@ pub fn perguntar(janela: isize, tela: isize, a: arranjo::Arranjo, zona: usize) {
     }
 }
 
+/// O Matrix mesmo começou a levar esta janela (`mao_livre`), e a soltou.
+pub fn pegar(janela: isize) {
+    if ARRANJOS.load(Ordering::Acquire) {
+        comecar();
+        dizer(PEGUE, janela);
+    }
+}
+pub fn largar(janela: isize) {
+    dizer(LARGUE, janela);
+}
+fn dizer(m: u32, janela: isize) {
+    let t = THREAD.load(Ordering::Acquire);
+    if t != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(t, m, WPARAM(janela as usize), LPARAM(0));
+        }
+    }
+}
+
 unsafe fn oferecer(h: HWND, tela: isize, a: arranjo::Arranjo, zona: usize) {
     if let Some(t) = crate::encaixe::telas().iter().find(|t| t.alca == tela) {
         crate::arranjo_completar::oferecer(t, crate::encaixe::escala(t), a, zona, h, crate::barra_console::cores_do_vidro(crate::temas::no_xbox()));
@@ -108,6 +129,8 @@ struct Mao {
     mira: Option<(Alvo, RECT)>,
     /// A tela e o lugar, com o cursor numa beira.
     borda: Option<(isize, crate::encaixe::Lugar)>,
+    /// Quem a leva é o Matrix, e não o Windows.
+    nossa: bool,
     desde: Instant,
 }
 
@@ -203,6 +226,13 @@ unsafe fn laco(pronta: std::sync::mpsc::Sender<()>) {
             match m.message {
                 WM_QUIT => return,
                 MUDOU if m.hwnd.0.is_null() => e.ligar(),
+                PEGUE if m.hwnd.0.is_null() => {
+                    e.pegou(HWND(m.wParam.0 as *mut _));
+                    if let Some(x) = &mut e.mao {
+                        x.nossa = true;
+                    }
+                }
+                LARGUE if m.hwnd.0.is_null() => e.soltou(HWND(m.wParam.0 as *mut _)),
                 PERGUNTE if m.hwnd.0.is_null() => {
                     let p = PERGUNTA.lock().unwrap_or_else(|e| e.into_inner()).take();
                     if let Some((h, tela, a, zona)) = p.filter(|_| e.mao.is_none()) {
@@ -340,7 +370,7 @@ impl Estado {
         let Some(t) = telas.iter().find(|t| t.alca == m) else { return };
         self.largar_em = None;
         crate::arranjo_completar::fechar();
-        self.mao = Some(Mao { h, antes, cursor: cursor(), encaixadas: crate::encaixe::encaixadas(h, t), paleta: None, mira: None, borda: None, desde: Instant::now() });
+        self.mao = Some(Mao { h, antes, cursor: cursor(), encaixadas: crate::encaixe::encaixadas(h, t), paleta: None, mira: None, borda: None, nossa: false, desde: Instant::now() });
     }
 
     unsafe fn arrastando(&mut self, agora: Instant) {
@@ -350,7 +380,7 @@ impl Estado {
             m.desde = agora;
             let mut g = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
             let dela = GetWindowThreadProcessId(m.h, None);
-            if dela == 0 || GetGUIThreadInfo(dela, &mut g).is_ok() && g.flags.0 & GUI_INMOVESIZE.0 == 0 {
+            if dela == 0 || !m.nossa && GetGUIThreadInfo(dela, &mut g).is_ok() && g.flags.0 & GUI_INMOVESIZE.0 == 0 {
                 self.mao = None;
                 return self.fechar(agora);
             }

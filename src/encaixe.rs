@@ -105,10 +105,12 @@ pub enum Atalho {
     Arranjar,
     /// Win+Shift+seta.
     Tela(i32),
+    /// Win+Enter: a tela toda, sem moldura nem barra, e de volta.
+    TelaCheia,
 }
 impl Atalho {
     pub fn numa_so(self) -> bool {
-        matches!(self, Atalho::SoEsta | Atalho::Arranjar | Atalho::Tela(_))
+        matches!(self, Atalho::SoEsta | Atalho::Arranjar | Atalho::Tela(_) | Atalho::TelaCheia)
     }
 }
 
@@ -758,8 +760,100 @@ struct DasSetas {
     arranjo: Option<Arrumando>,
 }
 
+/// As que o Matrix pôs em tela cheia: a janela, o processo, o estilo e o lugar de antes. Num arquivo também, para o
+/// Matrix que cair devolver a moldura delas quando voltar.
+static CHEIAS: Mutex<Vec<Cheia>> = Mutex::new(Vec::new());
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Cheia {
+    h: isize,
+    pid: u32,
+    estilo: i32,
+    maxima: bool,
+    r: [i32; 4],
+}
+impl Cheia {
+    fn escrever(&self) -> String {
+        let [a, b, c, d] = self.r;
+        format!("{} {} {} {} {a} {b} {c} {d}", self.h, self.pid, self.estilo, self.maxima as i32)
+    }
+    fn ler(l: &str) -> Option<Cheia> {
+        let v: Vec<i64> = l.split(' ').map(|n| n.parse().ok()).collect::<Option<_>>()?;
+        let [h, pid, estilo, maxima, a, b, c, d] = v[..] else { return None };
+        Some(Cheia { h: h as isize, pid: pid as u32, estilo: estilo as i32, maxima: maxima != 0, r: [a, b, c, d].map(|n| n as i32) })
+    }
+}
+fn cheias() -> std::sync::MutexGuard<'static, Vec<Cheia>> {
+    CHEIAS.lock().unwrap_or_else(|e| e.into_inner())
+}
+fn anotar_cheias(v: &[Cheia]) {
+    if cfg!(test) {
+        return;
+    }
+    let p = crate::session_store::directory().join("telas-cheias.txt");
+    let _ = if v.is_empty() { std::fs::remove_file(&p) } else { std::fs::write(&p, v.iter().map(Cheia::escrever).collect::<Vec<_>>().join("\n")) };
+}
+pub fn em_tela_cheia_nossa(h: HWND) -> bool {
+    cheias().iter().any(|c| c.h == h.0 as isize)
+}
+unsafe fn com_moldura(c: &Cheia) {
+    let h = HWND(c.h as *mut _);
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(h, Some(&mut pid));
+    // O número da janela é reaproveitado: com outro dono, é outra.
+    if pid != c.pid || !responde(h) {
+        return;
+    }
+    SetWindowLongW(h, GWL_STYLE, c.estilo & !(WS_MAXIMIZE.0 as i32));
+    let [x, y, x2, y2] = c.r;
+    let _ = SetWindowPos(h, None, x, y, x2 - x, y2 - y, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+    if c.maxima {
+        let _ = ShowWindow(h, SW_SHOWMAXIMIZED);
+    }
+}
+unsafe fn tela_cheia_nossa(h: HWND) {
+    let mut v = cheias();
+    if let Some(i) = v.iter().position(|c| c.h == h.0 as isize) {
+        com_moldura(&v.remove(i));
+        return anotar_cheias(&v);
+    }
+    let telas = telas();
+    let Some(t) = telas.get(onde(&telas, h)).filter(|t| responde(h) && !tela_cheia(h, t)) else { return };
+    let estilo = GetWindowLongW(h, GWL_STYLE);
+    let maxima = IsZoomed(h).as_bool();
+    if maxima {
+        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+    }
+    let mut r = RECT::default();
+    let _ = GetWindowRect(h, &mut r);
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(h, Some(&mut pid));
+    v.push(Cheia { h: h.0 as isize, pid, estilo, maxima, r: [r.left, r.top, r.right, r.bottom] });
+    // Primeiro anota: se o Matrix cair no meio, a moldura volta do mesmo jeito.
+    anotar_cheias(&v);
+    SetWindowLongW(h, GWL_STYLE, estilo & !((WS_CAPTION.0 | WS_THICKFRAME.0 | WS_MAXIMIZE.0) as i32));
+    let (w, a) = (t.tudo.right - t.tudo.left, t.tudo.bottom - t.tudo.top);
+    let _ = SetWindowPos(h, HWND_TOP, t.tudo.left, t.tudo.top, w, a, SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+}
+/// Todas com a moldura de antes: o Matrix está fechando, ou voltou depois de cair.
+pub fn devolver_molduras() {
+    let mut v = std::mem::take(&mut *cheias());
+    if !cfg!(test) {
+        if let Ok(t) = std::fs::read_to_string(crate::session_store::directory().join("telas-cheias.txt")) {
+            v.extend(t.lines().filter_map(Cheia::ler));
+        }
+    }
+    v.dedup_by_key(|c| c.h);
+    for c in &v {
+        unsafe { com_moldura(c) };
+    }
+    if !v.is_empty() {
+        anotar_cheias(&[]);
+    }
+}
+
 unsafe fn atalho_de_janela(d: &mut DasSetas, h: HWND, qual: Atalho) {
     match qual {
+        Atalho::TelaCheia => tela_cheia_nossa(h),
         Atalho::Tela(n) => {
             let telas = telas();
             let de = onde(&telas, h);
@@ -1303,6 +1397,22 @@ mod tests {
                 bombear(120);
                 assert!(some() == quer && (quer.0 || IsZoomed(h).as_bool()) && (quer.1 || molduras(g).unwrap().1 == solta), "{qual:?}");
             }
+            // Win+Enter: a tela toda sem moldura, e de volta ao que era.
+            let (cru, estilo) = (molduras(g).unwrap().0, GetWindowLongW(g, GWL_STYLE));
+            let tudo = telas()[tela].tudo;
+            for (quer, cheia) in [(tudo, true), (cru, false)] {
+                atalho(g.0 as usize, Atalho::TelaCheia);
+                let t = std::time::Instant::now();
+                while molduras(g).unwrap().0 != quer || em_tela_cheia_nossa(g) != cheia {
+                    assert!(t.elapsed().as_secs() < 3, "{:?} {quer:?}", molduras(g).unwrap().0);
+                    bombear(2);
+                }
+                bombear(60);
+                assert_eq!(GetWindowLongW(g, GWL_STYLE) as u32 & WS_CAPTION.0 == 0, cheia);
+            }
+            assert_eq!((GetWindowLongW(g, GWL_STYLE), molduras(g).unwrap().0), (estilo, cru));
+            let c = Cheia { h: 5, pid: 9, estilo: -7, maxima: true, r: [-1, 2, 3, 4] };
+            assert_eq!((Cheia::ler(&c.escrever()), Cheia::ler("1 2 x")), (Some(c), None));
             // Win+Z: as duas lado a lado.
             let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
             bombear(150);

@@ -677,7 +677,7 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
         ),
         (Section::Tela, i) if i > screen_choices(ui).len() + 15 => (
             "Win+setas e os atalhos de janela do Matrix",
-            "Encaixar, Win+D, Win+M, Win+Home, Win+Z, Win+Shift+setas e Win+números. Ao soltar as setas, as outras janelas enchem o resto da tela.",
+            "Com a tecla Windows: arrastar de qualquer ponto move, o botão direito estica, Enter é tela cheia, e mais D, M, Home, Z, setas e números.",
             icon::APPS,
             End::Toggle(ui.win_setas),
         ),

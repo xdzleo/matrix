@@ -118,6 +118,7 @@ fn de_janela(vk: u32, shift: bool) -> Option<Faz> {
         (VK_M, true) => Faz::Janela(Atalho::DevolverTudo),
         (VK_HOME, false) => Faz::Janela(Atalho::SoEsta),
         (VK_Z, false) => Faz::Janela(Atalho::Arranjar),
+        (VK_RETURN, false) => Faz::Janela(Atalho::TelaCheia),
         (VK_LEFT, true) => Faz::Janela(Atalho::Tela(-1)),
         (VK_RIGHT, true) => Faz::Janela(Atalho::Tela(1)),
         // O zero é o décimo.
@@ -193,8 +194,16 @@ pub unsafe fn gancho(k: &KBDLLHOOKSTRUCT, desce: bool) -> bool {
     let alt = e_alt(vk);
     // Quase toda tecla sai aqui, sem perguntar nada ao Windows.
     if !ativa && !engolida && !alt && ![VK_TAB, VK_V, VK_R].iter().any(|t| t.0 as u32 == vk) && !(OPCOES.load(Ordering::Relaxed) & WIN_SETAS != 0 && (seta(vk).is_some() || de_janela(vk, false).is_some())) {
-        if !desce && [VK_LWIN, VK_RWIN].iter().any(|t| t.0 as u32 == vk) && ARRUMOU.swap(false, Ordering::AcqRel) {
-            crate::encaixe::perguntar();
+        if [VK_LWIN, VK_RWIN].iter().any(|t| t.0 as u32 == vk) {
+            if !desce && ARRUMOU.swap(false, Ordering::AcqRel) {
+                crate::encaixe::perguntar();
+            }
+            // Segurada ela se repete: só a primeira descida conta.
+            static BAIXA: AtomicBool = AtomicBool::new(false);
+            let vale = OPCOES.load(Ordering::Relaxed) & WIN_SETAS != 0 && !PROTEGIDO.load(Ordering::Relaxed);
+            if BAIXA.swap(desce, Ordering::AcqRel) != desce && (vale || !desce) {
+                crate::mao_livre::tecla_windows(desce);
+            }
         }
         return false;
     }
@@ -285,7 +294,8 @@ pub unsafe fn gancho(k: &KBDLLHOOKSTRUCT, desce: bool) -> bool {
         }
         Faz::Janela(a) => {
             // As que mexem numa janela só precisam dela; as que mexem em todas, não.
-            let h = que_se_arruma();
+            // A que já está em tela cheia não tem mais moldura, e é ela que volta.
+            let h = que_se_arruma().or_else(|| Some(GetAncestor(GetForegroundWindow(), GA_ROOT)).filter(|h| a == Atalho::TelaCheia && crate::encaixe::em_tela_cheia_nossa(*h)));
             let foi = !crate::guarda_tv::armada() && (h.is_some() || !a.numa_so());
             if foi {
                 sem_funcao();
@@ -320,7 +330,7 @@ fn tecla(vk: VIRTUAL_KEY, sobe: bool) -> INPUT {
 }
 
 /// Uma tecla sem função no meio: quem ouve deixa de ver um toque sozinho no Alt ou na tecla Windows.
-unsafe fn sem_funcao() {
+pub(crate) unsafe fn sem_funcao() {
     let t = VIRTUAL_KEY(0xE8);
     apertar(&[tecla(t, false), tecla(t, true)]);
 }
