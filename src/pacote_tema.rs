@@ -327,28 +327,11 @@ fn trazer(tema: Tema, link: &str, como: Option<&str>, usar: impl FnOnce(&Path) -
     r
 }
 
-/// A janela do Windows de escolher arquivos. `None`: a pessoa desistiu.
+/// A pessoa escolhe os arquivos, na janela de arquivos do Matrix. `None`: ela desistiu.
 pub fn escolher(dona: isize) -> Option<Vec<PathBuf>> {
-    use windows::core::w;
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
-    use windows::Win32::UI::Shell::{Common::COMDLG_FILTERSPEC, FileOpenDialog, IFileOpenDialog, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, SIGDN_FILESYSPATH};
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        d.SetOptions(d.GetOptions().ok()? | FOS_ALLOWMULTISELECT | FOS_FILEMUSTEXIST).ok()?;
-        d.SetTitle(w!("Intro e sons do tema")).ok()?;
-        d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: w!("Vídeo, sons ou pacote"), pszSpec: w!("*.mp4;*.m4v;*.mov;*.wmv;*.wav;*.mp3;*.m4a;*.wma;*.flac;*.zip;*.pext;*.pthm") }]).ok()?;
-        d.Show(HWND(dona as *mut _)).ok()?;
-        let itens = d.GetResults().ok()?;
-        let mut v = Vec::new();
-        for i in 0..itens.GetCount().ok()? {
-            let nome = itens.GetItemAt(i).ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-            if let Ok(t) = nome.to_string() { v.push(PathBuf::from(t)); }
-            CoTaskMemFree(Some(nome.0 as *const _));
-        }
-        Some(v)
-    }
+    use crate::arquivos::{escolher, Escolha, Tipo};
+    const TIPOS: &[&str] = &["mp4", "m4v", "mov", "wmv", "wav", "mp3", "m4a", "wma", "flac", "zip", "pext", "pthm"];
+    escolher(Escolha { titulo: "Escolha a intro e os sons do tema", tipo: Tipo::Varios, tipos: TIPOS, nome: String::new() }, dona)
 }
 
 /// Um som do disco como o motor da interface toca: 16 bits, um canal, 48 kHz. Cinco segundos

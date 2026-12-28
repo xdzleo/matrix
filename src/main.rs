@@ -38,6 +38,9 @@ mod central_avisos;
 mod telas_painel;
 mod arquivos;
 mod arquivos_acoes;
+mod arquivos_ajudante;
+mod arquivos_arrasto;
+mod arquivos_menu;
 mod arquivos_motor;
 mod arquivos_icones;
 mod arquivos_indice;
@@ -2555,9 +2558,9 @@ fn main() -> windows::core::Result<()> {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(area::ARG_PROPRIEDADES)) {
         std::process::exit(std::env::args_os().nth(2).map_or(2, |p| area::propriedades(std::path::Path::new(&p))));
     }
-    // Copiar, mover e mandar para a Lixeira, sem administrador: ver `arquivos_acoes`.
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(arquivos_acoes::ARG)) {
-        std::process::exit(std::env::args_os().nth(2).map_or(2, |p| arquivos_acoes::processo(std::path::Path::new(&p))));
+    // Mexer em arquivo, sem administrador: ver `arquivos_ajudante`.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(arquivos_ajudante::ARG)) {
+        std::process::exit(std::env::args_os().nth(2).map_or(2, |s| arquivos_ajudante::processo(&s)));
     }
     // A gravação do jogo, num processo à parte: ver `gravador`.
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(gravador::ARG)) {
@@ -5708,6 +5711,7 @@ unsafe fn run() -> windows::core::Result<()> {
         }
         if frame == 0 { boot_mark("laco: frente e telas divididas"); }
         if ui.esconder_barra && !background_test && !console_test { janelas_vivas::preparar(); }
+        arquivos::atender_escolha();
         if frame == 0 { boot_mark("laco: janelas vivas"); }
         let barras_a_cada = std::time::Duration::from_millis(if barras_mudou { BARRA_JA }
             else if active_game.is_some() && launcher_stage.is_none() && !DASHBOARD_REQUESTED.with(std::cell::Cell::get) && frente_das_barras != hwnd

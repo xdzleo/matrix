@@ -59,6 +59,9 @@ pub enum Onde {
     Rolagem,
     /// Um botão da pergunta.
     Botao(usize),
+    /// Os dois de quem está escolhendo um arquivo para o Matrix.
+    Confirmar,
+    Desistir,
 }
 
 /// O lugar de cada coisa, em pixels do painel.
@@ -224,8 +227,14 @@ impl Lateral {
 pub struct Pergunta {
     pub titulo: String,
     pub texto: String,
-    pub botoes: Vec<&'static str>,
+    /// Só os que se veem de uma vez, a partir do `de`.
+    pub botoes: Vec<String>,
+    pub de: usize,
+    /// Quantos há ao todo.
+    pub tantos: usize,
 }
+/// Um menu mais comprido do que isto rola.
+pub const BOTOES_A_VISTA: usize = 14;
 
 #[derive(Clone, PartialEq)]
 pub struct Cena {
@@ -255,10 +264,14 @@ pub struct Cena {
     /// O que dizer no lugar da lista.
     pub vazio: Option<(String, String)>,
     pub rodape: String,
+    /// Quanto da cópia já foi.
+    pub andamento: Option<f32>,
     pub dicas: Vec<(Vec<Button>, &'static str)>,
     pub controle: Family,
     pub foco: Option<Onde>,
     pub pergunta: Option<Pergunta>,
+    /// Escolhendo para o Matrix: o que o botão diz, e se já dá para apertá-lo.
+    pub confirmar: Option<(String, bool)>,
 }
 
 pub const NOMES_DAS_COLUNAS: [&str; 4] = ["Nome", "Tipo", "Data", "Tamanho"];
@@ -343,14 +356,20 @@ impl Cena {
             }
             Onde::Item(i) => (i < self.total).then(|| m.item(i, self.total, self.rolagem)).and_then(|r| cortado(r, m.lista)),
             Onde::Rolagem => m.puxador(self.total, 0).map(|_| rect(m.lista.right(), m.lista.y, m.w - m.lista.right(), m.lista.h)),
-            Onde::Botao(i) => self.pergunta_em().1.get(i).copied(),
+            Onde::Confirmar | Onde::Desistir => {
+                self.confirmar.as_ref()?;
+                let (w, x) = (m.u(230.), m.w - m.u(BORDA));
+                let (w, x) = if o == Onde::Confirmar { (w, x - w) } else { (m.u(110.), x - w - m.u(118.)) };
+                Some(rect(x, m.h - m.u(PE) + m.u(6.), w, m.u(PE) - m.u(12.)))
+            }
+            Onde::Botao(i) => self.pergunta_em().1.get(i.checked_sub(self.pergunta.as_ref()?.de)?).copied(),
         }
     }
 
     /// O que há neste ponto do painel.
     pub fn em(&self, p: (f32, f32)) -> Option<Onde> {
-        if self.pergunta.is_some() {
-            return (0..self.pergunta_em().1.len()).map(Onde::Botao).find(|o| self.lugar(*o).is_some_and(|r| dentro(&r, p)));
+        if let Some(q) = &self.pergunta {
+            return (q.de..q.de + q.botoes.len()).map(Onde::Botao).find(|o| self.lugar(*o).is_some_and(|r| dentro(&r, p)));
         }
         let m = &self.medidas;
         if dentro(&m.lista, p) {
@@ -360,7 +379,7 @@ impl Cena {
         (0..n)
             .map(Onde::Fechar)
             .chain((0..n).map(Onde::Aba))
-            .chain([Onde::NovaAba, Onde::Voltar, Onde::Avancar, Onde::Subir, Onde::Busca, Onde::Modo, Onde::Rolagem])
+            .chain([Onde::NovaAba, Onde::Voltar, Onde::Avancar, Onde::Subir, Onde::Busca, Onde::Modo, Onde::Rolagem, Onde::Confirmar, Onde::Desistir])
             .chain((0..self.trilha.len()).map(Onde::Trilha))
             .chain((0..4).map(Onde::Coluna))
             .chain(self.lateral.iter().filter_map(|l| l.qual).map(Onde::Lugar))
@@ -437,6 +456,8 @@ pub struct Painel {
     rodape: Layer,
     puxador: Layer,
     pergunta: Layer,
+    /// O que se arrasta, junto do cursor.
+    levado: Layer,
     lateral: Layer,
     lateral_corte: ContainerVisual,
     corte: ContainerVisual,
@@ -540,10 +561,10 @@ impl Painel {
             casa.Children()?.InsertAtTop(&l.visual)?;
             Ok(l)
         };
-        let (topo, cabecalho, vazio, rodape, puxador, pergunta) = (folha()?, folha()?, folha()?, folha()?, folha()?, folha()?);
+        let (topo, cabecalho, vazio, rodape, puxador, pergunta, levado) = (folha()?, folha()?, folha()?, folha()?, folha()?, folha()?, folha()?);
         let mut fontes = Fontes::default();
         unsafe { fontes.acertar((k * ALTURA).round() as i32) };
-        Ok(Painel { gfx, alvo, vidro, luz, aceso: false, gota, anel, topo, cabecalho, vazio, rodape, puxador, pergunta, lateral, lateral_corte, corte, lista, base: 0, vivas: Vec::new(), livres: Vec::new(), saindo: Vec::new(), fontes, botoes: Botoes::default(), cena: None, marcas: VecDeque::new(), refazer_icones: false, desenhadas: 0 })
+        Ok(Painel { gfx, alvo, vidro, luz, aceso: false, gota, anel, topo, cabecalho, vazio, rodape, puxador, pergunta, levado, lateral, lateral_corte, corte, lista, base: 0, vivas: Vec::new(), livres: Vec::new(), saindo: Vec::new(), fontes, botoes: Botoes::default(), cena: None, marcas: VecDeque::new(), refazer_icones: false, desenhadas: 0 })
     }
 
     pub fn entrar(&self, de: (f32, f32)) {
@@ -674,7 +695,7 @@ impl Painel {
         if mudou(&|a| (a.lateral_subiu, a.lateral.is_empty()) != (c.lateral_subiu, c.lateral.is_empty())) {
             glide(&self.lateral.visual, 0., -c.lateral_subiu, m.follow().filter(|_| antes.is_some()))?;
         }
-        if mudou(&|a| (&a.rodape, &a.dicas, a.controle) != (&c.rodape, &c.dicas, c.controle)) {
+        if mudou(&|a| (&a.rodape, a.andamento, &a.dicas, a.controle, &a.confirmar) != (&c.rodape, c.andamento, &c.dicas, c.controle, &c.confirmar)) {
             self.pintar_rodape(c)?;
         }
         if mudou(&|a| (&a.vazio, a.medidas) != (&c.vazio, c.medidas)) {
@@ -966,9 +987,22 @@ impl Painel {
         self.rodape.visual.SetOffset(Vector3 { X: 0., Y: m.h - m.u(PE), Z: 0. })?;
         self.rodape.paint(m.w, m.u(PE), 1., |p: &mut Painter| {
             p.fill(rect(m.u(BORDA), 0., m.w - m.u(BORDA) * 2., 1.), 0., Color::WHITE.alpha(0.1));
+            if let Some(v) = c.andamento {
+                let h = m.u(3.).max(2.);
+                p.fill(rect(m.u(BORDA), 0., ((m.w - m.u(BORDA) * 2.) * v.clamp(0.01, 1.)).round(), h), h / 2., cor.acento);
+            }
             let (lado, h) = (m.u(24.), m.u(PE));
             // Da direita para a esquerda; o texto do rodapé fica com o resto.
             let mut x = m.w - m.u(BORDA) - m.u(4.);
+            if let Some((dito, pode)) = &c.confirmar {
+                let em = |o: Onde| c.lugar(o).map_or(rect(0., 0., 0., 0.), |r| rect(r.x, r.y - m.h + m.u(PE), r.w, r.h));
+                let (sim, nao) = (em(Onde::Confirmar), em(Onde::Desistir));
+                p.fill(sim, m.u(11.), if *pode { cor.acento.alpha(0.85) } else { Color::WHITE.alpha(0.06) });
+                letra(p, f.normal, dito, sim.inset(m.u(10.), 0.), if *pode { Color::BLACK.alpha(0.9) } else { cor.texto.alpha(0.4) }, Lado::Meio);
+                p.fill(nao, m.u(11.), Color::WHITE.alpha(0.08));
+                letra(p, f.normal, "Desistir", nao, cor.texto, Lado::Meio);
+                x = nao.x - m.u(14.);
+            }
             for ((_, rotulo), glifos) in c.dicas.iter().zip(&botoes).rev() {
                 let w = largura(f.pequena, rotulo) as f32 + 2.;
                 x -= w;
@@ -1024,8 +1058,14 @@ impl Painel {
             if let Some(b) = (!q.texto.is_empty()).then(|| ()).and_then(|()| escrever_assim(f.pequena, &q.texto, (r.w - m.u(44.)) as i32, m.u(66.) as i32, cor.texto.alpha(0.75), DT_WORDBREAK | DT_EDITCONTROL)) {
                 p.image_at(&b, r.x + m.u(22.), r.y + m.u(50.));
             }
+            // Há mais para cima ou para baixo.
+            for (ha, sinal, y) in [(q.de > 0, "\u{E70E}", r.y + m.u(38.)), (q.de + q.botoes.len() < q.tantos, "\u{E70D}", r.bottom() - m.u(17.))] {
+                if ha {
+                    letra(p, f.sinal, sinal, rect(r.x, y, r.w, m.u(16.)), cor.texto.alpha(0.7), Lado::Meio);
+                }
+            }
             for (i, (nome, b)) in q.botoes.iter().zip(&botoes).enumerate() {
-                let nele = c.foco == Some(Onde::Botao(i));
+                let nele = c.foco == Some(Onde::Botao(q.de + i));
                 p.fill(*b, m.u(12.), if nele { cor.acento.alpha(0.85) } else { Color::WHITE.alpha(0.08) });
                 letra(p, f.normal, nome, *b, if nele { Color::BLACK.alpha(0.9) } else { cor.texto }, Lado::Meio);
             }
@@ -1057,6 +1097,28 @@ impl Painel {
             Some(r) => self.gota.ir(r, &m),
             None => self.gota.sumir(&m),
         }
+    }
+
+    /// Escreve o que se arrasta: o que é, e o que soltar aqui faz. `None`: nada mais se arrasta.
+    pub fn levar(&self, dito: Option<(&str, &str)>) {
+        let _ = self.levado.visual.SetIsVisible(dito.is_some());
+        let (Some((o_que, faz)), Some(c)) = (dito, &self.cena) else { return };
+        let (m, f, cor) = (&c.medidas, &self.fontes, &c.cores);
+        let w = (largura(f.normal, o_que).max(largura(f.pequena, faz)) as f32 + m.u(30.)).min(m.u(340.));
+        let _ = self.levado.paint(w, m.u(54.), 1., |p: &mut Painter| {
+            let r = rect(0., 0., w, m.u(54.));
+            p.fill(r, m.u(12.), rgb(0x24201d).alpha(0.96));
+            p.stroke(r, m.u(12.), 1., cor.acento.alpha(0.7));
+            letra(p, f.normal, o_que, rect(m.u(14.), m.u(5.), w - m.u(28.), m.u(24.)), cor.texto, Lado::Esquerda);
+            letra(p, f.pequena, faz, rect(m.u(14.), m.u(28.), w - m.u(28.), m.u(20.)), cor.texto.alpha(0.75), Lado::Esquerda);
+        });
+    }
+    /// Ele vai com o cursor, sem mola: atrasado, pareceria solto.
+    pub fn levado_em(&self, p: (f32, f32)) {
+        let Some(c) = &self.cena else { return };
+        let m = &c.medidas;
+        let (x, y) = ((p.0 + m.u(16.)).min(m.w - m.u(200.)), (p.1 + m.u(18.)).min(m.h - m.u(56.)));
+        let _ = self.levado.visual.SetOffset(Vector3 { X: x.round(), Y: y.round(), Z: 0. });
     }
 
     /// O clarão do clique, ou do A.

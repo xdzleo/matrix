@@ -189,13 +189,23 @@ pub fn token_comum() -> Option<Fecha> {
 /// Ryujinx se recusa a rodar elevado, e um emulador que lê arquivos baixados não precisa
 /// disso. `None`: não houve como (sem a área de trabalho da pessoa, por exemplo).
 pub fn abrir_comum(exe: &Path, args: &[std::ffi::OsString], pasta: &Path) -> Option<windows::Win32::Foundation::HANDLE> {
+    abrir_comum_com(exe, args, pasta, None)
+}
+
+/// O mesmo, com a entrada e a saída dele ligadas a estes dois canos (que têm de poder ser herdados).
+pub fn abrir_comum_com(exe: &Path, args: &[std::ffi::OsString], pasta: &Path, canos: Option<[windows::Win32::Foundation::HANDLE; 2]>) -> Option<windows::Win32::Foundation::HANDLE> {
     use windows::core::{w, HSTRING, PWSTR};
     use windows::Win32::{Foundation::*, System::Threading::*, UI::WindowsAndMessaging::AllowSetForegroundWindow};
     unsafe {
         let token = token_comum()?;
         let mut linha = linha_de_comando(exe, args);
-        let mut area: Vec<u16> = w!("winsta0\\default").as_wide().iter().copied().chain([0]).collect();
-        let inicio = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, lpDesktop: PWSTR(area.as_mut_ptr()), ..Default::default() };
+        // Nos testes, a área separada de onde se chama: uma janela não pode ir parar na tela da pessoa.
+        let area = std::env::var("MATRIX_AREA_SEPARADA").ok().and_then(|_| area_daqui()).unwrap_or_else(|| "winsta0\\default".into());
+        let mut area: Vec<u16> = area.encode_utf16().chain([0]).collect();
+        let mut inicio = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, lpDesktop: PWSTR(area.as_mut_ptr()), ..Default::default() };
+        if let Some([entra, sai]) = canos {
+            (inicio.dwFlags, inicio.hStdInput, inicio.hStdOutput) = (STARTF_USESTDHANDLES, entra, sai);
+        }
         let mut feito = PROCESS_INFORMATION::default();
         CreateProcessWithTokenW(token.0, CREATE_PROCESS_LOGON_FLAGS(0), &HSTRING::from(exe), PWSTR(linha.as_mut_ptr()),
             CREATE_NO_WINDOW, None, &HSTRING::from(pasta), &inicio, &mut feito).ok()?;
@@ -204,6 +214,17 @@ pub fn abrir_comum(exe: &Path, args: &[std::ffi::OsString], pasta: &Path) -> Opt
         let _ = AllowSetForegroundWindow(feito.dwProcessId);
         Some(feito.hProcess)
     }
+}
+
+/// O nome da área de trabalho desta thread.
+fn area_daqui() -> Option<String> {
+    use windows::Win32::{Foundation::HANDLE, System::{StationsAndDesktops::*, Threading::GetCurrentThreadId}};
+    let mut b = [0u16; 128];
+    unsafe {
+        let d = GetThreadDesktop(GetCurrentThreadId()).ok()?;
+        GetUserObjectInformationW(HANDLE(d.0), UOI_NAME, Some(b.as_mut_ptr().cast()), std::mem::size_of_val(&b) as u32, None).ok()?;
+    }
+    Some(format!("winsta0\\{}", String::from_utf16_lossy(&b[..b.iter().position(|c| *c == 0)?])))
 }
 
 fn escapar_xml(texto: &str) -> String {

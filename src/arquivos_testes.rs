@@ -73,7 +73,7 @@ pub(crate) fn bombear(ms: u64) {
         std::thread::sleep(Duration::from_millis(1));
     }
 }
-fn passar() {
+pub(super) fn passar() {
     let mut m = MSG::default();
     unsafe {
         while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
@@ -83,7 +83,7 @@ fn passar() {
 }
 /// Até `f`, sem dormir: mede o tempo de verdade.
 #[track_caller]
-fn ate(f: impl Fn(&Janela) -> bool) -> Duration {
+pub(super) fn ate(f: impl Fn(&Janela) -> bool) -> Duration {
     let t = Instant::now();
     while !com(|j| f(j)).unwrap_or(false) {
         passar();
@@ -95,7 +95,7 @@ fn ate(f: impl Fn(&Janela) -> bool) -> Duration {
     }
     t.elapsed()
 }
-fn pronta(j: &Janela) -> bool {
+pub(super) fn pronta(j: &Janela) -> bool {
     j.a.chegou && !j.a.lendo && j.a.leitura.is_none()
 }
 pub(crate) fn ancora(w: i32, h: i32, altura: i32) -> Ancora {
@@ -112,7 +112,7 @@ pub(crate) fn ancora(w: i32, h: i32, altura: i32) -> Ancora {
     }
 }
 /// Abre em `p`, sem os lugares deste PC.
-fn abrir_em(p: &Path, a: Ancora, fundo: Option<windows::UI::Composition::CompositionBrush>, grade: bool) {
+pub(super) fn abrir_na_pasta(p: &Path, a: Ancora, fundo: Option<windows::UI::Composition::CompositionBrush>, grade: bool) {
     encerrar();
     let m = Memoria { abas: vec![Aba { aqui: Parada { caminho: p.into(), ..Default::default() }, ..Default::default() }], grade, ..Default::default() };
     let j = unsafe { Janela::nova(a, m, fundo) }.expect("a janela");
@@ -132,20 +132,20 @@ pub(crate) fn separada() {
     assert!(std::env::var_os("MATRIX_AREA_SEPARADA").is_some(), "rode por scripts/area-separada.py");
     crate::covers::init_com();
 }
-fn raiz() -> PathBuf {
+pub(super) fn raiz() -> PathBuf {
     PathBuf::from(std::env::var("MATRIX_MEDIR").expect("MATRIX_MEDIR: a pasta de teste"))
 }
-fn apertar(k: VIRTUAL_KEY) {
+pub(super) fn apertar(k: VIRTUAL_KEY) {
     let h = com(|j| j.hwnd).unwrap();
     unsafe { SendMessageW(h, WM_KEYDOWN, WPARAM(k.0 as usize), LPARAM(0)) };
 }
-fn escrever(s: &str) {
+pub(super) fn escrever(s: &str) {
     let h = com(|j| j.hwnd).unwrap();
     s.encode_utf16().for_each(|c| {
         unsafe { SendMessageW(h, WM_CHAR, WPARAM(c as usize), LPARAM(0)) };
     });
 }
-fn clicar(o: Onde) {
+pub(super) fn clicar(o: Onde) {
     em_dia();
     let (h, p) = com(|j| {
         let r = j.painel.cena.as_ref().unwrap().lugar(o).unwrap_or_else(|| panic!("{o:?} não se vê"));
@@ -160,7 +160,7 @@ fn clicar(o: Onde) {
     }
 }
 /// O que ficou para o quadro seguinte, já.
-fn em_dia() {
+pub(super) fn em_dia() {
     com(|j| {
         if j.falta_pintar {
             j.pintar();
@@ -171,7 +171,7 @@ fn na_tela_agora() -> Vec<String> {
     em_dia();
     com(|j| j.painel.cena.as_ref().unwrap().linhas.iter().map(|l| l.1.nome.clone()).collect()).unwrap()
 }
-fn foco() -> Option<Onde> {
+pub(super) fn foco() -> Option<Onde> {
     com(|j| j.foco).unwrap()
 }
 fn aqui() -> PathBuf {
@@ -210,7 +210,7 @@ fn a_janela_dos_arquivos_de_verdade() {
     separada();
     motor::testes::sem_copia_de_seguranca();
     let r = Arvore::nova("uso");
-    abrir_em(&r.0, ancora(1920, 1080, 60), None, false);
+    abrir_na_pasta(&r.0, ancora(1920, 1080, 60), None, false);
     ate(pronta);
     assert_eq!(na_tela_agora(), ["Fotos", "Jogos", "Ação.txt", "jogo.iso", "nota.txt"]);
     let direcao = |d| assert!(entrada(Kind::Move(d)).is_empty());
@@ -249,10 +249,10 @@ fn a_janela_dos_arquivos_de_verdade() {
     entrada(Kind::Alternate);
     assert_eq!(com(|j| j.m.ordem), Some(Ordem::Tipo));
     (0..3).for_each(|_| drop(entrada(Kind::Alternate)));
-    // As opções da pasta: a última é a aba nova.
+    // As opções da pasta: a dos outros programas e as propriedades vêm por último.
     entrada(Kind::Menu);
-    assert_eq!(com(|j| j.botoes().last().copied()).unwrap(), Some("Nova aba"));
-    com(|j| j.foco = Some(Onde::Botao(j.botoes().len() - 1)));
+    assert_eq!(com(|j| j.botoes().last().cloned()).unwrap().as_deref(), Some("Propriedades"));
+    com(|j| j.foco = Some(Onde::Botao(j.botoes().iter().position(|b| b == "Nova aba").unwrap())));
     entrada(Kind::Accept);
     ate(pronta);
     assert_eq!(com(|j| (j.m.abas.len(), j.m.aba)), Some((2, 1)));
@@ -275,7 +275,7 @@ fn a_janela_dos_arquivos_de_verdade() {
     assert!(!aberto());
 
     // O TECLADO E O MOUSE.
-    abrir_em(&r.0, ancora(1920, 1080, 60), None, false);
+    abrir_na_pasta(&r.0, ancora(1920, 1080, 60), None, false);
     ate(pronta);
     clicar(Onde::Item(0));
     assert_eq!((foco(), aqui()), (Some(Onde::Item(0)), r.0.clone()), "um clique só escolhe");
@@ -373,7 +373,7 @@ fn mexer_nos_arquivos_pela_janela() {
     for n in ["a.txt", "b.txt", "c.txt", "d.tar.gz"] {
         std::fs::write(pasta.join(n), n).unwrap();
     }
-    abrir_em(&pasta, ancora(1920, 1080, 60), None, false);
+    abrir_na_pasta(&pasta, ancora(1920, 1080, 60), None, false);
     ate(pronta);
     let t = |k: VIRTUAL_KEY, ctrl: bool, shift: bool| drop(com(|j| tecla(j, k, ctrl, false, shift)));
     let focar = |n: &str| com(|j| {
@@ -445,7 +445,7 @@ fn mexer_nos_arquivos_pela_janela() {
     focar("c.txt");
     entrada(Kind::Menu);
     let botoes = com(|j| j.botoes()).unwrap();
-    assert!(botoes.starts_with(&["Abrir", "Escolher vários", "Copiar", "Recortar"]) && botoes.contains(&"Mudar o nome") && botoes.contains(&"Mandar para a Lixeira"), "{botoes:?}");
+    assert!(botoes.join("|").starts_with("Abrir|Escolher vários|Copiar|Recortar|") && ["Mudar o nome", "Mandar para a Lixeira"].iter().all(|b| botoes.iter().any(|x| x == b)), "{botoes:?}");
     entrada(Kind::Move(Direction::Down));
     entrada(Kind::Accept);
     assert_eq!(nomes(), ["c.txt"]);
@@ -473,7 +473,7 @@ fn o_disco_que_sai_nao_trava() {
     let letra = HSTRING::from(format!("{}:", (b'A' + livre as u8) as char));
     let alvo = HSTRING::from(r.0.as_os_str());
     unsafe { DefineDosDeviceW(DEFINE_DOS_DEVICE_FLAGS(0), &letra, &alvo).unwrap() };
-    abrir_em(Path::new(&format!(r"{letra}\")), ancora(1920, 1080, 60), None, false);
+    abrir_na_pasta(Path::new(&format!(r"{letra}\")), ancora(1920, 1080, 60), None, false);
     ate(pronta);
     assert_eq!(na_tela_agora().len(), 5);
     unsafe { DefineDosDeviceW(DDD_REMOVE_DEFINITION, &letra, &alvo).unwrap() };
@@ -488,10 +488,10 @@ fn o_disco_que_sai_nao_trava() {
 
 /* ---------------- as medidas ---------------- */
 
-fn ms(d: Duration) -> f64 {
+pub(super) fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1e3
 }
-fn resumo(nome: &str, mut v: Vec<f64>) {
+pub(super) fn resumo(nome: &str, mut v: Vec<f64>) {
     v.sort_by(f64::total_cmp);
     eprintln!("{nome:<58} mediana {:>8.2}  pior {:>8.2}  ({} vezes)", v[v.len() / 2], v[v.len() - 1], v.len());
 }
@@ -512,7 +512,7 @@ fn medir_a_janela() {
     let raiz = raiz();
     let tela = || ancora(3840, 2160, 120);
     // Aquece o que é de uma vez por programa (letras, compositor).
-    abrir_em(&raiz.join("100"), tela(), None, false);
+    abrir_na_pasta(&raiz.join("100"), tela(), None, false);
     ate(pronta);
     bombear(1500);
     encerrar();
@@ -524,7 +524,7 @@ fn medir_a_janela() {
         for _ in 0..15 {
             encerrar();
             let t = Instant::now();
-            abrir_em(&p, tela(), None, false);
+            abrir_na_pasta(&p, tela(), None, false);
             abre.push(ms(t.elapsed()));
             ate(|j| j.painel.cena.as_ref().is_some_and(|c| !c.linhas.is_empty()));
             primeira.push(ms(t.elapsed()));
@@ -581,7 +581,7 @@ fn medir_a_janela() {
     }
     // Quanto disso é do tamanho da tela.
     for (w, h, barra) in [(1280, 720, 40), (1920, 1080, 60), (3840, 2160, 120)] {
-        abrir_em(&raiz.join("100"), ancora(w, h, barra), None, false);
+        abrir_na_pasta(&raiz.join("100"), ancora(w, h, barra), None, false);
         ate(pronta);
         bombear(1000);
         eprintln!("{w}x{h}: memória privada aberta {:.1} MB", privada());
@@ -811,7 +811,7 @@ fn medir_a_memoria() {
     let tela = || ancora(3840, 2160, 120);
     let abrir = |p: &str, grade: bool| {
         let t = Instant::now();
-        abrir_em(&raiz.join(p), tela(), None, grade);
+        abrir_na_pasta(&raiz.join(p), tela(), None, grade);
         ate(|j| j.painel.cena.as_ref().is_some_and(|c| !c.linhas.is_empty()));
         let primeira = ms(t.elapsed());
         ate(pronta);
@@ -1069,12 +1069,14 @@ fn fotos_dos_arquivos() {
                     }
                 })
                 .unwrap();
-            abrir_em(caminho, ancora(w, h, altura), Some(folha.brush().cast().unwrap()), grade);
+            abrir_na_pasta(caminho, ancora(w, h, altura), Some(folha.brush().cast().unwrap()), grade);
             com(|j| {
                 j.lugares = de_mentira();
                 j.repintar();
             });
             ate(pronta);
+            // O que está debaixo do cursor é o que já foi desenhado.
+            em_dia();
             com(|j| {
                 mexer(j);
                 j.repintar();
@@ -1130,6 +1132,27 @@ fn fotos_dos_arquivos() {
             j.pergunta = Some(Questao::Instalar(p.join("jogo.iso")));
             j.foco = Some(Onde::Botao(0));
         });
+        foto("arrasto", &p, false, &|j| {
+            let l = j.medidas.lista;
+            j.comecar_arrasto(4, (l.x + 200., l.y + 150.));
+            j.arrastar(Some((l.x + 220., l.y + 60.)), (false, false));
+        });
+        foto("programas", &p, false, &|j| {
+            let v = (0..20).map(|i| crate::arquivos_menu::Item { nome: format!("Opção {i} de um programa"), qual: i, abre: i % 5 == 0 }).collect();
+            j.perguntar(Questao::Programas("Roteiro & dicas.txt".into(), vec![v]), 16);
+            j.mostrar_o_botao();
+        });
+        foto("escolher", &p, false, &|j| {
+            let e = Escolha { titulo: "Escolha a intro e os sons do tema", tipo: Tipo::Varios, tipos: &["mp3", "zip"], nome: String::new() };
+            j.escolha = Some((e, std::sync::mpsc::channel().0));
+            j.controle = true;
+            j.ler_pasta(None);
+        });
+        foto("copiando", &p, false, &|j| {
+            obras().push((1, Fazer::Copiar, Andamento { parte: 0.42, nome: "jogo.iso".into() }, Default::default()));
+            j.repintar();
+        });
+        obras().clear();
         foto("busca", &p, false, &|j| j.buscar("nada disto".into()));
     }
     let _ = std::fs::remove_dir_all(&r);

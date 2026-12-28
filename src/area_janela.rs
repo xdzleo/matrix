@@ -543,7 +543,8 @@ pub fn propriedades(caminho: &Path) -> i32 {
 }
 
 fn pedir(p: acoes::Pedido) {
-    acoes::fazer(p, |f| entregar(Volta::Fez(f)));
+    // O andamento não tem onde aparecer aqui; a pergunta do Windows, quando há, é uma janela dele.
+    acoes::fazer(p, |_| (), |f| entregar(Volta::Fez(f)));
 }
 
 unsafe fn feito(f: Fim) {
@@ -589,7 +590,7 @@ unsafe fn colar(h: HWND, casa: Option<Casa>) {
     }).flatten() else { return };
     let quem = h.0 as usize;
     let p = acoes::Pedido { fazer: if mover { Fazer::Mover } else { Fazer::Copiar }, itens, para, nome: OsString::new() };
-    acoes::fazer(p, move |f| {
+    acoes::fazer(p, |_| (), move |f| {
         if mover && f == Fim::Feito {
             acoes::esvaziar_a_area(HWND(quem as *mut _), numero);
         }
