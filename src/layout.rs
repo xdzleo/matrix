@@ -2065,6 +2065,10 @@ pub struct UiState {
     pub area_de_trabalho: bool,
     /// Win+Shift+S é o recorte do Matrix (ver `recorte`).
     pub recorte: bool,
+    /// Alt+Tab, Win+V e Win+R do Matrix (ver `teclas`). Desligados de fábrica.
+    pub alt_tab: bool,
+    pub copiados: bool,
+    pub executar: bool,
     /// Os arquivos do PC na busca do menu Iniciar (ver `indice_arquivos`).
     pub achar_arquivos: bool,
     /// A zona morta do mouse do controle, em %.
@@ -2304,6 +2308,9 @@ impl Default for UiState {
             painel_win_a: false,
             area_de_trabalho: false,
             recorte: false,
+            alt_tab: false,
+            copiados: false,
+            executar: false,
             achar_arquivos: true,
             zona_morta: 0,
             teclado_opacidade: crate::teclado_flutuante::OPACIDADE_DE_FABRICA,

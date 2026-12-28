@@ -336,6 +336,38 @@ pub fn abrir(ancora: Ancora) -> bool {
     true
 }
 
+/// Abre já nesta pasta, na aba de agora. Já aberta, só vai até ela.
+pub fn abrir_em(ancora: Ancora, pasta: &Path) -> bool {
+    if aberto() {
+        com(|j| j.ir(pasta.to_path_buf(), false));
+        return true;
+    }
+    encerrar();
+    MEMORIA.with(|m| {
+        let mut m = m.borrow_mut();
+        let i = m.aba;
+        let nova = Parada { caminho: pasta.to_path_buf(), ..Default::default() };
+        match m.abas.get_mut(i) {
+            Some(a) if a.aqui.caminho == nova.caminho => {}
+            Some(a) => {
+                let de = std::mem::replace(&mut a.aqui, nova);
+                a.atras.push(de);
+                a.frente.clear();
+            }
+            None => {
+                m.abas.push(Aba { aqui: nova, ..Default::default() });
+                m.aba = m.abas.len() - 1;
+            }
+        }
+    });
+    abrir(ancora)
+}
+
+#[cfg(test)]
+pub fn pasta_aberta() -> Option<PathBuf> {
+    com(|j| j.aqui().to_path_buf())
+}
+
 fn reler_lugares() {
     // Um pedido por vez: um disco preso não pode juntar uma thread a cada pendrive.
     static LENDO: AtomicBool = AtomicBool::new(false);

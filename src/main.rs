@@ -53,6 +53,14 @@ mod rapido;
 mod rapido_pc;
 mod programas;
 mod programas_painel;
+mod teclas;
+mod troca_vidro;
+mod copiados;
+mod copiados_vidro;
+mod campo_texto;
+mod executar;
+mod executar_vidro;
+mod vidro_solto;
 mod modo_jogo;
 mod arranjo_vidro;
 mod arrasto;
@@ -634,6 +642,9 @@ fn save_prefs(ui: &layout::UiState) {
         painel_win_a: ui.painel_win_a,
         area_de_trabalho: ui.area_de_trabalho,
         recorte: ui.recorte,
+        alt_tab: ui.alt_tab,
+        copiados: ui.copiados,
+        executar: ui.executar,
         achar_arquivos: ui.achar_arquivos,
         zona_morta: ui.zona_morta,
         teclado_opacidade: ui.teclado_opacidade,
@@ -4034,6 +4045,9 @@ unsafe fn run() -> windows::core::Result<()> {
     ui.painel_win_a = preferences.painel_win_a;
     ui.area_de_trabalho = preferences.area_de_trabalho;
     ui.recorte = preferences.recorte;
+    ui.alt_tab = preferences.alt_tab;
+    ui.copiados = preferences.copiados;
+    ui.executar = preferences.executar;
     ui.achar_arquivos = preferences.achar_arquivos;
     ui.zona_morta = preferences.zona_morta;
     ui.teclado_opacidade = preferences.teclado_opacidade;
@@ -5356,7 +5370,7 @@ unsafe fn run() -> windows::core::Result<()> {
     // Uma barra de tarefas que uma versão antiga deixou escondida (a Vitrine caiu com um jogo
     // cobrindo a TV) volta agora, se estiver numa tela de verdade; e ao fechar, a guarda solta
     // todas como o Explorer as queria.
-    struct Barras; impl Drop for Barras { fn drop(&mut self) { area::encerrar(); mouse_controle::encerrar(); iniciar::destruir(); telas_painel::destruir(); arquivos::destruir(); tarefas_painel::destruir(); rapido::destruir(); calendario::destruir(); programas_painel::destruir(); modo_jogo::encerrar(); barra_console::destruir(); vizinho_smooth::devolver_tudo(); barra_tarefas::soltar_tudo(); guarda_tv::restaurar_barras(); } }
+    struct Barras; impl Drop for Barras { fn drop(&mut self) { area::encerrar(); mouse_controle::encerrar(); iniciar::destruir(); telas_painel::destruir(); arquivos::destruir(); tarefas_painel::destruir(); rapido::destruir(); calendario::destruir(); programas_painel::destruir(); teclas::destruir(); modo_jogo::encerrar(); barra_console::destruir(); vizinho_smooth::devolver_tudo(); barra_tarefas::soltar_tudo(); guarda_tv::restaurar_barras(); } }
     guarda_tv::restaurar_barras();
     let _barras = Barras;
     if !background_test && !console_test { modo_jogo::recuperar(); }
@@ -5734,7 +5748,10 @@ unsafe fn run() -> windows::core::Result<()> {
                 }
             }
             barra_console::atualizar(tela_console, ui.esconder_barra && livre && !background_test && !console_test, outras);
-            tecla_windows::armar(!background_test && !console_test && !barra_console::telas_a_vista().is_empty());
+            copiados_vidro::vigiar();
+            executar_vidro::vigiar();
+            teclas::acertar(if background_test || console_test { 0 } else { teclas::opcoes(&ui) }, hwnd, &game_roots);
+            tecla_windows::armar(!background_test && !console_test && (teclas::quer_gancho() || !barra_console::telas_a_vista().is_empty()));
             arrasto::acertar(ui.arranjos && !background_test && !console_test, ui.nascer_aqui && !background_test && !console_test);
             if let Some(desde) = apps_na_area {
                 let tela = tela_console.0 as isize;
@@ -8337,6 +8354,24 @@ unsafe fn run() -> windows::core::Result<()> {
                 dirty=true;
                 continue;
             }
+            /* O QUE FOI COPIADO, igual. */
+            if copiados_vidro::aberto() && !matches!(event.kind,input::Kind::Guide|input::Kind::GuideHold|input::Kind::ControllerChanged(_)) {
+                copiados_vidro::entrada(event.kind);
+                dirty=true;
+                continue;
+            }
+            /* E O EXECUTAR. */
+            if executar_vidro::aberto() && !matches!(event.kind,input::Kind::Guide|input::Kind::GuideHold|input::Kind::ControllerChanged(_)) {
+                executar_vidro::entrada(event.kind);
+                dirty=true;
+                continue;
+            }
+            /* O ALT+TAB DO TECLADO, para quem pegou o controle no meio da escolha. */
+            if troca_vidro::aberto() && !matches!(event.kind,input::Kind::Guide|input::Kind::GuideHold|input::Kind::ControllerChanged(_)) {
+                troca_vidro::entrada(event.kind);
+                dirty=true;
+                continue;
+            }
             /* A BARRA DO CONSOLE EM FOCO fica com os botões (o Xbox/PS continua daqui). */
             if barra_console::focada() && !matches!(event.kind,input::Kind::Guide|input::Kind::GuideHold|input::Kind::ControllerChanged(_)) {
                 if let Some(acao)=barra_console::entrada(event.kind) { barra_acoes.push(acao); }
@@ -8804,6 +8839,14 @@ unsafe fn run() -> windows::core::Result<()> {
         } else if (pending.guide || pending.guide_hold) && (rapido::aberto() || calendario::aberto()) {
             rapido::fechar();
             calendario::fechar();
+            if !pending.guide_hold {pending.guide=false;pending.guide_at=None;}
+            dirty=true;
+        } else if (pending.guide || pending.guide_hold) && executar_vidro::aberto() {
+            executar_vidro::fechar();
+            if !pending.guide_hold {pending.guide=false;pending.guide_at=None;}
+            dirty=true;
+        } else if (pending.guide || pending.guide_hold) && copiados_vidro::aberto() {
+            copiados_vidro::fechar();
             if !pending.guide_hold {pending.guide=false;pending.guide_at=None;}
             dirty=true;
         } else if (pending.guide || pending.guide_hold) && barra_console::focada() {
@@ -11288,6 +11331,18 @@ unsafe fn run() -> windows::core::Result<()> {
                     }
                     /* TELA CHEIA SEMPRE. Desligar tira as marcas de escala que a
                      * Vitrine pôs; as resoluções corrigidas ficam (há a cópia .vitrine.bak). */
+                    (layout::SettingsSection::Tela, row) if row > settings_screen::screen_choices(&ui).len() + 12 => {
+                        ui.executar = !ui.executar;
+                        save_prefs(&ui);
+                    }
+                    (layout::SettingsSection::Tela, row) if row > settings_screen::screen_choices(&ui).len() + 11 => {
+                        ui.copiados = !ui.copiados;
+                        save_prefs(&ui);
+                    }
+                    (layout::SettingsSection::Tela, row) if row > settings_screen::screen_choices(&ui).len() + 10 => {
+                        ui.alt_tab = !ui.alt_tab;
+                        save_prefs(&ui);
+                    }
                     (layout::SettingsSection::Tela, row) if row > settings_screen::screen_choices(&ui).len() + 9 => {
                         ui.recorte = !ui.recorte;
                         save_prefs(&ui);

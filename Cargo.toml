@@ -217,6 +217,8 @@ features = [
   "Win32_Devices_DeviceAndDriverInstallation",
   "Win32_Devices_Properties",
   "Win32_Storage_FileSystem",
+  # O histórico do que foi copiado fica comprimido na memória (`copiados.rs`).
+  "Win32_Storage_Compression",
   "Win32_Storage_Packaging_Appx",
   "Win32_System_IO",
   "Win32_System_Ioctl",

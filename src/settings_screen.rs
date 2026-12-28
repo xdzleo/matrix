@@ -669,6 +669,24 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
                 ),
             }
         }
+        (Section::Tela, i) if i > screen_choices(ui).len() + 12 => (
+            "Win+R abre o Executar do Matrix",
+            "Programas, pastas e endereços, com histórico e sugestões. Abre sem administrador; Ctrl+Shift+Enter pede ao Windows.",
+            icon::APPS,
+            End::Toggle(ui.executar),
+        ),
+        (Section::Tela, i) if i > screen_choices(ui).len() + 11 => (
+            "Win+V mostra o que foi copiado",
+            "Os últimos textos e imagens, para colar de novo. Fica só na memória, até o Matrix fechar, e as senhas dos gerenciadores não entram.",
+            icon::APPS,
+            End::Toggle(ui.copiados),
+        ),
+        (Section::Tela, i) if i > screen_choices(ui).len() + 10 => (
+            "Alt+Tab do Matrix",
+            "A troca de janela do teclado em vidro, com a imagem ao vivo de cada uma. Em jogo com tela exclusiva ou anti-cheat, responde a do Windows.",
+            icon::APPS,
+            End::Toggle(ui.alt_tab),
+        ),
         (Section::Tela, i) if i > screen_choices(ui).len() + 9 => (
             "Win+Shift+S recorta pelo Matrix",
             "A tela congela na hora e você escolhe um pedaço, uma janela ou a tela, com mouse, teclado ou controle. Na barra, é o clique do analógico direito.",
@@ -908,7 +926,7 @@ pub fn action_count(section: Section, ui: &UiState) -> usize {
     match section {
         Section::Fontes => FONTES_ACTIONS + ui.sources.len(),
         Section::Xbox => XBOX_ACTIONS + ui.loja_contas.len() + ui.xbox_contas.len(),
-        Section::Tela => screen_choices(ui).len() + 11,
+        Section::Tela => screen_choices(ui).len() + 14,
         Section::Bloqueio => ui.tranca.bloqueio.len(),
         Section::Energia => ui.tranca.energia.len(),
         Section::Controle => section.actions() + ui.aparelhos.len() + crate::baterias::sem_linha(&ui.aparelhos, &ui.baterias).count(),
