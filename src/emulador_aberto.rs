@@ -416,13 +416,13 @@ impl Olhar {
 
 /// Olha o emulador de tempos em tempos numa linha só dele: a sessão nunca espera por isto. Trocar
 /// de jogo pelo menu do próprio emulador também aparece aqui.
-pub struct Vigia { pub pid: u32, resposta: Arc<Mutex<Resposta>>, parar: Arc<AtomicBool>, desde: Instant }
+pub struct Vigia { pub pid: u32, resposta: Arc<Mutex<Resposta>>, parar: Arc<AtomicBool>, linha: Option<std::thread::Thread>, desde: Instant }
 
 impl Vigia {
     pub fn novo(pid: u32, exe: PathBuf) -> Self {
         let (resposta, parar) = (Arc::new(Mutex::new(Resposta::Procurando)), Arc::new(AtomicBool::new(false)));
         let (diz, para) = (resposta.clone(), parar.clone());
-        let _ = std::thread::Builder::new().name("vitrine-emulador-aberto".into()).spawn(move || {
+        let linha = std::thread::Builder::new().name("vitrine-emulador-aberto".into()).spawn(move || {
             let mut olhar = Olhar::default();
             let arquivo_da_lista = emulators::directory().join("classics.json");
             while !para.load(Ordering::Relaxed) {
@@ -437,13 +437,15 @@ impl Vigia {
                         None => {}
                     }
                 }
-                for _ in 0..12 {
-                    if para.load(Ordering::Relaxed) { return; }
-                    std::thread::sleep(Duration::from_millis(250));
+                // Dorme os três segundos de uma vez; quem larga o vigia o acorda.
+                let ate = Instant::now() + Duration::from_secs(3);
+                while let Some(falta) = ate.checked_duration_since(Instant::now()).filter(|f| !f.is_zero()) {
+                    if para.load(Ordering::Acquire) { return; }
+                    std::thread::park_timeout(falta);
                 }
             }
-        });
-        Self { pid, resposta, parar, desde: Instant::now() }
+        }).ok().map(|l| l.thread().clone());
+        Self { pid, resposta, parar, linha, desde: Instant::now() }
     }
     pub fn resposta(&self) -> Resposta {
         let r = self.resposta.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -451,7 +453,7 @@ impl Vigia {
         if r == Resposta::Procurando && self.desde.elapsed() > Duration::from_secs(6) { Resposta::Nenhum } else { r }
     }
 }
-impl Drop for Vigia { fn drop(&mut self) { self.parar.store(true, Ordering::Relaxed); } }
+impl Drop for Vigia { fn drop(&mut self) { self.parar.store(true, Ordering::Release); if let Some(l) = &self.linha { l.unpark(); } } }
 
 /// O vigia deste processo, começando um se ainda não há.
 pub fn vigiar<'a>(vigias: &'a mut Vec<Vigia>, pid: u32, exe: &Path) -> &'a Vigia {
