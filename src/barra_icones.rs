@@ -150,6 +150,11 @@ unsafe fn ler(chave: &str, lado: i32) -> Option<HBITMAP> {
         if id == crate::iniciar_apps::ARQUIVOS {
             return crate::arquivos_icones::da_pasta(lado);
         }
+        if id == crate::iniciar_apps::PROGRAMAS {
+            // O desenho de "Programas e Recursos" do Windows.
+            let dele = "::{26EE0668-A00A-44D7-9371-BEB064C98683}\\8\\::{7B81BE6A-CE2B-4676-A29E-EB907A5126C5}";
+            return do_arquivo(dele, lado).or_else(|| do_shell(dele, lado));
+        }
         let caminho = format!(r"shell:AppsFolder\{id}");
         return do_arquivo(&caminho, lado).or_else(|| do_shell(&caminho, lado));
     }

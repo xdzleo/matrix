@@ -24,6 +24,8 @@ const DE_FABRICA: usize = 12;
 
 /// A janela dos arquivos do Matrix, que o menu mostra como um app.
 pub const ARQUIVOS: &str = "matrix:arquivos";
+/// A lista para desinstalar programas, também.
+pub const PROGRAMAS: &str = "matrix:programas";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct App {
@@ -295,9 +297,11 @@ pub fn reler(pronto: fn()) {
             Vec::new()
         });
         if !apps.is_empty() {
-            // A janela dos arquivos do Matrix, no meio dos outros.
-            let i = apps.iter().position(|a| a.nome.to_lowercase().as_str() > "arquivos").unwrap_or(apps.len());
-            apps.insert(i, App { id: ARQUIVOS.into(), nome: "Arquivos".into(), ..Default::default() });
+            // As janelas do Matrix, no meio dos outros.
+            for (id, nome) in [(ARQUIVOS, "Arquivos"), (PROGRAMAS, "Desinstalar programas")] {
+                let i = apps.iter().position(|a| a.nome.to_lowercase() > nome.to_lowercase()).unwrap_or(apps.len());
+                apps.insert(i, App { id: id.into(), nome: nome.into(), ..Default::default() });
+            }
         }
         let uso = casar(&apps, &unsafe { anotados() });
         // Uma leitura que falhou não apaga a de antes.
@@ -307,7 +311,7 @@ pub fn reler(pronto: fn()) {
         LENDO.store(false, Release);
         pronto();
         // O clique num deles não procura mais nada (ver `abrir_direto`).
-        crate::abrir_direto::preparar(retrato().apps.iter().filter(|a| a.id != ARQUIVOS).map(|a| format!(r"shell:AppsFolder\{}", a.id)));
+        crate::abrir_direto::preparar(retrato().apps.iter().filter(|a| a.id != ARQUIVOS && a.id != PROGRAMAS).map(|a| format!(r"shell:AppsFolder\{}", a.id)));
     });
     if feito.is_err() {
         LENDO.store(false, Release);
