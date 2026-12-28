@@ -10,6 +10,10 @@ fn a_lista_de_verdade() {
     assert!(std::env::var_os("MATRIX_AREA_SEPARADA").is_some(), "rode por scripts/area-separada.py");
     unsafe {
         crate::covers::init_com();
+        // No Matrix o compositor já está ligado, pela barra: sem ele a conta seria a dele.
+        crate::barra_vidro::compositor().unwrap();
+        bombear(1500);
+        let zero = memoria();
         abrir();
         assert!(aberto(), "abre vazia também");
         bombear(500);
@@ -66,6 +70,7 @@ fn a_lista_de_verdade() {
         bombear(700);
 
         copiados::testes::encher();
+        bombear(3000);
         let antes = memoria();
         let mut v = Vec::new();
         for _ in 0..25 {
@@ -80,7 +85,7 @@ fn a_lista_de_verdade() {
         }
         medida("do pedido à lista na tela", v);
         bombear(3000);
-        eprintln!("depois de 25 vezes: {:+.1} MB", memoria() - antes);
+        eprintln!("memória, fechado: a primeira vez {:+.1} MB, mais 25 vezes {:+.1} MB", antes - zero, memoria() - antes);
         copiados::apagar_tudo();
         copiados::apagar_tudo();
     }

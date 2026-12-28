@@ -10,6 +10,10 @@ fn o_campo_de_verdade() {
     assert!(std::env::var_os("MATRIX_AREA_SEPARADA").is_some(), "rode por scripts/area-separada.py");
     unsafe {
         crate::covers::init_com();
+        // No Matrix o compositor já está ligado, pela barra: sem ele a conta seria a dele.
+        crate::barra_vidro::compositor().unwrap();
+        bombear(1500);
+        let zero = memoria();
         abrir();
         assert!(aberto());
         let h = com(|p| p.s.hwnd).unwrap();
@@ -78,6 +82,7 @@ fn o_campo_de_verdade() {
         bombear(600);
         assert!(PAINEL.with(|p| p.borrow().is_none()));
 
+        bombear(3000);
         let antes = memoria();
         let mut v = Vec::new();
         for _ in 0..25 {
@@ -91,7 +96,7 @@ fn o_campo_de_verdade() {
         }
         medida("do pedido ao campo na tela", v);
         bombear(3000);
-        eprintln!("depois de 25 vezes: {:+.1} MB", memoria() - antes);
+        eprintln!("memória, fechado: a primeira vez {:+.1} MB, mais 25 vezes {:+.1} MB", antes - zero, memoria() - antes);
 
         // Uma pasta, com a barra à vista: os arquivos do Matrix, já nela.
         use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTOPRIMARY};

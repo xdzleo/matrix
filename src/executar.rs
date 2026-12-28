@@ -108,11 +108,15 @@ fn achar(nome: &str, l: &Lugares) -> Option<PathBuf> {
     if nome.contains(['\\', '/']) {
         return com_extensao(&l.casa.join(p), l);
     }
-    (l.registrado)(nome).or_else(|| l.path.iter().find_map(|d| com_extensao(&d.join(nome), l))).or_else(|| com_extensao(&l.casa.join(p), l))
+    // No PATH, sem extensão não é programa do Windows: o Git tem lá um `notepad` que é um roteiro do bash.
+    (l.registrado)(nome).or_else(|| l.path.iter().find_map(|d| com_extensao(&d.join(nome), l).filter(|p| p.extension().is_some()))).or_else(|| com_extensao(&l.casa.join(p), l))
 }
 
 /// Uma pasta: absoluta, ou dentro da pasta da pessoa.
 fn pasta(s: &str, l: &Lugares) -> Option<PathBuf> {
+    if s.trim().is_empty() {
+        return None;
+    }
     // `C:` sozinho seria a pasta em que o disco está agora.
     let p = match s.as_bytes() {
         [d, b':'] if d.is_ascii_alphabetic() => PathBuf::from(format!("{s}\\")),

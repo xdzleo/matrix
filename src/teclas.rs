@@ -610,6 +610,20 @@ unsafe fn devolver(lado: i32) {
     }
 }
 
+/// O vidro do Win+V ou do Win+R não montou: o atalho é do Windows desta vez. O gancho não ouve a tecla mandada.
+pub fn devolver_atalho(qual: u8) {
+    let t = if qual == WIN_V { VK_V } else { VK_R };
+    unsafe {
+        let win = GetAsyncKeyState(VK_LWIN.0 as i32) >= 0 && GetAsyncKeyState(VK_RWIN.0 as i32) >= 0;
+        let mut v = vec![tecla(t, false), tecla(t, true)];
+        if win {
+            v.insert(0, tecla(VK_LWIN, false));
+            v.push(tecla(VK_LWIN, true));
+        }
+        apertar(&v);
+    }
+}
+
 /// As teclas (e se sobem) que faltam para o Windows ver um Alt+Tab.
 fn toque_devolvido(alt: bool, shift: bool) -> impl Iterator<Item = (VIRTUAL_KEY, bool)> {
     let com = |quer: bool, t: VIRTUAL_KEY, sobe: bool| quer.then_some((t, sobe));

@@ -8,7 +8,7 @@ impl Mentira {
         for d in ["casa\\Documentos", "casa\\notas", "um", "dois", "Com Espaço"] {
             std::fs::create_dir_all(r.join(d)).unwrap();
         }
-        for f in ["um\\notas.exe", "um\\ferramenta.bat", "dois\\ferramenta.exe", "dois\\painel.msc", "Com Espaço\\app.exe", "casa\\carta.txt", "Com.exe"] {
+        for f in ["um\\notas.exe", "um\\ferramenta.bat", "dois\\ferramenta.exe", "dois\\painel.msc", "um\\painel", "Com Espaço\\app.exe", "casa\\carta.txt", "Com.exe"] {
             std::fs::write(r.join(f), "").unwrap();
         }
         Mentira(r)
@@ -36,6 +36,7 @@ fn entende_programas_pastas_e_enderecos() {
     let programa = |c: &str, args: &str| Some(Alvo::Programa { caminho: r.join(c), args: args.into() });
     assert_eq!(e("ferramenta"), programa("um\\ferramenta.bat", ""), "a primeira pasta do PATH ganha");
     assert_eq!(e("ferramenta.exe /k dir c:\\"), programa("dois\\ferramenta.exe", "/k dir c:\\"));
+    assert_eq!(e("painel"), None, "sem extensão não é programa");
     assert_eq!(e(" painel.msc "), programa("dois\\painel.msc", ""));
     assert_eq!(e("notas"), programa("um\\notas.exe", ""), "o programa ganha da pasta com o mesmo nome");
     assert_eq!(e("registrado -x"), Some(Alvo::Programa { caminho: r"C:\Programas\Registrado.exe".into(), args: "-x".into() }));

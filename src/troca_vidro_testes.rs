@@ -57,7 +57,9 @@ fn a_troca_de_verdade() {
             .map(|n| CreateWindowExW(WINDOW_EX_STYLE(0), w!("matrix-mentira-troca"), &windows::core::HSTRING::from(format!("Janela de mentira {n}")), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 40 * n, 30 * n, 900, 300 + 80 * n, None, None, i, None).unwrap())
             .collect();
         let _ = ShowWindow(janelas[2], SW_SHOWMINNOACTIVE);
-        bombear(500);
+        // No Matrix o compositor já está ligado, pela barra: sem ele a conta seria a dele.
+        crate::barra_vidro::compositor().unwrap();
+        bombear(1500);
         let antes = memoria();
         let g = parado(4000);
         teclas::acertar(teclas::ALT_TAB, HWND::default(), &[]);
@@ -106,9 +108,6 @@ fn a_troca_de_verdade() {
             assert!(toca(VK_TAB, false, true));
             if n == 0 {
                 bombear(700);
-                let (raiz, t) = com(|v| (v.s.raiz.clone(), (v.s.janela.right - v.s.janela.left, v.s.janela.bottom - v.s.janela.top))).unwrap();
-                fotografar(&raiz, t, "troca.bmp");
-                bombear(500);
                 let com_foto = com(|v| (v.minis.ids().len(), v.minis.healthy(), v.sessao.lista.len())).unwrap();
                 assert_eq!(com_foto, (7, true, 8), "a minimizada fica com o ícone");
                 eprintln!("aberto e parado: {:.3} ms de processador por segundo; memória +{:.1} MB", parado(4000), memoria() - antes);
@@ -117,9 +116,13 @@ fn a_troca_de_verdade() {
             bombear_ate("Esc fechar", || !aberto());
             assert!(!toca(VK_LMENU, false, false));
             bombear(300);
+            if n == 0 {
+                bombear(3000);
+                eprintln!("fechado depois da primeira vez: memória {:+.1} MB", memoria() - antes);
+            }
         }
         assert_eq!(trocas(), 100, "Esc não troca");
-        bombear(1500);
+        bombear(3000);
         eprintln!("fechado depois de 25 vezes: memória {:+.1} MB", memoria() - antes);
         medida("segurado, do aperto à primeira imagem na tela (com 50 ms de espera)", abriu);
 
@@ -127,6 +130,9 @@ fn a_troca_de_verdade() {
         let i = || teclas::sessao().unwrap().i;
         assert!(toca(VK_TAB, true, true) && toca(VK_TAB, false, true));
         bombear_ate("o vidro abrir", aberto);
+        bombear(700);
+        let (raiz, t) = com(|v| (v.s.raiz.clone(), (v.s.janela.right - v.s.janela.left, v.s.janela.bottom - v.s.janela.top))).unwrap();
+        fotografar(&raiz, t, "troca.bmp");
         let de = i();
         for (k, para) in [(VK_TAB, de + 1), (VK_RIGHT, de + 2), (VK_LEFT, de + 1)] {
             assert!(toca(k, true, true) && toca(k, false, true));

@@ -88,7 +88,10 @@ pub fn abrir() {
     let volta = unsafe { GetForegroundWindow() }.0 as usize;
     let p = match unsafe { Painel::novo(crate::teclas::onde().0 as isize, volta) } {
         Ok(p) => p,
-        Err(e) => return eprintln!("copiados: o painel não montou ({e})"),
+        Err(e) => {
+            eprintln!("copiados: o painel não montou ({e})");
+            return crate::teclas::devolver_atalho(crate::teclas::WIN_V);
+        }
     };
     let h = p.s.hwnd;
     PAINEL.with(|c| *c.borrow_mut() = Some(p));
