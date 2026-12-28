@@ -2055,6 +2055,8 @@ pub struct UiState {
     /// A paleta de arranjos ao arrastar uma janela, e o app nascer na tela da pessoa (ver `arrasto`).
     pub arranjos: bool,
     pub nascer_aqui: bool,
+    /// Os arquivos do PC na busca do menu Iniciar (ver `indice_arquivos`).
+    pub achar_arquivos: bool,
     /// A zona morta do mouse do controle, em %.
     pub zona_morta: u8,
     /// A opacidade do teclado da área de trabalho, em %.
@@ -2288,6 +2290,7 @@ impl Default for UiState {
             controle_total: true,
             arranjos: true,
             nascer_aqui: true,
+            achar_arquivos: true,
             zona_morta: 0,
             teclado_opacidade: crate::teclado_flutuante::OPACIDADE_DE_FABRICA,
             games_background: false,
@@ -4529,8 +4532,8 @@ impl SettingsSection {
             // Uma linha por provedor, o automático, sincronizar tudo, a credencial e sair.
             SettingsSection::Nuvem => crate::settings_screen::NUVEM_SAIR + 1,
             SettingsSection::Celular => 1,
-            // Recuperação, configurações, encerrar, iniciar com o Windows e já na tela.
-            SettingsSection::Sistema => 5,
+            // Recuperação, configurações, encerrar, iniciar com o Windows, já na tela e os arquivos na busca.
+            SettingsSection::Sistema => 6,
             SettingsSection::Emulators => 1,
             // Mais um por monitor ligado: ver `settings_screen::action_count`.
             SettingsSection::Tela => 1,

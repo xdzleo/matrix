@@ -63,6 +63,8 @@ pub struct Escolhas {
 pub enum Entrada {
     App(App),
     Jogo(Jogo),
+    /// Um arquivo ou uma pasta do PC, só na busca.
+    Arquivo(crate::indice_arquivos::Achado),
 }
 
 impl Entrada {
@@ -70,12 +72,14 @@ impl Entrada {
         match self {
             Entrada::App(a) => &a.nome,
             Entrada::Jogo(j) => &j.nome,
+            Entrada::Arquivo(a) => &a.nome,
         }
     }
     pub fn chave(&self) -> String {
         match self {
             Entrada::App(a) => format!("app|{}", a.id),
             Entrada::Jogo(j) => format!("jogo|{}", j.alvo),
+            Entrada::Arquivo(a) => format!("arquivo|{}", a.caminho.to_string_lossy()),
         }
     }
     pub fn icone(&self) -> String {
@@ -83,6 +87,7 @@ impl Entrada {
             Entrada::App(a) => crate::barra_icones::do_app(&a.id),
             Entrada::Jogo(j) if j.capa.is_empty() => String::new(),
             Entrada::Jogo(j) => crate::barra_icones::da_capa(&j.capa),
+            Entrada::Arquivo(a) => crate::barra_icones::do_achado(std::path::Path::new(&a.caminho), a.pasta),
         }
     }
 }
@@ -247,6 +252,21 @@ pub fn buscar(q: &str, r: &Retrato, e: &Escolhas, jogos: &[Jogo]) -> Vec<Entrada
     }
     v.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.nome().len().cmp(&b.1.nome().len())));
     v.into_iter().map(|e| e.1).collect()
+}
+
+/// Os arquivos achados, depois dos apps e jogos. O atalho e o executável de um app que já está na
+/// lista não aparecem outra vez.
+pub fn por_arquivos(v: &mut Vec<Entrada>, achados: &[crate::indice_arquivos::Achado]) {
+    let mut novos = Vec::new();
+    for a in achados {
+        let caminho = a.caminho.to_string_lossy();
+        let atalho = a.nome.len().checked_sub(4).filter(|n| a.nome.get(*n..).is_some_and(|f| f.eq_ignore_ascii_case(".lnk"))).map(|n| &a.nome[..n]);
+        let ja = v.iter().any(|e| matches!(e, Entrada::App(p) if atalho.is_some_and(|n| igual(n, &p.nome)) || !p.alvo.is_empty() && igual(&p.alvo, &caminho)));
+        if !ja {
+            novos.push(Entrada::Arquivo(a.clone()));
+        }
+    }
+    v.extend(novos);
 }
 
 /* ---------------- a leitura, noutra thread ---------------- */
@@ -484,6 +504,15 @@ mod tests {
         assert!(matches!(&buscar("disc", &r, &e, &jogos)[..], [Entrada::Jogo(_)]));
         assert!(buscar("  ", &r, &e, &jogos).is_empty());
         assert_eq!(nomes(&separar(&r, &[])[0]), ["Bloco de Notas", "Calculadora", "Discord", "Firefox", "Steam"]);
+    }
+
+    #[test]
+    fn os_arquivos_vem_depois_e_sem_repetir_o_app() {
+        let achado = |nome: &str, caminho: &str| crate::indice_arquivos::Achado { nome: nome.into(), caminho: caminho.into(), pasta: false };
+        let mut v = buscar("fire", &exemplo(), &Escolhas::default(), &[]);
+        por_arquivos(&mut v, &[achado("Firefox.LNK", r"C:\Menu\Firefox.LNK"), achado("FF.exe", r"C:\FF.exe"), achado("fire.txt", r"C:\fire.txt"), achado("é.l", r"C:\é.l")]);
+        assert_eq!(nomes(&v), ["Firefox", "fire.txt", "é.l"]);
+        assert_eq!((v[1].chave(), v[1].icone()), (r"arquivo|C:\fire.txt".into(), "app:*tipo*.txt".into()));
     }
 
     #[test]

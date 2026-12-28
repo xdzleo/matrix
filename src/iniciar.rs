@@ -26,6 +26,7 @@
 use crate::barra_console::{Acao, Ancora, Jogo};
 use crate::console_model::PowerAction;
 use crate::iniciar_apps::{self as apps, Entrada, Escolhas};
+use crate::indice_arquivos::{self as indice, Achado};
 use crate::iniciar_vidro::{BLOQUEAR, Celula, Cena, Lista, Medidas, Modo, Onde, Painel, COLUNAS};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -45,6 +46,8 @@ const CHEGOU_LISTA: u32 = WM_APP + 0x41;
 const CHEGOU_ICONE: u32 = WM_APP + 0x42;
 /// O painel já se mexe, e espera o resto do desenho.
 const FALTAM_OS_APPS: u32 = WM_APP + 0x43;
+/// A busca nos arquivos do PC respondeu.
+const CHEGARAM_ARQUIVOS: u32 = WM_APP + 0x44;
 /// Os ícones chegam em rajada: um desenho serve a vários.
 const RELOGIO_DOS_ICONES: usize = 0x5661;
 /// O menu está parado: hora de montar todos os apps, um pedaço por vez.
@@ -95,6 +98,8 @@ struct Menu {
     /// O último a mexer foi o controle: mostra os botões dele.
     controle: bool,
     ponto: Option<(f32, f32)>,
+    /// Os arquivos do PC com o que se digitou; `None` com o índice deles fechado.
+    arquivos: Option<Vec<Achado>>,
 }
 
 thread_local! {
@@ -216,6 +221,7 @@ unsafe fn nascer(ancora: &Ancora) -> bool {
             armado: None,
             controle: false,
             ponto: None,
+            arquivos: None,
         })
     });
     true
@@ -237,6 +243,7 @@ pub fn abrir(ancora: Ancora, jogos: Vec<Jogo>, tudo: bool) -> bool {
             let _ = KillTimer(m.hwnd, RELOGIO_DO_FIM);
             // O painel da última vez, se ainda estava indo embora.
             m.painel = None;
+            m.largar_arquivos();
             m.volta = ancora.volta;
             m.ancora = ancora;
             m.jogos = jogos;
@@ -343,6 +350,7 @@ unsafe fn acabar(h: HWND) {
         m.painel = None;
         m.jogos = Vec::new();
         m.busca.clear();
+        m.largar_arquivos();
         m.todos = false;
         m.listar();
         let ficam = m.grade.iter().chain(&m.recentes).map(Entrada::icone).collect();
@@ -402,7 +410,8 @@ pub fn vigiar() {
 
 pub fn destruir() {
     ABERTO.store(0, Ordering::Release);
-    if let Some(m) = MENU.with(|m| m.borrow_mut().take()) {
+    if let Some(mut m) = MENU.with(|m| m.borrow_mut().take()) {
+        m.largar_arquivos();
         drop(m.painel);
         unsafe {
             let _ = DestroyWindow(m.hwnd);
@@ -515,6 +524,7 @@ impl Menu {
         } else {
             if self.buscando() {
                 self.grade = apps::buscar(&self.busca, &r, &self.escolhas, &self.jogos);
+                apps::por_arquivos(&mut self.grade, self.arquivos.as_deref().unwrap_or_default());
             } else {
                 let fixados = apps::fixados(&r, &self.escolhas, &crate::janelas_vivas::retrato().fixados);
                 self.recentes = apps::recentes(&r, &self.escolhas, &fixados, &self.jogos, COLUNAS);
@@ -523,6 +533,34 @@ impl Menu {
             self.lista = Lista { recentes: self.recentes.len(), ..Lista::corrida(self.grade.len(), medidas.colunas) };
         }
         self.lista.rolagem = rolagem.min(medidas.fim(&self.lista));
+    }
+
+    /// Pede os arquivos do que se busca agora. A resposta vem de outra thread; até lá, ficam os da letra
+    /// anterior que ainda servem, e nada pisca.
+    fn pedir_arquivos(&mut self) {
+        if !indice::ligado() || !self.buscando() {
+            // O índice fica à mão até o menu fechar: quem apagou a busca costuma digitar outra.
+            self.arquivos.iter_mut().for_each(Vec::clear);
+            return;
+        }
+        if self.arquivos.is_none() {
+            indice::abrir();
+        }
+        let busca = &self.busca;
+        self.arquivos.get_or_insert_with(Vec::new).retain(|a| indice::combina(busca, &a.nome));
+        indice::procurar(busca, || avisar(CHEGARAM_ARQUIVOS));
+    }
+
+    fn largar_arquivos(&mut self) {
+        if self.arquivos.take().is_some() {
+            indice::fechar();
+        }
+    }
+
+    /// A pasta de um arquivo achado: o nome sozinho não diz qual dos iguais é.
+    fn onde_esta(&self) -> Option<String> {
+        let Entrada::Arquivo(a) = self.entrada(self.sobre.or(self.foco)?)? else { return None };
+        std::path::Path::new(&a.caminho).parent().map(|p| p.display().to_string())
     }
 
     /// A letra acesa no trilho: a escolhida, a do foco ou a do topo da lista.
@@ -594,10 +632,10 @@ impl Menu {
             fechado: self.ancora.fechado,
             busca: self.busca.clone(),
             botao: if busca { "Limpar" } else if self.todos { "Fixados" } else { "Todos os apps" },
-            titulo: if !busca { "Fixados".into() } else { match self.grade.len() { 1 => "1 resultado".into(), n => format!("{n} resultados") } },
+            titulo: if !busca { "Fixados".into() } else { self.onde_esta().unwrap_or_else(|| match self.grade.len() { 1 => "1 resultado".into(), n => format!("{n} resultados") }) },
             grade,
             recentes: self.recentes.iter().map(celula).collect(),
-            vazio: if busca { "Nada com esse nome" } else if apps::retrato().apps.is_empty() { "Lendo os apps…" } else if self.todos { "Nada aqui ainda" } else { "Nada fixado. Em Todos os apps, o botão direito (ou o X) fixa." },
+            vazio: if busca && self.arquivos.is_some() && indice::montando() { "Nada ainda: os discos estão sendo lidos pela primeira vez…" } else if busca { "Nada com esse nome" } else if apps::retrato().apps.is_empty() { "Lendo os apps…" } else if self.todos { "Nada aqui ainda" } else { "Nada fixado. Em Todos os apps, o botão direito (ou o X) fixa." },
             foco: self.foco,
             armado: self.armado.map(|i| (i, aviso(i))),
             dicas: if self.controle { self.dicas() } else { Vec::new() },
@@ -682,6 +720,7 @@ impl Menu {
     /// O que mudou refaz as listas; o foco volta ao começo delas.
     fn relistar(&mut self) {
         self.lista.rolagem = 0;
+        self.pedir_arquivos();
         self.listar();
         (self.armado, self.sobre, self.letra) = (None, None, None);
         self.foco = self.foco_do_comeco();
@@ -824,6 +863,7 @@ impl Menu {
                     Feito::Espera(Acao::AbrirApp { id: a.id, nome: a.nome, exe: a.alvo, tela: self.ancora.tela })
                 }
                 Some(Entrada::Jogo(j)) => Feito::Espera(Acao::Jogar(j.alvo)),
+                Some(Entrada::Arquivo(a)) => Feito::Espera(Acao::Abrir { atalho: a.caminho.into(), exe: String::new(), tela: self.ancora.tela }),
                 None => Feito::Nada,
             },
         }
@@ -999,7 +1039,12 @@ unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
                     return;
                 }
                 m.ponto = Some(p);
+                let antes = m.sobre;
                 m.sobre = m.em(p);
+                if antes != m.sobre && m.buscando() && m.arquivos.as_ref().is_some_and(|a| !a.is_empty()) {
+                    // O título diz a pasta do que está debaixo do cursor.
+                    m.repintar();
+                }
                 // Arrastar pelo trilho passa por todas as letras.
                 if let (Some(Onde::Letra(_)), Some(Onde::Letra(i))) = (m.apertou, m.sobre) {
                     if m.apertou != m.sobre {
@@ -1094,6 +1139,23 @@ unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
             });
             return LRESULT(0);
         }
+        CHEGARAM_ARQUIVOS => {
+            com(|m| {
+                let Some((_, novos)) = indice::resposta().filter(|r| r.0 == m.busca) else { return };
+                let Some(antes) = m.arquivos.replace(novos) else { return m.arquivos = None };
+                if m.arquivos.as_ref() != Some(&antes) {
+                    let nada = m.grade.is_empty();
+                    m.listar();
+                    // O foco só anda se não havia onde pôr, ou se o lugar dele deixou de existir.
+                    if nada || matches!(m.foco, Some(Onde::Grade(i)) if i >= m.grade.len()) {
+                        m.foco = m.foco_do_comeco();
+                    }
+                    m.sobre = m.ponto.and_then(|p| m.em(p));
+                }
+                m.repintar();
+            });
+            return LRESULT(0);
+        }
         FALTAM_OS_APPS => {
             com(Menu::repintar);
             return LRESULT(0);
@@ -1167,6 +1229,7 @@ mod tests {
             armado: None,
             controle: true,
             ponto: None,
+            arquivos: None,
         }
     }
 

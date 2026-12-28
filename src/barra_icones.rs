@@ -19,6 +19,9 @@ const DA_CAPA: &str = "capa:";
 const DA_FOTO: &str = "foto:";
 /// E o de um app do menu Iniciar, pelo nome dele na pasta dos apps.
 const DO_APP: &str = "app:";
+/// E o de um arquivo achado na busca: o do tipo dele, igual para todos, ou o que o programa traz.
+const DO_TIPO: &str = "app:*tipo*";
+const DO_PROGRAMA: &str = "app:*exe*";
 
 #[derive(Default)]
 struct Guardados {
@@ -39,6 +42,17 @@ pub fn da_janela(h: usize) -> String {
 
 pub fn do_app(id: &str) -> String {
     format!("{DO_APP}{id}")
+}
+
+/// Um ícone por tipo, e não por arquivo: abrir cada um para saber o dele leria o disco, e chamaria
+/// extensões de outros programas para dentro do Matrix.
+pub fn do_achado(caminho: &std::path::Path, pasta: bool) -> String {
+    let tipo = caminho.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    match tipo.as_str() {
+        _ if pasta => format!("{DO_TIPO}pasta"),
+        "exe" => format!("{DO_PROGRAMA}{}", caminho.display()),
+        _ => format!("{DO_TIPO}.{tipo}"),
+    }
 }
 
 /// Solta os ícones de app que não estão em `ficam`: o menu pode ter mostrado centenas. Só da thread
@@ -125,6 +139,12 @@ unsafe fn ler(chave: &str, lado: i32) -> Option<HBITMAP> {
         let s = crate::covers::ICON_SIDE as usize;
         return bitmap(&quadrado_da_capa(&crate::bc7::decode(&crate::covers::Cache::icons().get(foto)?, s, s), s, s, lado.max(1) as usize, 0.5), lado.max(1));
     }
+    if let Some(tipo) = chave.strip_prefix(DO_TIPO) {
+        return do_tipo(tipo, lado);
+    }
+    if let Some(exe) = chave.strip_prefix(DO_PROGRAMA) {
+        return do_arquivo(exe, lado).or_else(|| do_tipo(".exe", lado));
+    }
     if let Some(id) = chave.strip_prefix(DO_APP) {
         let caminho = format!(r"shell:AppsFolder\{id}");
         return do_arquivo(&caminho, lado).or_else(|| do_shell(&caminho, lado));
@@ -201,6 +221,32 @@ unsafe fn do_arquivo(caminho: &str, lado: i32) -> Option<HBITMAP> {
     }
     if icone.is_invalid() {
         return None;
+    }
+    let b = do_hicon(icone, lado);
+    let _ = DestroyIcon(icone);
+    b
+}
+
+/// O ícone de `pasta` ou de um tipo (`.pdf`), pelo que o Windows tem registrado: nenhum arquivo é aberto.
+unsafe fn do_tipo(tipo: &str, lado: i32) -> Option<HBITMAP> {
+    use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
+    use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
+    use windows::Win32::UI::Shell::*;
+    let nome: Vec<u16> = if tipo == "pasta" { "pasta" } else { tipo }.encode_utf16().chain(Some(0)).collect();
+    let marcas = if tipo == "pasta" { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_NORMAL };
+    let perguntar = |o_que: SHGFI_FLAGS| {
+        let mut r = SHFILEINFOW::default();
+        (SHGetFileInfoW(PCWSTR(nome.as_ptr()), marcas, Some(&mut r), std::mem::size_of_val(&r) as u32, o_que | SHGFI_USEFILEATTRIBUTES) != 0).then_some(r)
+    };
+    let mut icone = HICON::default();
+    // No tamanho certo, direto de onde ele está; os que não dizem onde vêm da lista do Windows.
+    if let Some(r) = perguntar(SHGFI_ICONLOCATION).filter(|r| r.szDisplayName[0] != 0) {
+        let _ = SHDefExtractIconW(PCWSTR(r.szDisplayName.as_ptr()), r.iIcon, 0, Some(&mut icone), None, lado as u32);
+    }
+    if icone.is_invalid() {
+        let r = perguntar(SHGFI_SYSICONINDEX)?;
+        let lista: IImageList = SHGetImageList(if lado > 48 { SHIL_JUMBO } else { SHIL_EXTRALARGE } as i32).ok()?;
+        icone = lista.GetIcon(r.iIcon, ILD_TRANSPARENT.0 as u32).ok()?;
     }
     let b = do_hicon(icone, lado);
     let _ = DestroyIcon(icone);
