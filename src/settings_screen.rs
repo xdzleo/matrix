@@ -669,6 +669,12 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
                 ),
             }
         }
+        (Section::Tela, i) if i > screen_choices(ui).len() + 8 => (
+            "Área de trabalho do Matrix",
+            "O papel de parede e os ícones no fundo de cada tela, com a posição guardada aqui. A do Windows continua embaixo, e volta se o Matrix fechar.",
+            icon::MONITOR,
+            End::Toggle(ui.area_de_trabalho),
+        ),
         (Section::Tela, i) if i > screen_choices(ui).len() + 7 => (
             "Win+A abre o painel rápido do Matrix",
             "Volume, brilho, Wi-Fi, Bluetooth e energia, no lugar das configurações rápidas do Windows, enquanto a barra do console estiver à vista.",
@@ -896,7 +902,7 @@ pub fn action_count(section: Section, ui: &UiState) -> usize {
     match section {
         Section::Fontes => FONTES_ACTIONS + ui.sources.len(),
         Section::Xbox => XBOX_ACTIONS + ui.loja_contas.len() + ui.xbox_contas.len(),
-        Section::Tela => screen_choices(ui).len() + 9,
+        Section::Tela => screen_choices(ui).len() + 10,
         Section::Bloqueio => ui.tranca.bloqueio.len(),
         Section::Energia => ui.tranca.energia.len(),
         Section::Controle => section.actions() + ui.aparelhos.len() + crate::baterias::sem_linha(&ui.aparelhos, &ui.baterias).count(),

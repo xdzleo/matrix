@@ -58,8 +58,8 @@ pub fn eh_aviso(j: &Janela) -> bool {
     if tem(WS_EX_TOOLWINDOW) || tem(WS_EX_NOACTIVATE) || tem(WS_EX_TRANSPARENT) {
         return false;
     }
-    const DA_CASCA: [&str; 9] = [
-        "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "tooltips_class32", "#32768",
+    const DA_CASCA: [&str; 10] = [
+        "matrix-area", "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "tooltips_class32", "#32768",
         "NotifyIconOverflowWindow", "TopLevelWindowForOverflowXamlIsland", "ForegroundStaging",
     ];
     if DA_CASCA.contains(&j.classe.as_str()) {

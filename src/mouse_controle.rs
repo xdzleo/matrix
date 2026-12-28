@@ -748,6 +748,9 @@ unsafe fn pode_agir_porque() -> (Option<bool>, &'static str) {
     if crate::calendario::e_ele(frente.0 as usize) {
         return (None, "calendário na frente");
     }
+    if crate::programas_painel::e_ele(frente.0 as usize) {
+        return (None, "desinstalar programas na frente");
+    }
     let mut pid = 0u32;
     GetWindowThreadProcessId(frente, Some(&mut pid));
     if pid == std::process::id() || frente.0 as usize == TUNGSTEN.load(Ordering::Acquire) {

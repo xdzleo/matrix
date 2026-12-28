@@ -111,6 +111,10 @@ pub enum Acao {
     Calendario(isize),
     /// Testar este modo numa tela (`\\.\DISPLAY2`), com a pergunta de 15 segundos.
     TrocarModo { tela: String, modo: crate::display_mode::Mode },
+    /// A lista para desinstalar programas, nesta tela.
+    Programas(isize),
+    /// Chamar o desinstalador deste, já confirmado.
+    Desinstalar(Box<crate::programas::Programa>),
     /// O menu do botão direito dele (Win+X).
     MenuDoIniciar,
     /// Um app do menu Iniciar.
@@ -1162,7 +1166,7 @@ pub fn atualizar(console: HMONITOR, passiva: bool, outras: bool) {
                     continue;
                 }
                 let mut mudou = outro_perfil && b.principal || era_principal != b.principal || eram_varias != b.varias_telas;
-                if !focada && !e_barra(frente.0 as usize) && !crate::iniciar::e_ele(frente.0 as usize) && !crate::telas_painel::e_ele(frente.0 as usize) && !crate::arquivos::e_ele(frente.0 as usize) && !crate::tarefas_painel::e_ele(frente.0 as usize) && !crate::rapido::e_ele(frente.0 as usize) && !crate::calendario::e_ele(frente.0 as usize) && !crate::arranjo_completar::e_ela(frente.0 as usize) && b.frente != frente.0 as usize {
+                if !focada && !e_barra(frente.0 as usize) && !crate::iniciar::e_ele(frente.0 as usize) && !crate::telas_painel::e_ele(frente.0 as usize) && !crate::arquivos::e_ele(frente.0 as usize) && !crate::tarefas_painel::e_ele(frente.0 as usize) && !crate::rapido::e_ele(frente.0 as usize) && !crate::calendario::e_ele(frente.0 as usize) && !crate::programas_painel::e_ele(frente.0 as usize) && !crate::arranjo_completar::e_ela(frente.0 as usize) && b.frente != frente.0 as usize {
                     b.frente = frente.0 as usize;
                     mudou = true;
                 }

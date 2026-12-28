@@ -113,6 +113,9 @@ features = [
   "implement",
   "Win32_Media_Audio_Endpoints",
   "Win32_Devices_FunctionDiscovery",
+  # Os apps da Loja na lista de desinstalar (`programas`).
+  "ApplicationModel",
+  "ApplicationModel_Core",
   "Win32_UI_Shell_PropertiesSystem",
   "Win32_System_Shutdown",
   # O modo de repouso do centro de controle.

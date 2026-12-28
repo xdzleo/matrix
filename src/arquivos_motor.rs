@@ -311,7 +311,6 @@ fn na_rede(caminho: &Path) -> bool {
 }
 
 /// Lê aqui mesmo, sem thread.
-#[cfg(test)]
 pub fn ler(caminho: &Path) -> Result<Dados, Erro> {
     ler_aberta(Pasta::abrir(caminho, FILE_FLAGS_AND_ATTRIBUTES(0))?.0, na_rede(caminho), &AtomicBool::new(false), |_| ())
 }

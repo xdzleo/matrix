@@ -51,6 +51,8 @@ mod painel_vidro;
 mod painel_prova;
 mod rapido;
 mod rapido_pc;
+mod programas;
+mod programas_painel;
 mod modo_jogo;
 mod arranjo_vidro;
 mod arrasto;
@@ -190,6 +192,10 @@ mod retomar;
 mod guarda_tv;
 mod steam_overlay;
 mod area_da_pessoa;
+mod area;
+mod area_desenho;
+mod area_motor;
+mod area_papel;
 mod ponte_steam;
 mod monitor_activation;
 mod interception;
@@ -620,6 +626,7 @@ fn save_prefs(ui: &layout::UiState) {
         nascer_aqui: ui.nascer_aqui,
         arquivos_win_e: ui.arquivos_win_e,
         painel_win_a: ui.painel_win_a,
+        area_de_trabalho: ui.area_de_trabalho,
         achar_arquivos: ui.achar_arquivos,
         zona_morta: ui.zona_morta,
         teclado_opacidade: ui.teclado_opacidade,
@@ -2509,6 +2516,19 @@ fn main() -> windows::core::Result<()> {
         }
         return Ok(());
     }
+    // O desinstalador de um programa, sem administrador: ver `programas`.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(programas::ARG)) {
+        let mut a = std::env::args_os().skip(2);
+        std::process::exit(a.next().map_or(2, |exe| programas::processo(std::path::Path::new(&exe), &a.next().unwrap_or_default())));
+    }
+    // A área de trabalho do Matrix, num processo comum: ver `area`.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(area::ARG)) {
+        let pai = std::env::args().nth(2).and_then(|p| p.parse().ok()).unwrap_or(0);
+        std::process::exit(area::processo(pai, std::env::args_os().nth(3).map(Into::into)));
+    }
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(area::ARG_PROPRIEDADES)) {
+        std::process::exit(std::env::args_os().nth(2).map_or(2, |p| area::propriedades(std::path::Path::new(&p))));
+    }
     // Copiar, mover e mandar para a Lixeira, sem administrador: ver `arquivos_acoes`.
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(arquivos_acoes::ARG)) {
         std::process::exit(std::env::args_os().nth(2).map_or(2, |p| arquivos_acoes::processo(std::path::Path::new(&p))));
@@ -3997,6 +4017,7 @@ unsafe fn run() -> windows::core::Result<()> {
     ui.nascer_aqui = preferences.nascer_aqui;
     ui.arquivos_win_e = preferences.arquivos_win_e;
     ui.painel_win_a = preferences.painel_win_a;
+    ui.area_de_trabalho = preferences.area_de_trabalho;
     ui.achar_arquivos = preferences.achar_arquivos;
     ui.zona_morta = preferences.zona_morta;
     ui.teclado_opacidade = preferences.teclado_opacidade;
@@ -5319,7 +5340,7 @@ unsafe fn run() -> windows::core::Result<()> {
     // Uma barra de tarefas que uma versão antiga deixou escondida (a Vitrine caiu com um jogo
     // cobrindo a TV) volta agora, se estiver numa tela de verdade; e ao fechar, a guarda solta
     // todas como o Explorer as queria.
-    struct Barras; impl Drop for Barras { fn drop(&mut self) { mouse_controle::encerrar(); iniciar::destruir(); telas_painel::destruir(); arquivos::destruir(); tarefas_painel::destruir(); rapido::destruir(); calendario::destruir(); modo_jogo::encerrar(); barra_console::destruir(); vizinho_smooth::devolver_tudo(); barra_tarefas::soltar_tudo(); guarda_tv::restaurar_barras(); } }
+    struct Barras; impl Drop for Barras { fn drop(&mut self) { area::encerrar(); mouse_controle::encerrar(); iniciar::destruir(); telas_painel::destruir(); arquivos::destruir(); tarefas_painel::destruir(); rapido::destruir(); calendario::destruir(); programas_painel::destruir(); modo_jogo::encerrar(); barra_console::destruir(); vizinho_smooth::devolver_tudo(); barra_tarefas::soltar_tudo(); guarda_tv::restaurar_barras(); } }
     guarda_tv::restaurar_barras();
     let _barras = Barras;
     if !background_test && !console_test { modo_jogo::recuperar(); }
@@ -5486,6 +5507,24 @@ unsafe fn run() -> windows::core::Result<()> {
                         calendario::abrir(ancora);
                     }
                 }
+                barra_console::Acao::AbrirApp{ref id,tela,..} if id==iniciar_apps::PROGRAMAS=>barra_console::pedir_acao(barra_console::Acao::Programas(tela)),
+                barra_console::Acao::Programas(tela)=>{
+                    barra_previa::fechar();
+                    barra_console::soltar(false);
+                    let abriu=barra_console::ancora(tela).or_else(||programas_painel::ancora_solta(tela)).is_some_and(|a|programas_painel::abrir(a,""));
+                    if !abriu { launch::hand_to_system("ms-settings:appsfeatures"); }
+                }
+                barra_console::Acao::Desinstalar(p)=>{
+                    if background_test||console_test{eprintln!("desinstalar, SÓ TESTE");}
+                    else {
+                        // Como abrir um programa: a janela que vem é de outro, e o Matrix sai da frente dela.
+                        mouse_controle::abrindo();
+                        mouse_controle::LIVRE.store(true,std::sync::atomic::Ordering::Release);
+                        alternar::garantir(alternar::Esperado::App{exe:String::new(),nome:p.nome.clone()},hwnd);
+                        foco_trava::liberar();
+                        programas_painel::desinstalar(*p);
+                    }
+                }
                 barra_console::Acao::TrocarModo{tela,modo}=>{
                     if active_game.is_some() {
                         telas_painel::dizer("Feche o jogo antes de trocar o modo da tela");
@@ -5644,6 +5683,8 @@ unsafe fn run() -> windows::core::Result<()> {
             tarefas_painel::vigiar();
             rapido::vigiar();
             calendario::vigiar();
+            if !background_test && !console_test { area::manter(ui.area_de_trabalho); }
+            programas_painel::vigiar();
             // Com a opção desligada ou sem jogo, é uma comparação e mais nada.
             modo_jogo::acertar((ui.modo_jogo && active_game.is_some() && !background_test && !console_test).then(|| {
                 let (pid, janela) = game_window.as_ref().map_or((0, 0), |g| (g.pid, g.hwnd as usize));
@@ -8273,6 +8314,12 @@ unsafe fn run() -> windows::core::Result<()> {
                 dirty=true;
                 continue;
             }
+            /* E O DE DESINSTALAR. */
+            if programas_painel::aberto() && !matches!(event.kind,input::Kind::Guide|input::Kind::GuideHold|input::Kind::ControllerChanged(_)) {
+                programas_painel::entrada(event.kind);
+                dirty=true;
+                continue;
+            }
             /* A BARRA DO CONSOLE EM FOCO fica com os botões (o Xbox/PS continua daqui). */
             if barra_console::focada() && !matches!(event.kind,input::Kind::Guide|input::Kind::GuideHold|input::Kind::ControllerChanged(_)) {
                 if let Some(acao)=barra_console::entrada(event.kind) { barra_acoes.push(acao); }
@@ -8727,6 +8774,10 @@ unsafe fn run() -> windows::core::Result<()> {
             dirty=true;
         } else if (pending.guide || pending.guide_hold) && arquivos::aberto() {
             arquivos::fechar();
+            if !pending.guide_hold {pending.guide=false;pending.guide_at=None;}
+            dirty=true;
+        } else if (pending.guide || pending.guide_hold) && programas_painel::aberto() {
+            programas_painel::fechar();
             if !pending.guide_hold {pending.guide=false;pending.guide_at=None;}
             dirty=true;
         } else if (pending.guide || pending.guide_hold) && tarefas_painel::aberto() {
@@ -10367,10 +10418,13 @@ unsafe fn run() -> windows::core::Result<()> {
                         && !xbox_loja::instalado(lib.title(game))
                         && loja_produtos.iter().find(|p| lib.target(game).ends_with(&format!(":{}", p.id))).and_then(xbox_loja::pela_loja).is_some() =>
                     {
-                        // Instalado pela Loja do Windows: quem desinstala é o Windows.
-                        launch::hand_to_system("ms-settings:appsfeatures");
+                        // Instalado pela Loja do Windows: a lista de programas, já nele. Sem ela, a do Windows.
+                        let nome = lib.title(game).to_string();
+                        if !programas_painel::ancora_solta(monitors::of_window(hwnd).0 as isize).is_some_and(|a| programas_painel::abrir(a, &nome)) {
+                            launch::hand_to_system("ms-settings:appsfeatures");
+                        }
                         ui.detail_action = 0;
-                        ui.status = format!("{} foi instalado pela Loja do Windows: desinstale em Aplicativos instalados", lib.title(game));
+                        ui.status = format!("{nome} foi instalado pela Loja do Windows: desinstale na lista de programas");
                     }
                     layout::DetailAction::Delete if lib.target(game).starts_with(xbox_loja::PREFIXO) => {
                         let id = lib.target(game)[xbox_loja::PREFIXO.len()..].to_string();
@@ -11217,6 +11271,10 @@ unsafe fn run() -> windows::core::Result<()> {
                     }
                     /* TELA CHEIA SEMPRE. Desligar tira as marcas de escala que a
                      * Vitrine pôs; as resoluções corrigidas ficam (há a cópia .vitrine.bak). */
+                    (layout::SettingsSection::Tela, row) if row > settings_screen::screen_choices(&ui).len() + 8 => {
+                        ui.area_de_trabalho = !ui.area_de_trabalho;
+                        save_prefs(&ui);
+                    }
                     (layout::SettingsSection::Tela, row) if row > settings_screen::screen_choices(&ui).len() + 7 => {
                         ui.painel_win_a = !ui.painel_win_a;
                         save_prefs(&ui);
