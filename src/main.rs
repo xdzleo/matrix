@@ -182,6 +182,10 @@ mod retomar;
 mod guarda_tv;
 mod steam_overlay;
 mod area_da_pessoa;
+mod area;
+mod area_desenho;
+mod area_motor;
+mod area_papel;
 mod ponte_steam;
 mod monitor_activation;
 mod interception;
@@ -611,6 +615,7 @@ fn save_prefs(ui: &layout::UiState) {
         arranjos: ui.arranjos,
         nascer_aqui: ui.nascer_aqui,
         arquivos_win_e: ui.arquivos_win_e,
+        area_de_trabalho: ui.area_de_trabalho,
         achar_arquivos: ui.achar_arquivos,
         zona_morta: ui.zona_morta,
         teclado_opacidade: ui.teclado_opacidade,
@@ -2500,6 +2505,14 @@ fn main() -> windows::core::Result<()> {
         }
         return Ok(());
     }
+    // A área de trabalho do Matrix, num processo comum: ver `area`.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(area::ARG)) {
+        let pai = std::env::args().nth(2).and_then(|p| p.parse().ok()).unwrap_or(0);
+        std::process::exit(area::processo(pai, std::env::args_os().nth(3).map(Into::into)));
+    }
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(area::ARG_PROPRIEDADES)) {
+        std::process::exit(std::env::args_os().nth(2).map_or(2, |p| area::propriedades(std::path::Path::new(&p))));
+    }
     // Copiar, mover e mandar para a Lixeira, sem administrador: ver `arquivos_acoes`.
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(arquivos_acoes::ARG)) {
         std::process::exit(std::env::args_os().nth(2).map_or(2, |p| arquivos_acoes::processo(std::path::Path::new(&p))));
@@ -3987,6 +4000,7 @@ unsafe fn run() -> windows::core::Result<()> {
     ui.arranjos = preferences.arranjos;
     ui.nascer_aqui = preferences.nascer_aqui;
     ui.arquivos_win_e = preferences.arquivos_win_e;
+    ui.area_de_trabalho = preferences.area_de_trabalho;
     ui.achar_arquivos = preferences.achar_arquivos;
     ui.zona_morta = preferences.zona_morta;
     ui.teclado_opacidade = preferences.teclado_opacidade;
@@ -5309,7 +5323,7 @@ unsafe fn run() -> windows::core::Result<()> {
     // Uma barra de tarefas que uma versão antiga deixou escondida (a Vitrine caiu com um jogo
     // cobrindo a TV) volta agora, se estiver numa tela de verdade; e ao fechar, a guarda solta
     // todas como o Explorer as queria.
-    struct Barras; impl Drop for Barras { fn drop(&mut self) { mouse_controle::encerrar(); iniciar::destruir(); telas_painel::destruir(); arquivos::destruir(); tarefas_painel::destruir(); modo_jogo::encerrar(); barra_console::destruir(); vizinho_smooth::devolver_tudo(); barra_tarefas::soltar_tudo(); guarda_tv::restaurar_barras(); } }
+    struct Barras; impl Drop for Barras { fn drop(&mut self) { area::encerrar(); mouse_controle::encerrar(); iniciar::destruir(); telas_painel::destruir(); arquivos::destruir(); tarefas_painel::destruir(); modo_jogo::encerrar(); barra_console::destruir(); vizinho_smooth::devolver_tudo(); barra_tarefas::soltar_tudo(); guarda_tv::restaurar_barras(); } }
     guarda_tv::restaurar_barras();
     let _barras = Barras;
     if !background_test && !console_test { modo_jogo::recuperar(); }
@@ -5615,6 +5629,7 @@ unsafe fn run() -> windows::core::Result<()> {
             telas_painel::vigiar();
             arquivos::vigiar();
             tecla_windows::WIN_E.store(ui.arquivos_win_e, std::sync::atomic::Ordering::Relaxed);
+            if !background_test && !console_test { area::manter(ui.area_de_trabalho); }
             arquivos::controle_e(ui.controller);
             tarefas_painel::vigiar();
             // Com a opção desligada ou sem jogo, é uma comparação e mais nada.
@@ -11174,6 +11189,10 @@ unsafe fn run() -> windows::core::Result<()> {
                     }
                     /* TELA CHEIA SEMPRE. Desligar tira as marcas de escala que a
                      * Vitrine pôs; as resoluções corrigidas ficam (há a cópia .vitrine.bak). */
+                    (layout::SettingsSection::Tela, row) if row > settings_screen::screen_choices(&ui).len() + 7 => {
+                        ui.area_de_trabalho = !ui.area_de_trabalho;
+                        save_prefs(&ui);
+                    }
                     (layout::SettingsSection::Tela, row) if row > settings_screen::screen_choices(&ui).len() + 6 => {
                         ui.arquivos_win_e = !ui.arquivos_win_e;
                         save_prefs(&ui);

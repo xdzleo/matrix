@@ -635,7 +635,7 @@ pub unsafe fn is_shell(hwnd: HWND) -> bool {
     let n = GetClassNameW(hwnd, &mut class).max(0) as usize;
     matches!(
         String::from_utf16_lossy(&class[..n]).as_str(),
-        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "matrix-area"
     )
 }
 

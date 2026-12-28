@@ -1,0 +1,479 @@
+use super::janela::*;
+use super::*;
+
+/// Uma pasta de mentira para cada teste.
+struct Rascunho(PathBuf);
+impl Rascunho {
+    fn novo(nome: &str) -> Rascunho {
+        let p = std::env::temp_dir().join(format!("matrix-area-{nome}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        for d in ["pessoa", "todos"] {
+            std::fs::create_dir_all(p.join(d)).unwrap();
+        }
+        Rascunho(p)
+    }
+    fn pastas(&self) -> Vec<PathBuf> {
+        vec![self.0.join("pessoa"), self.0.join("todos")]
+    }
+}
+impl Drop for Rascunho {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn escolhas() -> Escolhas {
+    Escolhas { especiais: [true, true, false, false, false], sem_icones: false, ocultos: false, do_sistema: false, sem_extensao: true, icone: 48 }
+}
+
+/// A área sem janela nenhuma: só os lugares, as escolhas e a pintura.
+fn sem_janela(r: &Rascunho, telas: &[(RECT, f32)]) -> Area {
+    crate::covers::init_com();
+    let mut a = Area::nova(Some(r.pastas()), r.0.join("area.json"));
+    a.telas = telas
+        .iter()
+        .enumerate()
+        .map(|(i, (r, k))| Tela { hwnd: HWND::default(), id: format!("tela{i}"), principal: i == 0, r: *r, util: RECT { bottom: r.bottom - (48. * k) as i32, ..*r }, k: *k, papel: None, pintura: None, letras: Letras::novas(*k), animada: false })
+        .collect();
+    let e = escolhas();
+    a.chegou_lista(motor::ler_em(&e, r.pastas()), e, false);
+    a.vigias.clear();
+    a
+}
+
+fn meio(a: &Area, chave: &str) -> (usize, (i32, i32)) {
+    let (t, r) = a.quadro(chave).unwrap();
+    (t, ((r.left + r.right) / 2, r.top + 30))
+}
+fn chave(r: &Rascunho, nome: &str) -> String {
+    motor::chave_de(&r.0.join("pessoa").join(nome))
+}
+
+const TV: RECT = RECT { left: 0, top: 0, right: 3840, bottom: 2160 };
+const LADO: RECT = RECT { left: -1920, top: 200, right: 0, bottom: 1280 };
+
+fn com_arquivos(nome: &str, nomes: &[&str]) -> Rascunho {
+    let r = Rascunho::novo(nome);
+    for n in nomes {
+        std::fs::write(r.0.join("pessoa").join(n), b"x").unwrap();
+    }
+    std::fs::create_dir(r.0.join("pessoa").join("Pasta")).unwrap();
+    r
+}
+
+#[test]
+fn escolher_com_o_mouse() {
+    let r = com_arquivos("mouse", &["a.txt", "b.txt", "c.txt"]);
+    let mut a = sem_janela(&r, &[(TV, 1.5)]);
+    assert_eq!(a.coisas.len(), 6, "os dois do Windows, a pasta e os três");
+    let (ka, kb, kc) = (chave(&r, "a.txt"), chave(&r, "b.txt"), chave(&r, "c.txt"));
+    let clique = |a: &mut Area, k: &str, ctrl, shift| {
+        let (t, p) = meio(a, k);
+        a.desceu(t, p, ctrl, shift);
+        assert!(a.subiu(t, p).is_none());
+    };
+    clique(&mut a, &ka, false, false);
+    assert_eq!(a.escolhidos, HashSet::from([ka.clone()]));
+    clique(&mut a, &kc, true, false);
+    assert_eq!(a.escolhidos.len(), 2);
+    clique(&mut a, &kc, false, false);
+    assert_eq!(a.escolhidos, HashSet::from([kc.clone()]), "o clique solto num dos dois deixa só ele");
+    clique(&mut a, &ka, false, true);
+    assert_eq!(a.escolhidos, HashSet::from([ka.clone(), kb.clone(), kc.clone()]), "o Shift pega os do meio");
+    // O vão desmarca, e o retângulo pega o que toca.
+    a.desceu(0, (3000, 1500), false, false);
+    assert!(a.escolhidos.is_empty());
+    a.moveu(0, (0, 0));
+    assert_eq!(a.escolhidos.len(), 6);
+    a.moveu(0, (2900, 1400));
+    assert!(a.escolhidos.is_empty(), "e larga o que deixa de tocar");
+    a.subiu(0, (2900, 1400));
+    assert!(a.laco.is_none());
+}
+
+#[test]
+fn arrastar_muda_a_casa_e_guarda() {
+    let r = com_arquivos("arrasto", &["a.txt", "b.txt"]);
+    let mut a = sem_janela(&r, &[(TV, 1.5), (LADO, 1.)]);
+    let (ka, kb) = (chave(&r, "a.txt"), chave(&r, "b.txt"));
+    let era = a.onde[&kb];
+    let pegar = |a: &mut Area, k: &str, para: (usize, (i32, i32))| {
+        let (t, p) = meio(a, k);
+        a.desceu(t, p, false, false);
+        a.arrasto.as_mut().unwrap().andou = true;
+        // O mouse fica com a janela em que desceu, mesmo por cima de outra.
+        let (de, ate) = (a.telas[t].r, a.telas[para.0].r);
+        let p = (para.1 .0 + ate.left - de.left, para.1 .1 + ate.top - de.top);
+        a.moveu(t, p);
+        a.subiu(t, p)
+    };
+    assert!(pegar(&mut a, &ka, (0, (2000, 1000))).is_none());
+    let c = a.onde[&ka];
+    let q = a.quadro(&ka).unwrap().1;
+    assert!(c.tela == 0 && q.left <= 2000 && q.right >= 2000 && q.top <= 1000 && q.bottom >= 1000, "{q:?}");
+    assert_eq!(a.onde[&kb], era, "os outros não andam");
+    // Para o outro monitor, e em cima de um que já está lá.
+    pegar(&mut a, &ka, (1, (900, 500)));
+    assert_eq!(a.onde[&ka].tela, 1);
+    pegar(&mut a, &kb, (1, (900, 500)));
+    assert!(a.onde[&kb].tela == 1 && a.onde[&kb] != a.onde[&ka]);
+    // Na pasta, muda de lugar no disco; na Lixeira, vai para ela.
+    let pasta = meio(&a, &chave(&r, "pasta"));
+    let p = pegar(&mut a, &ka, pasta).unwrap();
+    assert!(p.fazer == Fazer::Mover && p.para == r.0.join("pessoa").join("Pasta") && p.itens == [r.0.join("pessoa").join("a.txt")]);
+    let lixo = a.coisas.iter().find(|c| c.especial == Some(LIXEIRA)).unwrap().chave.clone();
+    let lixo = meio(&a, &lixo);
+    assert_eq!(pegar(&mut a, &kb, lixo).unwrap().fazer, Fazer::Lixeira);
+    // O que foi guardado vale na próxima vez.
+    let ate = Instant::now() + Duration::from_secs(5);
+    while Guardado::ler(&r.0.join("area.json")) != a.guardado && Instant::now() < ate {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let b = sem_janela(&r, &[(TV, 1.5), (LADO, 1.)]);
+    assert_eq!(b.onde, a.onde);
+    // Sem o monitor do lado eles vêm para a principal, e voltam quando ele volta.
+    assert!(sem_janela(&r, &[(TV, 1.5)]).onde.values().all(|c| c.tela == 0));
+    assert_eq!(sem_janela(&r, &[(TV, 1.5), (LADO, 1.)]).onde, a.onde);
+}
+
+#[test]
+fn o_teclado_anda_e_acha() {
+    let r = com_arquivos("teclado", &["Carta.txt", "casa.txt", "zebra.txt"]);
+    let mut a = sem_janela(&r, &[(TV, 1.5)]);
+    a.andar(0, 1, false, false);
+    assert_eq!(a.foco, a.coisas.first().map(|c| c.chave.clone()), "o primeiro toque acende o primeiro");
+    a.andar(0, 1, false, false);
+    assert_eq!(a.foco.as_ref(), Some(&a.coisas[1].chave));
+    a.andar(0, 1, false, true);
+    assert_eq!(a.escolhidos.len(), 2);
+    a.andar(0, 1, true, false);
+    assert_eq!(a.escolhidos.len(), 2, "com Ctrl só o foco anda");
+    a.procurar('C');
+    assert_eq!(a.foco, Some(chave(&r, "Carta.txt")));
+    a.procurar('a');
+    a.procurar('s');
+    assert_eq!(a.foco, Some(chave(&r, "casa.txt")));
+    a.digitado.1 = Instant::now() - Duration::from_secs(2);
+    a.procurar('c');
+    assert_eq!(a.foco, Some(chave(&r, "Carta.txt")), "a mesma letra dá a volta");
+    a.procurar('ç');
+}
+
+#[test]
+fn o_menu_oferece_o_que_vale() {
+    let r = com_arquivos("menu", &["a.txt", "b.exe"]);
+    let mut a = sem_janela(&r, &[(TV, 1.)]);
+    let tem = |a: &Area, s: &str| opcoes(a, false).iter().any(|o| o.1.starts_with(s) && o.2);
+    assert!(tem(&a, "Nova pasta") && !tem(&a, "Colar") && !tem(&a, "Abrir"));
+    a.escolher(&chave(&r, "b.exe"), false, false);
+    assert!(tem(&a, "Abrir como administrador") && tem(&a, "Mudar o nome"));
+    a.escolher(&chave(&r, "a.txt"), true, false);
+    assert!(tem(&a, "Copiar") && !tem(&a, "Mudar o nome") && !tem(&a, "Abrir como"));
+    let lixo = a.coisas.iter().find(|c| c.especial == Some(LIXEIRA)).unwrap().chave.clone();
+    a.escolher(&lixo, false, false);
+    assert!(!tem(&a, "Copiar") && !tem(&a, "Mandar") && opcoes(&a, false).iter().any(|o| o.1 == "Esvaziar a Lixeira" && !o.2));
+}
+
+#[test]
+fn a_lista_que_muda_nao_perde_ninguem() {
+    let r = com_arquivos("muda", &["a.txt", "b.txt"]);
+    let mut a = sem_janela(&r, &[(TV, 1.5)]);
+    let antes = a.onde.clone();
+    let reler = |a: &mut Area| {
+        let e = escolhas();
+        a.chegou_lista(motor::ler_em(&e, r.pastas()), e, false);
+        a.vigias.clear();
+    };
+    a.escolher(&chave(&r, "a.txt"), false, false);
+    // Colado perto de um ponto: fica lá, escolhido.
+    a.perto = Some((Casa { tela: 0, c: 9, l: 4 }, Instant::now() + Duration::from_secs(9)));
+    std::fs::write(r.0.join("pessoa").join("colado.txt"), b"x").unwrap();
+    reler(&mut a);
+    assert_eq!(a.onde[&chave(&r, "colado.txt")], Casa { tela: 0, c: 9, l: 4 });
+    assert_eq!(a.escolhidos, HashSet::from([chave(&r, "colado.txt")]));
+    assert!(antes.iter().all(|(k, c)| a.onde[k] == *c));
+    std::fs::remove_file(r.0.join("pessoa").join("a.txt")).unwrap();
+    reler(&mut a);
+    assert!(!a.onde.contains_key(&chave(&r, "a.txt")) && a.onde[&chave(&r, "b.txt")] == antes[&chave(&r, "b.txt")]);
+    // A pasta que não abre não esvazia a área.
+    a.chegou_lista(None, escolhas(), false);
+    assert_eq!(a.coisas.len(), 5);
+}
+
+#[test]
+fn o_animado_so_vale_se_cobre_a_tela() {
+    assert!(cobre_quase(&TV, &TV) && cobre_quase(&RECT { left: -1920, ..TV }, &TV));
+    assert!(!cobre_quase(&LADO, &TV) && !cobre_quase(&RECT { right: 400, bottom: 400, ..TV }, &TV));
+}
+
+/// A tela inteira, em memória.
+fn foto(a: &Area, t: usize) -> (u32, u32, Vec<u8>) {
+    let (w, h) = (a.telas[t].w(), a.telas[t].h());
+    let mut px = vec![0u8; (w * h * 4) as usize];
+    a.pintar(t, RECT { right: w, bottom: h, ..Default::default() }, |f, _, y, alto| {
+        for (i, p) in f.px()[..(w * alto) as usize].iter().enumerate() {
+            px[(y * w) as usize * 4 + i * 4..][..4].copy_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]);
+        }
+    });
+    (w as u32, h as u32, px)
+}
+
+fn esperar_icones(a: &Area) {
+    let ate = Instant::now() + Duration::from_secs(40);
+    while a.pedidos.values().any(|(p, m)| a.icones.vem(&p.chave) || m.as_ref().is_some_and(|m| a.icones.vem(&m.chave))) && Instant::now() < ate {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn papel_de_teste(r: &Rascunho, tela: RECT) -> Papel {
+    let p = r.0.join("papel.png");
+    if !p.exists() {
+        let px: Vec<u8> = (0..1080u32).flat_map(|y| (0..1920u32).flat_map(move |x| [(x * 200 / 1920) as u8, (90 + y * 100 / 1080) as u8, (200 - x * 120 / 1920) as u8, 255])).collect();
+        std::fs::write(&p, crate::cartuchos_arte::png(1920, 1080, &px)).unwrap();
+    }
+    let quatro = (tela.left, tela.top, tela.right, tela.bottom);
+    Papel { arquivos: vec![(p.clone(), std::fs::metadata(&p).unwrap().modified().ok())], posicao: DWPOS_FILL.0, cor: [0; 3], tela: quatro, tudo: quatro }
+}
+
+fn duzentos(nome: &str) -> Rascunho {
+    let r = Rascunho::novo(nome);
+    let tipos = ["txt", "pdf", "docx", "zip", "url", "mp3", "json", "html"];
+    for i in 0..198 {
+        let p = r.0.join(if i % 5 == 0 { "todos" } else { "pessoa" }).join(format!("Arquivo de teste número {i}.{}", tipos[i % tipos.len()]));
+        std::fs::write(&p, if i % tipos.len() == 4 { "[InternetShortcut]\r\nURL=https://localhost/\r\n" } else { "x" }).unwrap();
+    }
+    r
+}
+
+/// MATRIX_FOTO=pasta: grava a área pintada, para olhar.
+#[test]
+fn a_pintura_mostra_tudo() {
+    let r = com_arquivos("pintura", &["Relatório de vendas do ano.pdf", "a.txt", "Um nome comprido demais para caber em duas linhas embaixo do ícone.txt", "foto.png"]);
+    let mut a = sem_janela(&r, &[(RECT { right: 1920, bottom: 1080, ..Default::default() }, 1.5)]);
+    let p = papel_de_teste(&r, a.telas[0].r);
+    a.telas[0].pintura = papel::ler(&p);
+    a.telas[0].papel = Some(p);
+    a.acertar_seta();
+    esperar_icones(&a);
+    let lisa = {
+        let coisas = std::mem::take(&mut a.coisas);
+        let f = foto(&a, 0);
+        a.coisas = coisas;
+        f
+    };
+    a.escolher(&chave(&r, "Um nome comprido demais para caber em duas linhas embaixo do ícone.txt"), false, false);
+    a.focar(a.escolhidos.iter().next().cloned(), true);
+    a.laco = Some(Laco { tela: 0, de: (900, 300), ate: (1300, 700), antes: HashSet::new() });
+    let f = foto(&a, 0);
+    let mexidos = |q: RECT| (q.top..q.bottom).flat_map(|y| (q.left..q.right).map(move |x| ((y * 1920 + x) * 4) as usize)).filter(|i| f.2[*i..i + 3] != lisa.2[*i..i + 3]).count();
+    for c in &a.coisas {
+        assert!(mexidos(a.quadro_de(c).unwrap().1) > 400, "{} não apareceu", c.nome);
+    }
+    assert_eq!(mexidos(RECT { left: 1400, top: 100, right: 1900, bottom: 1000 }), 0, "longe dos ícones, só o papel");
+    // Um pedaço pintado sozinho é igual ao mesmo pedaço da tela inteira.
+    let q = RECT { left: 37, top: 101, right: 337, bottom: 501 };
+    a.pintar(0, q, |p, x, y, alto| {
+        let w = p.w;
+        for (i, v) in p.px()[..(w * alto) as usize].iter().enumerate() {
+            let j = (((y + i as i32 / w) * 1920 + x + i as i32 % w) * 4) as usize;
+            assert_eq!([(v >> 16) as u8, (v >> 8) as u8, *v as u8], f.2[j..j + 3]);
+        }
+    });
+    if let Some(d) = std::env::var_os("MATRIX_FOTO") {
+        std::fs::write(Path::new(&d).join("area.png"), crate::cartuchos_arte::png(f.0, f.1, &f.2)).unwrap();
+    }
+}
+
+/// `-- --ignored medir_a_area --nocapture`: 200 ícones numa tela 4K. Sem janela: serve em qualquer sessão.
+#[test]
+#[ignore = "mede"]
+fn medir_a_area() {
+    let r = duzentos("medir");
+    let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.;
+    let dizer = |nome: &str, mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        eprintln!("  {nome:<46} mediana {:>7.2}  pior {:>7.2} ms ({})", v[v.len() / 2], v[v.len() - 1], v.len());
+    };
+    let p = papel_de_teste(&r, TV);
+    let (mut lista, mut assenta, mut ico, mut pap, mut tela, mut um, mut dez) = Default::default();
+    let _: &mut [&mut Vec<f64>; 7] = &mut [&mut lista, &mut assenta, &mut ico, &mut pap, &mut tela, &mut um, &mut dez];
+    for volta in 0..9 {
+        let _ = std::fs::remove_file(r.0.join("area.json"));
+        let mut a = sem_janela(&r, &[(TV, 1.5)]);
+        assert_eq!(a.coisas.len(), 200);
+        for _ in 0..5 {
+            let t = Instant::now();
+            let v = motor::ler_em(&escolhas(), r.pastas()).unwrap();
+            lista.push(ms(t));
+            a.coisas = v;
+            let t = Instant::now();
+            a.assentar();
+            assenta.push(ms(t));
+        }
+        a.icones = novos_icones();
+        let t = Instant::now();
+        a.pedir_icones();
+        esperar_icones(&a);
+        ico.push(ms(t));
+        let t = Instant::now();
+        a.telas[0].pintura = papel::ler(&p);
+        pap.push(ms(t));
+        a.telas[0].papel = Some(p.clone());
+        a.acertar_seta();
+        for i in 0..5 {
+            let t = Instant::now();
+            a.pintar(0, TV, |_, _, _, _| {});
+            tela.push(ms(t));
+            let k = a.coisas[(volta * 20 + i * 7) % 200].chave.clone();
+            let q = a.quadro(&k).unwrap().1;
+            let t = Instant::now();
+            a.pintar(0, q, |_, _, _, _| {});
+            um.push(ms(t));
+        }
+        // Um passo do retângulo de seleção por cima de dezenas deles.
+        a.desceu(0, (3000, 1900), false, false);
+        for i in 0..10 {
+            let t = Instant::now();
+            a.moveu(0, (1500 - i * 100, 900 - i * 60));
+            dez.push(ms(t));
+        }
+    }
+    dizer("ler as duas pastas", lista);
+    dizer("dar a casa de cada um", assenta);
+    dizer("os 200 ícones (com o Windows já quente)", ico);
+    dizer("ler o papel de parede (PNG 1920x1080 para 4K)", pap);
+    dizer("pintar a tela 4K inteira", tela);
+    dizer("pintar um ícone de novo", um);
+    dizer("um passo do retângulo de seleção", dez);
+}
+
+/// Milissegundos de processador deste processo, contados em ciclos.
+fn gasto() -> f64 {
+    static POR_MS: std::sync::LazyLock<f64> = std::sync::LazyLock::new(|| unsafe {
+        let (c, t) = (std::arch::x86_64::_rdtsc(), Instant::now());
+        std::thread::sleep(Duration::from_millis(200));
+        (std::arch::x86_64::_rdtsc() - c) as f64 / (t.elapsed().as_secs_f64() * 1e3)
+    });
+    let por_ms = *POR_MS;
+    let mut c = 0;
+    unsafe { windows::Win32::System::WindowsProgramming::QueryProcessCycleTime(GetCurrentProcess(), &mut c).unwrap() };
+    c as f64 / por_ms
+}
+
+/// As janelas de verdade, por `scripts/area-separada.py`. Nada é aberto nem mandado para a Lixeira.
+#[test]
+#[ignore = "só na área de trabalho separada"]
+fn a_area_de_verdade() {
+    assert!(std::env::var_os("MATRIX_AREA_SEPARADA").is_some(), "rode por scripts/area-separada.py");
+    let r = duzentos("janela");
+    let ate = |o_que: &str, f: &dyn Fn(&Area) -> bool| {
+        let t = Instant::now();
+        while com(|a| f(a)) != Some(true) {
+            assert!(t.elapsed() < Duration::from_secs(20), "não aconteceu: {o_que}");
+            unsafe { bombear(2) };
+        }
+        t.elapsed().as_secs_f64() * 1e3
+    };
+    unsafe {
+        let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let t = Instant::now();
+        montar(Area::nova(Some(r.pastas()), r.0.join("area.json"))).unwrap();
+        ate("aparecer", &|a| a.a_vista);
+        eprintln!("aparecer com o papel e os nomes: {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+        ate("os ícones", &|a| a.esperando.is_empty());
+        eprintln!("com todos os ícones: {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+        let telas = com(|a| a.telas.iter().map(|t| (t.hwnd, t.r)).collect::<Vec<_>>()).unwrap();
+        let h = telas[0].0;
+        for (h, r) in &telas {
+            let mut q = RECT::default();
+            GetWindowRect(*h, &mut q).unwrap();
+            assert!(q == *r && IsWindowVisible(*h).as_bool() && crate::monitors::is_shell(*h));
+            assert_ne!(GetWindowLongW(*h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0, 0, "fora do Alt+Tab e da barra");
+        }
+        // Atrás de todas, por mais que alguém a puxe.
+        let outra = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("outra"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 50, 50, 300, 200, None, None, None, None).unwrap();
+        let acima = |a: HWND, b: HWND| {
+            let mut x = GetWindow(b, GW_HWNDPREV).unwrap_or_default();
+            while !x.0.is_null() && x != a {
+                x = GetWindow(x, GW_HWNDPREV).unwrap_or_default();
+            }
+            x == a
+        };
+        for _ in 0..3 {
+            let _ = SetWindowPos(h, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            let _ = SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            let _ = BringWindowToTop(h);
+            bombear(30);
+            assert!(acima(outra, h), "a outra janela continua por cima");
+        }
+        SendMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
+        assert!(IsWindow(h).as_bool(), "o Alt+F4 não a fecha");
+        let _ = DestroyWindow(outra);
+
+        // Um arquivo que chega, e um que sai.
+        let novo = r.0.join("pessoa").join("chegou.txt");
+        std::fs::write(&novo, b"x").unwrap();
+        let k = motor::chave_de(&novo);
+        let ms = ate("o arquivo novo", &|a| a.onde.contains_key(&k));
+        std::fs::remove_file(&novo).unwrap();
+        let ms2 = ate("o arquivo que saiu", &|a| !a.onde.contains_key(&k));
+        eprintln!("arquivo novo na tela em {ms:.0} ms; o que saiu, em {ms2:.0} ms");
+
+        // Uma pasta nova já pede o nome, e fica onde se pediu.
+        let casa = com(|a| motor::mais_perto(&a.grades, &a.onde.values().copied().collect(), Casa { tela: 0, c: a.grades[0].colunas - 1, l: 1 })).unwrap().unwrap();
+        nova_pasta(Some(casa));
+        ate("a caixa do nome", &|a| a.edicao.is_some());
+        let k = motor::chave_de(&r.0.join("pessoa").join("Nova pasta"));
+        assert_eq!(com(|a| a.onde[&k]).unwrap(), casa);
+        let caixa = com(|a| a.edicao.as_ref().unwrap().h).unwrap();
+        SetWindowTextW(caixa, w!("Minha pasta")).unwrap();
+        acabar_edicao(true);
+        let k = motor::chave_de(&r.0.join("pessoa").join("Minha pasta"));
+        ate("o nome novo", &|a| a.onde.contains_key(&k));
+        assert!(com(|a| a.onde[&k] == casa && a.escolhidos.contains(&k)).unwrap(), "a casa e a escolha vão com o nome");
+        assert!(r.0.join("pessoa").join("Minha pasta").is_dir());
+        // A extensão que não se vê volta sozinha, e o Esc não muda nada.
+        let arq = com(|a| a.coisas.iter().find(|c| c.ext == "url").unwrap().clone()).unwrap();
+        com(|a| a.escolher(&arq.chave, false, false));
+        editar();
+        let caixa = com(|a| a.edicao.as_ref().unwrap().h).unwrap();
+        SetWindowTextW(caixa, w!("Outro")).unwrap();
+        acabar_edicao(false);
+        bombear(200);
+        assert!(arq.caminho.exists());
+        editar();
+        let caixa = com(|a| a.edicao.as_ref().unwrap().h).unwrap();
+        SetWindowTextW(caixa, w!("Outro")).unwrap();
+        acabar_edicao(true);
+        let k = motor::chave_de(&arq.caminho.with_file_name("Outro.url"));
+        ate("o nome com a extensão", &|a| a.onde.contains_key(&k));
+
+        // O mouse pelas mensagens: um clique num ícone, e o retângulo.
+        let (_, p) = com(|a| meio(a, &k)).unwrap();
+        let em = |p: (i32, i32)| LPARAM((p.0 & 0xffff) as isize | (p.1 as isize) << 16);
+        SendMessageW(h, WM_LBUTTONDOWN, WPARAM(1), em(p));
+        SendMessageW(h, WM_LBUTTONUP, WPARAM(0), em(p));
+        assert_eq!(com(|a| a.escolhidos.clone()).unwrap(), HashSet::from([k.clone()]));
+        for (tecla, quantos) in [(VK_ESCAPE, 0), (VK_HOME, 1)] {
+            SendMessageW(h, WM_KEYDOWN, WPARAM(tecla.0 as usize), LPARAM(0));
+            assert_eq!(com(|a| a.escolhidos.len()).unwrap(), quantos);
+        }
+        acertar_altura(true);
+
+        // Parada, não faz nada.
+        bombear(1500);
+        let regua = |ms: u64| {
+            let (g, t) = (gasto(), Instant::now());
+            let mut m = MSG::default();
+            SetTimer(None, 0, ms as u32, None);
+            while GetMessageW(&mut m, None, 0, 0).as_bool() && !(m.message == WM_TIMER && m.hwnd.0.is_null()) {
+                DispatchMessageW(&m);
+            }
+            (gasto() - g) / t.elapsed().as_secs_f64()
+        };
+        eprintln!("parada por 15 s: {:.3} ms de processador por segundo", regua(15_000));
+        desmontar();
+        assert!(!IsWindow(h).as_bool());
+    }
+}
