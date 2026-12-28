@@ -85,6 +85,8 @@ pub struct Item {
     pub telas: bool,
     /// O dos arquivos, igual.
     pub arquivos: bool,
+    /// O do gerenciador de tarefas, igual.
+    pub tarefas: bool,
     /// Um jogo: fica na ilha ao lado. Todos vêm antes dos apps.
     pub jogo: bool,
     /// No quick resume.
@@ -919,15 +921,15 @@ impl Vidro {
             };
             if nasceu || v.item.icone != item.icone || v.foto.stale() || v.fora.Size()?.X != i {
                 let img = do_icone(item.icone);
-                let letra = if item.telas || item.arquivos {
-                    // Uma tela, ou uma pasta.
-                    sinal(if item.telas { "\u{E7F4}" } else { "\u{E8B7}" }, (i * CRESCE).ceil() as i32, cena.cores.texto)
+                let letra = if item.telas || item.arquivos || item.tarefas {
+                    // Uma tela, uma pasta ou um pulso.
+                    sinal(if item.telas { "\u{E7F4}" } else if item.arquivos { "\u{E8B7}" } else { "\u{E9D9}" }, (i * CRESCE).ceil() as i32, cena.cores.texto)
                 } else if img.is_none() && !item.iniciar { escrever(self.fontes.normal, &item.inicial, i as i32, i as i32, cena.cores.texto, true) } else { None };
                 // Mais pontos do que se vê parado: ele cresce debaixo do cursor.
-                v.foto.paint(i, i, if img.is_some() || item.iniciar || item.telas || item.arquivos { CRESCE } else { 1. }, |p: &mut Painter| match &img {
+                v.foto.paint(i, i, if img.is_some() || item.iniciar || item.telas || item.arquivos || item.tarefas { CRESCE } else { 1. }, |p: &mut Painter| match &img {
                     Some(b) => p.image_fit(b, p.area(), 1.),
                     None if item.iniciar => marca_do_windows(p, p.area()),
-                    None if item.telas || item.arquivos => letra.iter().for_each(|l| p.image_fit(l, p.area(), 1.)),
+                    None if item.telas || item.arquivos || item.tarefas => letra.iter().for_each(|l| p.image_fit(l, p.area(), 1.)),
                     None => {
                         p.fill(p.area(), i / 4., Color::WHITE.alpha(0.16));
                         if let Some(l) = &letra {

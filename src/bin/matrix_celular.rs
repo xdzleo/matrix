@@ -28,6 +28,8 @@
 #[path = "../monitor_activation.rs"] mod monitor_activation;
 #[path = "../monitors.rs"] mod monitors;
 #[path = "../processos.rs"] mod processos;
+#[path = "../processos_nt.rs"] mod processos_nt;
+#[cfg(test)] #[path = "../processo_de_mentira.rs"] mod processo_de_mentira;
 #[path = "../settings.rs"] mod settings;
 #[path = "../update_store.rs"] mod update_store;
 mod controller_glyphs { pub use crate::controller_family::Preference; }

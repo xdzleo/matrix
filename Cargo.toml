@@ -155,6 +155,8 @@ features = [
   "Win32_Devices_Display",
   "Win32_System_LibraryLoader",
   "Win32_System_Threading",
+  # A placa de vídeo por processo, direto do núcleo gráfico (ver `src/placa_processos.rs`).
+  "Wdk_Graphics_Direct3D",
   "Win32_System_JobObjects",
   "Win32_System_Pipes",
   "Win32_System_ProcessStatus",

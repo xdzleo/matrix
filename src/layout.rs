@@ -2014,6 +2014,8 @@ pub struct UiState {
     pub ficha_steam_faz: Option<crate::cartuchos_editor::Faz>,
     /// Ver `settings::Settings::avisos_firewall`.
     pub avisos_firewall: bool,
+    /// Ver `modo_jogo`.
+    pub modo_jogo: bool,
     pub tem_quick_resume: bool,
     pub guardados: crate::dlss5::Vista,
     /// O jogo aberto, ao vivo, atrás do menu (ver `jogo_atras.rs`).
@@ -2269,7 +2271,7 @@ impl Default for UiState {
             arte_de: 0,
             home_appid: 0, logo_de: 0, logo_falta: 0, ps5_folha: None, xbox: Default::default(), xbox_grupos: Vec::new(), pacote: Default::default(),
             x360: Default::default(), blades: Default::default(), x360_listas: Vec::new(),
-            overlay_jogo: false, dlss5: None, quick_resume: true, cartuchos_steam: false, login_na_tela: false, cartuchos: Default::default(), cartuchos_frases: Default::default(), ficha_steam_id: String::new(), ficha_steam: None, ficha_steam_faz: None, avisos_firewall: false, tem_quick_resume: false, guardados: Default::default(), jogo_atras: None,
+            overlay_jogo: false, dlss5: None, quick_resume: true, modo_jogo: false, cartuchos_steam: false, login_na_tela: false, cartuchos: Default::default(), cartuchos_frases: Default::default(), ficha_steam_id: String::new(), ficha_steam: None, ficha_steam_faz: None, avisos_firewall: false, tem_quick_resume: false, guardados: Default::default(), jogo_atras: None,
             detail_tamanho: String::new(),
             renodx: Default::default(),
             renodx_ocupado: false,
@@ -4526,7 +4528,7 @@ impl SettingsSection {
             // Um tema por linha, os dois vídeos de fundo, e a intro e os sons de fora.
             SettingsSection::Temas => crate::temas::Tema::TODOS.len() + 5,
             SettingsSection::Controle => crate::settings_screen::CONTROLE_FIXAS,
-            SettingsSection::Aplicativos => 9,
+            SettingsSection::Aplicativos => 10,
             // Mais uma linha por conta guardada: ver `settings_screen::action_count`.
             SettingsSection::Xbox => crate::settings_screen::XBOX_ACTIONS,
             // Uma linha por provedor, o automático, sincronizar tudo, a credencial e sair.

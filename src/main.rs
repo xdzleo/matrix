@@ -41,6 +41,8 @@ mod arquivos_icones;
 mod arquivos_indice;
 mod arquivos_lugares;
 mod arquivos_vidro;
+mod tarefas_painel;
+mod modo_jogo;
 mod arranjo_vidro;
 mod arrasto;
 mod nasce_aqui;
@@ -210,6 +212,10 @@ mod celular_base;
 mod celular_pc;
 mod celular_servico;
 mod processos;
+mod processos_nt;
+mod placa_processos;
+#[cfg(test)]
+mod processo_de_mentira;
 mod loja_windows;
 #[cfg(test)]
 mod scroll_regression_tests;
@@ -585,6 +591,7 @@ fn save_prefs(ui: &layout::UiState) {
         bridge_auto: ui.bridge_auto,
         pular_launcher: ui.pular_launcher,
         quick_resume: ui.quick_resume,
+        modo_jogo: ui.modo_jogo,
         cartuchos_steam: ui.cartuchos_steam,
         login_na_tela: ui.login_na_tela,
         avisos_firewall: ui.avisos_firewall,
@@ -3987,6 +3994,7 @@ unsafe fn run() -> windows::core::Result<()> {
      * do arquivo a opção que não conhece, e lê-la como "desligada" tiraria os jogos de lá. */
     ui.cartuchos_steam = preferences.cartuchos_steam || !settings::gravada("cartuchos_steam") && cartuchos::ha_jogos_na_steam(&raiz_vitrine);
     ui.avisos_firewall = preferences.avisos_firewall;
+    ui.modo_jogo = preferences.modo_jogo;
     retomar::ligar(ui.quick_resume);
     // O primeiro a saber que o PC vai desligar: ver `WM_QUERYENDSESSION`.
     let _ = windows::Win32::System::Threading::SetProcessShutdownParameters(0x3FF, 0);
@@ -5288,9 +5296,10 @@ unsafe fn run() -> windows::core::Result<()> {
     // Uma barra de tarefas que uma versão antiga deixou escondida (a Vitrine caiu com um jogo
     // cobrindo a TV) volta agora, se estiver numa tela de verdade; e ao fechar, a guarda solta
     // todas como o Explorer as queria.
-    struct Barras; impl Drop for Barras { fn drop(&mut self) { mouse_controle::encerrar(); iniciar::destruir(); telas_painel::destruir(); arquivos::destruir(); barra_console::destruir(); vizinho_smooth::devolver_tudo(); barra_tarefas::soltar_tudo(); guarda_tv::restaurar_barras(); } }
+    struct Barras; impl Drop for Barras { fn drop(&mut self) { mouse_controle::encerrar(); iniciar::destruir(); telas_painel::destruir(); arquivos::destruir(); tarefas_painel::destruir(); modo_jogo::encerrar(); barra_console::destruir(); vizinho_smooth::devolver_tudo(); barra_tarefas::soltar_tudo(); guarda_tv::restaurar_barras(); } }
     guarda_tv::restaurar_barras();
     let _barras = Barras;
+    if !background_test && !console_test { modo_jogo::recuperar(); }
     /* A BANCADA DO BOTÃO (`--bench-entrada N`): uma thread inventa N toques para os lados, com
      * o instante de cada um, em rajadas (a tela em movimento) e depois de pausas (a tela
      * parada). O laço os trata como os do controle, e `ritmo` anota quando cada um apareceu. */
@@ -5433,6 +5442,13 @@ unsafe fn run() -> windows::core::Result<()> {
                     else{downloads.send(download::Command::Instalar{titulo,setup:setup.to_string_lossy().into_owned()});}
                 }
                 barra_console::Acao::AbrirApp{ref id,tela,..} if id==iniciar_apps::ARQUIVOS=>barra_console::pedir_acao(barra_console::Acao::Arquivos(tela)),
+                barra_console::Acao::Tarefas(tela)=>{
+                    barra_previa::fechar();
+                    if let Some(ancora)=barra_console::ancora_das_tarefas(tela) {
+                        barra_console::soltar(false);
+                        tarefas_painel::abrir(ancora);
+                    }
+                }
                 barra_console::Acao::TrocarModo{tela,modo}=>{
                     if active_game.is_some() {
                         telas_painel::dizer("Feche o jogo antes de trocar o modo da tela");
@@ -5585,6 +5601,12 @@ unsafe fn run() -> windows::core::Result<()> {
             arquivos::vigiar();
             tecla_windows::WIN_E.store(ui.arquivos_win_e, std::sync::atomic::Ordering::Relaxed);
             arquivos::controle_e(ui.controller);
+            tarefas_painel::vigiar();
+            // Com a opção desligada ou sem jogo, é uma comparação e mais nada.
+            modo_jogo::acertar((ui.modo_jogo && active_game.is_some() && !background_test && !console_test).then(|| {
+                let (pid, janela) = game_window.as_ref().map_or((0, 0), |g| (g.pid, g.hwnd as usize));
+                modo_jogo::Jogo { pid, janela, pastas: game_roots.iter().map(|p| p.to_string_lossy().into_owned()).collect() }
+            }).filter(|j| j.pid != 0));
             /* ABERTO PELO LOGIN: por cima e com a frente enquanto o Explorer se monta. Acaba quando a
              * pessoa sai, abre um jogo ou chama a janela de outro programa. */
             if do_login::no_topo() {
@@ -8192,6 +8214,12 @@ unsafe fn run() -> windows::core::Result<()> {
                 dirty=true;
                 continue;
             }
+            /* E O GERENCIADOR DE TAREFAS. */
+            if tarefas_painel::aberto() && !matches!(event.kind,input::Kind::Guide|input::Kind::GuideHold|input::Kind::ControllerChanged(_)) {
+                tarefas_painel::entrada(event.kind);
+                dirty=true;
+                continue;
+            }
             /* A BARRA DO CONSOLE EM FOCO fica com os botões (o Xbox/PS continua daqui). */
             if barra_console::focada() && !matches!(event.kind,input::Kind::Guide|input::Kind::GuideHold|input::Kind::ControllerChanged(_)) {
                 if let Some(acao)=barra_console::entrada(event.kind) { barra_acoes.push(acao); }
@@ -8646,6 +8674,10 @@ unsafe fn run() -> windows::core::Result<()> {
             dirty=true;
         } else if (pending.guide || pending.guide_hold) && arquivos::aberto() {
             arquivos::fechar();
+            if !pending.guide_hold {pending.guide=false;pending.guide_at=None;}
+            dirty=true;
+        } else if (pending.guide || pending.guide_hold) && tarefas_painel::aberto() {
+            tarefas_painel::fechar();
             if !pending.guide_hold {pending.guide=false;pending.guide_at=None;}
             dirty=true;
         } else if (pending.guide || pending.guide_hold) && barra_console::focada() {
@@ -11049,6 +11081,10 @@ unsafe fn run() -> windows::core::Result<()> {
                         else if action==3 {
                             ui.steam_bridge=!ui.steam_bridge;
                             ponte_steam::escolher(ui.steam_bridge);
+                            save_prefs(&ui);
+                        }
+                        else if action==9 {
+                            ui.modo_jogo=!ui.modo_jogo;
                             save_prefs(&ui);
                         }
                         // OS JOGOS DO MATRIX NA STEAM: ligar, o plugin e gravar já (ver `cartuchos`).

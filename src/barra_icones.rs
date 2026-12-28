@@ -90,6 +90,7 @@ pub fn pedir(chave: &str, lados: &[i32]) {
                 com(|g| g.prontos.entry(chave).or_default().push((lado, b)));
                 crate::barra_console::chegou_icone();
                 crate::iniciar::chegou_icone();
+                crate::tarefas_painel::chegou_icone();
             }
         });
         Mutex::new(tx)
