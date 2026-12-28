@@ -203,6 +203,103 @@ fn medir_o_arrasto() {
     encerrar();
 }
 
+/* ---------------- escolher para o Matrix ---------------- */
+
+fn escolha_em(p: &Path, tipo: Tipo, tipos: &'static [&'static str], nome: &str) -> std::sync::mpsc::Receiver<Option<Vec<PathBuf>>> {
+    let (diz, soube) = std::sync::mpsc::channel();
+    abrir_em(p, ancora(1920, 1080, 60), None, false);
+    com(|j| {
+        j.escolha = Some((Escolha { titulo: "Escolha", tipo, tipos, nome: nome.into() }, diz));
+        j.ler_pasta(None);
+        if tipo == Tipo::Salvar {
+            j.nome_para_salvar();
+        }
+        j.repintar();
+    });
+    ate(pronta);
+    soube
+}
+fn botao() -> (String, bool) {
+    em_dia();
+    com(|j| j.painel.cena.as_ref().unwrap().confirmar.clone()).unwrap().unwrap()
+}
+
+#[test]
+#[ignore = "só na área de trabalho separada"]
+fn escolher_para_o_matrix() {
+    use crate::input::{Direction, Kind};
+    separada();
+    let p = Pasta::nova("escolher");
+    std::fs::write(p.0.join("som.MP3"), "x").unwrap();
+    std::fs::write(p.0.join("programa.exe"), "x").unwrap();
+    let nomes = || com(|j| (0..j.total()).map(|i| j.caminho_do(i).unwrap().file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>()).unwrap();
+
+    // Um só, com filtro: dois cliques entregam, e nada roda.
+    let r = escolha_em(&p.0, Tipo::Um, &["txt", "mp3"], "");
+    assert_eq!(nomes(), ["Destino", "Outra", "a.txt", "b.txt", "c.txt", "d.txt", "som.MP3"], "só o que serve, e as pastas");
+    assert!(!botao().1);
+    clicar(item("Destino"));
+    assert!(!botao().1, "uma pasta não é um arquivo");
+    clicar(item("som.MP3"));
+    assert_eq!(botao(), ("Escolher".into(), true));
+    // As teclas que mexem em arquivo não valem aqui.
+    apertar(VK_DELETE);
+    apertar(VK_F2);
+    assert!(com(|j| j.pergunta.is_none() && j.edita.is_none()).unwrap());
+    clicar(item("som.MP3"));
+    assert_eq!(r.try_recv(), Ok(Some(vec![p.0.join("som.MP3")])));
+    assert!(!aberto() && crate::barra_console::cliques().is_empty());
+    bombear(400);
+
+    // Vários, pelo controle: marca dois e confirma lá embaixo.
+    let r = escolha_em(&p.0, Tipo::Varios, &["txt"], "");
+    com(|j| j.foco = Some(Onde::Item(2)));
+    entrada(Kind::Menu);
+    let b = achar_botao(|s| s == "Escolher vários");
+    com(|j| drop(j.responder_pergunta(b)));
+    entrada(Kind::Move(Direction::Down));
+    entrada(Kind::Accept);
+    assert_eq!(botao(), ("Escolher 2".into(), true));
+    (0..5).for_each(|_| drop(entrada(Kind::Move(Direction::Down))));
+    assert_eq!(foco(), Some(Onde::Confirmar));
+    entrada(Kind::Accept);
+    assert_eq!(r.try_recv(), Ok(Some(vec![p.0.join("a.txt"), p.0.join("b.txt")])));
+    bombear(400);
+
+    // Uma pasta: a apontada, ou a aberta.
+    let r = escolha_em(&p.0, Tipo::Pasta, &[], "");
+    assert_eq!(nomes(), ["Destino", "Outra"]);
+    assert!(botao().0.starts_with("Usar matrix-soltar-escolher"));
+    clicar(item("Destino"));
+    assert_eq!(botao().0, "Usar Destino");
+    clicar(Onde::Confirmar);
+    assert_eq!(r.try_recv(), Ok(Some(vec![p.0.join("Destino")])));
+    bombear(400);
+
+    // Salvar: a extensão se completa, e o que já existe se pergunta.
+    let r = escolha_em(&p.0, Tipo::Salvar, &["txt"], "a");
+    apertar(VK_RETURN);
+    assert!(com(|j| matches!(&j.pergunta, Some(Questao::Trocar(q)) if q.ends_with("a.txt")) && j.foco == Some(Onde::Botao(1))).unwrap());
+    apertar(VK_RETURN);
+    assert!(aberto() && com(|j| j.edita.is_some()).unwrap(), "de volta ao nome");
+    (0..20).for_each(|_| escrever("\u{8}"));
+    escrever("novo?");
+    clicar(Onde::Confirmar);
+    assert!(aberto() && com(|j| !j.recado.is_empty()).unwrap(), "esse nome não serve");
+    escrever("\u{8}");
+    clicar(Onde::Confirmar);
+    assert_eq!(r.try_recv(), Ok(Some(vec![p.0.join("novo.txt")])));
+    assert!(!p.tem("novo.txt"), "quem salva é o Matrix");
+    bombear(400);
+
+    // Desistir larga quem espera, e as abas da pessoa ficam como estavam.
+    let r = escolha_em(&p.0, Tipo::Um, &[], "");
+    clicar(Onde::Desistir);
+    bombear(500);
+    assert_eq!(r.recv_timeout(Duration::from_secs(1)), Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
+    assert!(MEMORIA.with(|m| m.borrow().abas.is_empty()));
+}
+
 /* ---------------- com o ajudante ---------------- */
 
 /// O ajudante é um programa comum, e a área separada é de administrador: ela passa a ser de todos.
@@ -333,6 +430,52 @@ fn as_propriedades_abrem_e_o_ajudante_acaba() {
         }
         assert_eq!(ajudante::quantos_vivos(), 0, "ninguém fica para trás");
     }
+}
+
+/// O Windows pergunta do que já existe: a janela fica, o rodapé conta, e dá para parar.
+#[test]
+#[ignore = "MATRIX_EXE, na área de trabalho separada"]
+fn a_pergunta_do_windows_nao_fecha_a_janela() {
+    separada();
+    abrir_a_area();
+    let p = Pasta::nova("pergunta");
+    std::fs::write(p.0.join(r"Destino\a.txt"), "o de lá").unwrap();
+    abrir_em(&p.0, ancora(1920, 1080, 60), None, false);
+    ate(pronta);
+    com(|j| j.fazer_em(p.0.join("Destino"), Fazer::Copiar, vec![p.0.join("a.txt"), p.0.join("b.txt")], String::new(), None, None));
+    let t = Instant::now();
+    let h = loop {
+        bombear(20);
+        if let Some(h) = ajudante::janela_de_um() {
+            break h;
+        }
+        assert!(t.elapsed() < Duration::from_secs(15), "a pergunta do Windows");
+    };
+    println!("a pergunta apareceu em {:.0} ms", ms(t.elapsed()));
+    conferir_a_frente();
+    bombear(300);
+    assert!(aberto() && com(|j| j.rodape()).unwrap().starts_with("Copiando"), "{}", com(|j| j.rodape()).unwrap());
+    unsafe { PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap() };
+    ate(|_| obras().is_empty());
+    bombear(100);
+    println!("fechada a pergunta: {}", com(|j| j.rodape()).unwrap());
+    assert_eq!(std::fs::read_to_string(p.0.join(r"Destino\a.txt")).unwrap(), "o de lá", "sem resposta, nada se troca");
+    assert!(p.tem("a.txt") && p.tem("b.txt") && aberto());
+
+    // Uma cópia grande: o andamento anda, e "Parar" para.
+    std::fs::write(p.0.join("grande.bin"), vec![1u8; 700 << 20]).unwrap();
+    com(|j| j.fazer_em(p.0.join("Outra"), Fazer::Copiar, vec![p.0.join("grande.bin")], String::new(), None, None));
+    ate(|j| j.andamento().is_some_and(|a| a > 0.02));
+    println!("no meio: {}", com(|j| j.rodape()).unwrap());
+    com(|j| j.abrir_menu());
+    let b = achar_botao(|s| s == "Parar o que está sendo feito");
+    com(|j| drop(j.responder_pergunta(b)));
+    ate(|_| obras().is_empty());
+    bombear(100);
+    println!("parada: {}", com(|j| j.rodape()).unwrap());
+    assert!(p.tem("grande.bin") && !p.tem(r"Outra\grande.bin"));
+    fechar();
+    bombear(400);
 }
 
 /// O arrasto do Windows inteiro, entre processos: outra thread faz o papel do outro programa, e o alvo é o do

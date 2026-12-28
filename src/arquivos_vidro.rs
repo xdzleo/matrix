@@ -59,6 +59,9 @@ pub enum Onde {
     Rolagem,
     /// Um botão da pergunta.
     Botao(usize),
+    /// Os dois de quem está escolhendo um arquivo para o Matrix.
+    Confirmar,
+    Desistir,
 }
 
 /// O lugar de cada coisa, em pixels do painel.
@@ -267,6 +270,8 @@ pub struct Cena {
     pub controle: Family,
     pub foco: Option<Onde>,
     pub pergunta: Option<Pergunta>,
+    /// Escolhendo para o Matrix: o que o botão diz, e se já dá para apertá-lo.
+    pub confirmar: Option<(String, bool)>,
 }
 
 pub const NOMES_DAS_COLUNAS: [&str; 4] = ["Nome", "Tipo", "Data", "Tamanho"];
@@ -351,6 +356,12 @@ impl Cena {
             }
             Onde::Item(i) => (i < self.total).then(|| m.item(i, self.total, self.rolagem)).and_then(|r| cortado(r, m.lista)),
             Onde::Rolagem => m.puxador(self.total, 0).map(|_| rect(m.lista.right(), m.lista.y, m.w - m.lista.right(), m.lista.h)),
+            Onde::Confirmar | Onde::Desistir => {
+                self.confirmar.as_ref()?;
+                let (w, x) = (m.u(230.), m.w - m.u(BORDA));
+                let (w, x) = if o == Onde::Confirmar { (w, x - w) } else { (m.u(110.), x - w - m.u(118.)) };
+                Some(rect(x, m.h - m.u(PE) + m.u(6.), w, m.u(PE) - m.u(12.)))
+            }
             Onde::Botao(i) => self.pergunta_em().1.get(i.checked_sub(self.pergunta.as_ref()?.de)?).copied(),
         }
     }
@@ -368,7 +379,7 @@ impl Cena {
         (0..n)
             .map(Onde::Fechar)
             .chain((0..n).map(Onde::Aba))
-            .chain([Onde::NovaAba, Onde::Voltar, Onde::Avancar, Onde::Subir, Onde::Busca, Onde::Modo, Onde::Rolagem])
+            .chain([Onde::NovaAba, Onde::Voltar, Onde::Avancar, Onde::Subir, Onde::Busca, Onde::Modo, Onde::Rolagem, Onde::Confirmar, Onde::Desistir])
             .chain((0..self.trilha.len()).map(Onde::Trilha))
             .chain((0..4).map(Onde::Coluna))
             .chain(self.lateral.iter().filter_map(|l| l.qual).map(Onde::Lugar))
@@ -684,7 +695,7 @@ impl Painel {
         if mudou(&|a| (a.lateral_subiu, a.lateral.is_empty()) != (c.lateral_subiu, c.lateral.is_empty())) {
             glide(&self.lateral.visual, 0., -c.lateral_subiu, m.follow().filter(|_| antes.is_some()))?;
         }
-        if mudou(&|a| (&a.rodape, a.andamento, &a.dicas, a.controle) != (&c.rodape, c.andamento, &c.dicas, c.controle)) {
+        if mudou(&|a| (&a.rodape, a.andamento, &a.dicas, a.controle, &a.confirmar) != (&c.rodape, c.andamento, &c.dicas, c.controle, &c.confirmar)) {
             self.pintar_rodape(c)?;
         }
         if mudou(&|a| (&a.vazio, a.medidas) != (&c.vazio, c.medidas)) {
@@ -983,6 +994,15 @@ impl Painel {
             let (lado, h) = (m.u(24.), m.u(PE));
             // Da direita para a esquerda; o texto do rodapé fica com o resto.
             let mut x = m.w - m.u(BORDA) - m.u(4.);
+            if let Some((dito, pode)) = &c.confirmar {
+                let em = |o: Onde| c.lugar(o).map_or(rect(0., 0., 0., 0.), |r| rect(r.x, r.y - m.h + m.u(PE), r.w, r.h));
+                let (sim, nao) = (em(Onde::Confirmar), em(Onde::Desistir));
+                p.fill(sim, m.u(11.), if *pode { cor.acento.alpha(0.85) } else { Color::WHITE.alpha(0.06) });
+                letra(p, f.normal, dito, sim.inset(m.u(10.), 0.), if *pode { Color::BLACK.alpha(0.9) } else { cor.texto.alpha(0.4) }, Lado::Meio);
+                p.fill(nao, m.u(11.), Color::WHITE.alpha(0.08));
+                letra(p, f.normal, "Desistir", nao, cor.texto, Lado::Meio);
+                x = nao.x - m.u(14.);
+            }
             for ((_, rotulo), glifos) in c.dicas.iter().zip(&botoes).rev() {
                 let w = largura(f.pequena, rotulo) as f32 + 2.;
                 x -= w;

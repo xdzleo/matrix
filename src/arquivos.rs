@@ -182,6 +182,83 @@ struct Memoria {
     grade: bool,
 }
 
+/* ---------------- escolher um arquivo para o Matrix ---------------- */
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Tipo {
+    Um,
+    Varios,
+    Pasta,
+    /// Onde guardar, e com que nome.
+    Salvar,
+}
+/// O que se pede a quem escolhe.
+#[derive(Clone, Debug)]
+pub struct Escolha {
+    pub titulo: &'static str,
+    pub tipo: Tipo,
+    /// Só estas extensões, sem o ponto. Vazio: qualquer uma.
+    pub tipos: &'static [&'static str],
+    /// O nome proposto, ao salvar.
+    pub nome: String,
+}
+impl Escolha {
+    fn serve(&self, ext: &str) -> bool {
+        self.tipo != Tipo::Pasta && (self.tipos.is_empty() || self.tipos.contains(&ext))
+    }
+}
+type Resposta = std::sync::mpsc::Sender<Option<Vec<PathBuf>>>;
+/// A escolha pedida por outra thread, à espera de o laço abrir a janela. E a dona: quem recebe a frente de volta.
+static PEDIDA: Mutex<Option<(Escolha, usize, Resposta)>> = Mutex::new(None);
+static HA_PEDIDA: AtomicBool = AtomicBool::new(false);
+
+/// Abre a nossa janela para a pessoa escolher, e espera. `None`: ela desistiu. Nunca na thread do laço, que é
+/// quem mostra a janela.
+pub fn escolher(e: Escolha, dona: isize) -> Option<Vec<PathBuf>> {
+    let (diz, soube) = std::sync::mpsc::channel();
+    *PEDIDA.lock().unwrap_or_else(|e| e.into_inner()) = Some((e, dona as usize, diz));
+    HA_PEDIDA.store(true, Ordering::Release);
+    crate::wake::notify();
+    // A janela fechada sem escolha larga a outra ponta, e a espera acaba.
+    soube.recv().ok().flatten()
+}
+
+/// No laço: há uma escolha pedida? Então a janela abre.
+pub fn atender_escolha() {
+    if !HA_PEDIDA.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let Some((e, dona, resposta)) = PEDIDA.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    ABERTO.store(0, Ordering::Release);
+    encerrar();
+    let tela = unsafe { crate::monitors::of_window(HWND(dona as *mut _)) }.0 as isize;
+    let abriu = crate::monitors::rect_of_id(tela).is_some_and(|t| {
+        // A barra pode nem estar na tela: o lugar é o mesmo que ela daria.
+        let alto = ((t.bottom - t.top) as f32 / 18.).round() as i32;
+        let faixa = RECT { top: t.bottom - alto, ..t };
+        let a = Ancora { barra: 0, tela, tudo: t, faixa, botao: (t.left + t.right) / 2, cores: crate::barra_console::cores_do_vidro(crate::temas::no_xbox()), fechado: false, volta: dona };
+        abrir_com(a, Some((e.clone(), resposta.clone())))
+    });
+    if !abriu {
+        // Sem o compositor, a janela do Windows, no processo comum.
+        let _ = std::thread::Builder::new().name("matrix-escolher".into()).spawn(move || drop(resposta.send(escolher_no_windows(&e))));
+    }
+}
+
+fn escolher_no_windows(e: &Escolha) -> Option<Vec<PathBuf>> {
+    let (diz, soube) = std::sync::mpsc::channel();
+    let d = Distante::novo("menu", move |r| drop(diz.send(r)));
+    let tipo = match e.tipo { Tipo::Um => "um", Tipo::Varios => "varios", Tipo::Pasta => "pasta", Tipo::Salvar => "salvar" };
+    let filtro = e.tipos.iter().map(|t| format!("*.{t}")).collect::<Vec<_>>().join(";");
+    d.dizer(crate::recado!["escolher", e.titulo, tipo, e.nome.clone(), filtro]);
+    while let Ok(Some(r)) = soube.recv() {
+        if r[0] == "escolhidos" {
+            return Some(ajudante::caminhos(&r, 1)).filter(|v| !v.is_empty());
+        }
+    }
+    None
+}
+
 /* ---------------- a janela ---------------- */
 
 /// A pasta que está na tela.
@@ -249,6 +326,8 @@ struct Janela {
     /// Onde o cursor estava quando a frente foi embora.
     saiu_em: Option<POINT>,
     programas: Option<(u64, Distante)>,
+    /// Aberta para escolher algo para o Matrix, e a quem responder.
+    escolha: Option<(Escolha, Resposta)>,
     /// O primeiro botão à vista de um menu comprido.
     pergunta_de: usize,
     volta: usize,
@@ -269,6 +348,8 @@ enum Questao {
     /// O que os outros programas oferecem: o título, e cada menu aberto por dentro do outro. Nenhum: ainda se
     /// espera por eles.
     Programas(String, Vec<Vec<programas::Item>>),
+    /// Salvar por cima deste, que já existe.
+    Trocar(PathBuf),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -282,6 +363,8 @@ enum Opcao {
     Lixeira,
     NovaPasta,
     NovaAba,
+    /// Entregar ao Matrix o que ele pediu.
+    Entregar,
     AbrirCom,
     Mais,
     Propriedades,
@@ -299,6 +382,7 @@ impl Opcao {
             Opcao::Lixeira => "Mandar para a Lixeira",
             Opcao::NovaPasta => "Nova pasta",
             Opcao::NovaAba => "Nova aba",
+            Opcao::Entregar => "Usar o escolhido",
             Opcao::AbrirCom => "Abrir com…",
             Opcao::Mais => "Mais opções…",
             Opcao::Propriedades => "Propriedades",
@@ -315,11 +399,15 @@ struct Edita {
     texto: String,
     /// A extensão não se mexe: sem ela o arquivo não abriria mais.
     fim: String,
+    /// É o nome com que o Matrix vai salvar, e não o de algo daqui.
+    salvar: bool,
 }
 
 thread_local! {
     static JANELA: RefCell<Option<Janela>> = const { RefCell::new(None) };
     static MEMORIA: RefCell<Memoria> = RefCell::default();
+    /// A pasta da última escolha: a próxima começa nela.
+    static ESCOLHEU_EM: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     static CLASSE: Cell<bool> = const { Cell::new(false) };
 }
 static VEZ: AtomicU64 = AtomicU64::new(1);
@@ -389,17 +477,30 @@ pub fn abrir(ancora: Ancora) -> bool {
         fechar();
         return true;
     }
+    abrir_com(ancora, None)
+}
+
+fn abrir_com(ancora: Ancora, escolha: Option<(Escolha, Resposta)>) -> bool {
     encerrar();
     CHEGARAM.lock().unwrap_or_else(|e| e.into_inner()).clear();
     ICONE_A_CAMINHO.store(false, Ordering::Release);
     let mut m = MEMORIA.with(|m| m.borrow().clone());
+    if escolha.is_some() {
+        // Uma aba só, onde se escolheu da outra vez. As da pessoa ficam como estavam.
+        m.abas.clear();
+        m.abas.extend(ESCOLHEU_EM.with(|e| e.borrow().clone()).map(|caminho| Aba { aqui: Parada { caminho, ..Default::default() }, ..Default::default() }));
+        m.aba = 0;
+    }
     if m.abas.is_empty() {
         let onde = crate::arquivos_lugares::downloads().unwrap_or_else(|| r"C:\".into());
         m.abas.push(Aba { aqui: Parada { caminho: onde, ..Default::default() }, ..Default::default() });
         m.aba = 0;
     }
     let j = match unsafe { Janela::nova(ancora, m, None) } {
-        Ok(j) => j,
+        Ok(mut j) => {
+            j.escolha = escolha;
+            j
+        }
         Err(e) => {
             eprintln!("arquivos: a janela não montou ({e})");
             return false;
@@ -413,6 +514,9 @@ pub fn abrir(ancora: Ancora) -> bool {
     unsafe {
         com(|j| {
             j.ler_pasta(None);
+            if j.escolha.as_ref().is_some_and(|e| e.0.tipo == Tipo::Salvar) {
+                j.nome_para_salvar();
+            }
             j.repintar();
         });
         let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
@@ -762,7 +866,7 @@ impl Janela {
                 avisar(CHEGOU_ICONE);
             }
         });
-        Ok(Janela { hwnd, painel, medidas, lugar, m, a: Aberta::default(), busca: String::new(), lugares: Vec::new(), lateral_subiu: 0., icones, foco: None, sobre: None, apertou: None, clicou_em: None, ponto: None, controle, recado: String::new(), pergunta: None, escolhidos: BTreeSet::new(), desde: None, edita: None, esperado: None, com_ele: None, desceu: None, arrasto: None, levador: None, saiu_em: None, programas: None, pergunta_de: 0, volta: ancora.volta, ancora, aberto_em: Instant::now(), pintou_em: Instant::now(), pinturas: 0, mostradas: 0, falta_pintar: false })
+        Ok(Janela { hwnd, painel, medidas, lugar, m, a: Aberta::default(), busca: String::new(), lugares: Vec::new(), lateral_subiu: 0., icones, foco: None, sobre: None, apertou: None, clicou_em: None, ponto: None, controle, recado: String::new(), pergunta: None, escolhidos: BTreeSet::new(), desde: None, edita: None, esperado: None, com_ele: None, desceu: None, arrasto: None, levador: None, saiu_em: None, programas: None, escolha: None, pergunta_de: 0, volta: ancora.volta, ancora, aberto_em: Instant::now(), pintou_em: Instant::now(), pinturas: 0, mostradas: 0, falta_pintar: false })
     }
 
     fn aba(&mut self) -> &mut Aba {
@@ -796,6 +900,14 @@ impl Janela {
     }
     fn guardar(&mut self) {
         self.anotar();
+        if self.escolha.is_some() {
+            ESCOLHEU_EM.with(|e| *e.borrow_mut() = Some(self.aqui().into()));
+            // O jeito de ver é o mesmo nos dois.
+            return MEMORIA.with(|m| {
+                let mut m = m.borrow_mut();
+                (m.ordem, m.inverso, m.ocultos, m.grade) = (self.m.ordem, self.m.inverso, self.m.ocultos, self.m.grade);
+            });
+        }
         MEMORIA.with(|m| *m.borrow_mut() = self.m.clone());
     }
 
@@ -903,7 +1015,10 @@ impl Janela {
     }
 
     /// Uma lista nova: o que estava em foco continua em foco, e no mesmo ponto da tela.
-    fn receber(&mut self, dados: Arc<Dados>, ordem: Vec<u32>) {
+    fn receber(&mut self, dados: Arc<Dados>, mut ordem: Vec<u32>) {
+        if let Some((e, _)) = self.escolha.as_ref().filter(|e| e.0.tipo == Tipo::Pasta || !e.0.tipos.is_empty()) {
+            ordem.retain(|i| dados.itens[*i as usize].pasta() || e.serve(&extensao(&dados, *i as usize)));
+        }
         let primeira = !self.a.chegou;
         let foco = if primeira { self.aba().aqui.foco.clone() } else { self.nome_em_foco() };
         let (era, n) = (match self.foco { Some(Onde::Item(i)) => Some(i), _ => None }, self.rolagem());
@@ -1104,6 +1219,11 @@ impl Janela {
             self.ir(p, t.ligacao());
             return Feito::default();
         }
+        // Escolhendo, abrir um arquivo é entregá-lo: ele nunca roda.
+        if self.escolha.is_some() {
+            self.largar_a_escolha();
+            return self.entregar();
+        }
         let ext = extensao(&self.a.dados, n as usize);
         if !matches!(ext.as_str(), "lnk" | "exe" | "msi" | "iso") {
             return self.abrir_arquivo(p);
@@ -1124,6 +1244,85 @@ impl Janela {
         Feito { acoes: vec![Acao::AbrirArquivo { caminho: p, tela }], espera: true, ..Default::default() }
     }
 
+    /* ---- escolher para o Matrix ---- */
+
+    /// O que o botão entregaria agora.
+    fn a_entregar(&self) -> Vec<PathBuf> {
+        let Some((e, _)) = &self.escolha else { return Vec::new() };
+        let pasta = |p: &PathBuf| self.a.vistos.iter().find(|i| p.file_name() == Some(self.a.dados.arquivo(**i as usize).as_os_str())).is_some_and(|i| self.a.dados.itens[*i as usize].pasta());
+        let mut v = if e.tipo == Tipo::Salvar { Vec::new() } else { self.alvos() };
+        v.retain(|p| pasta(p) == (e.tipo == Tipo::Pasta));
+        match e.tipo {
+            // Sem nenhuma apontada, a aberta.
+            Tipo::Pasta if v.is_empty() && self.pode_mexer() => vec![self.aqui().into()],
+            Tipo::Um | Tipo::Pasta => v.into_iter().take(1).collect(),
+            _ => v,
+        }
+    }
+    fn confirmar(&self) -> Option<(String, bool)> {
+        let (e, _) = self.escolha.as_ref()?;
+        if e.tipo == Tipo::Salvar {
+            return Some(("Salvar aqui".into(), self.pode_mexer()));
+        }
+        let v = self.a_entregar();
+        let dito = match &v[..] {
+            [p] if e.tipo == Tipo::Pasta => format!("Usar {}", nome_da(p)),
+            [_, _, ..] => format!("Escolher {}", v.len()),
+            _ => "Escolher".into(),
+        };
+        Some((dito, !v.is_empty()))
+    }
+    fn entregar(&mut self) -> Feito {
+        match self.escolha.as_ref().map(|e| e.0.tipo) {
+            None => return Feito::default(),
+            Some(Tipo::Salvar) if self.edita.as_ref().is_some_and(|e| e.salvar) => {
+                return self.confirmar_o_nome();
+            }
+            Some(Tipo::Salvar) => {
+                // Um arquivo apontado empresta o nome.
+                let nome = self.alvos().pop().filter(|p| !self.alvo_e_pasta() && p.file_name().is_some()).map(|p| p.file_name().unwrap().to_string_lossy().into_owned());
+                if let (Some(n), Some((e, _))) = (nome, &mut self.escolha) {
+                    e.nome = n;
+                }
+                self.nome_para_salvar();
+                return Feito::default();
+            }
+            Some(_) => {}
+        }
+        let v = self.a_entregar();
+        if v.is_empty() {
+            return Feito::default();
+        }
+        self.responder_escolha(v)
+    }
+    fn responder_escolha(&mut self, v: Vec<PathBuf>) -> Feito {
+        if let Some((_, r)) = &self.escolha {
+            let _ = r.send(Some(v));
+        }
+        Feito { fecha: true, ..Default::default() }
+    }
+    fn nome_para_salvar(&mut self) {
+        let texto = self.escolha.as_ref().map_or(String::new(), |e| e.0.nome.clone());
+        self.editar(Edita { de: None, texto, fim: String::new(), salvar: true });
+    }
+    /// O caminho em que salvar, com a extensão que o Matrix espera.
+    fn salvar_como(&mut self, nome: String) -> Feito {
+        let Some((e, _)) = &mut self.escolha else { return Feito::default() };
+        let tem = Path::new(&nome).extension().is_some_and(|x| e.tipos.contains(&x.to_string_lossy().to_lowercase().as_str()));
+        let nome = match e.tipos.first().filter(|_| !tem) {
+            Some(t) => format!("{nome}.{t}"),
+            None => nome,
+        };
+        e.nome = nome.clone();
+        let p = self.aqui().join(nome);
+        if p.exists() {
+            self.largar_o_nome();
+            self.perguntar(Questao::Trocar(p), 1);
+            return Feito::default();
+        }
+        self.responder_escolha(vec![p])
+    }
+
     fn responder_pergunta(&mut self, botao: usize) -> Feito {
         if matches!(self.pergunta, Some(Questao::Programas(..))) && botao != usize::MAX {
             return self.usar_programa(botao);
@@ -1134,6 +1333,11 @@ impl Janela {
         let p = match q {
             Questao::Instalar(p) => p,
             Questao::Programas(..) => return Feito::default(),
+            Questao::Trocar(p) if botao == 0 => return self.responder_escolha(vec![p]),
+            Questao::Trocar(_) => {
+                self.nome_para_salvar();
+                return Feito::default();
+            }
             Questao::Menu(v) => return v.get(botao).map_or(Feito::default(), |o| self.opcao(*o)),
             Questao::Lixeira(v) => {
                 if botao == 0 {
@@ -1157,6 +1361,7 @@ impl Janela {
             Some(Questao::Instalar(_)) => BOTOES.to_vec(),
             Some(Questao::Menu(v)) => v.iter().map(|o| o.nome()).collect(),
             Some(Questao::Lixeira(_)) => vec!["Mandar para a Lixeira", "Cancelar"],
+            Some(Questao::Trocar(_)) => vec!["Salvar por cima", "Escolher outro nome"],
             Some(Questao::Programas(_, v)) => {
                 let Some(v2) = v.last() else { return vec!["Cancelar".into()] };
                 let volta = (v.len() > 1).then(|| "‹ Voltar".to_string());
@@ -1228,6 +1433,20 @@ impl Janela {
         }
         let n = self.alvos().len();
         let mut v = Vec::new();
+        if let Some((e, _)) = &self.escolha {
+            // Escolhendo, só o que ajuda a escolher.
+            if self.confirmar().is_some_and(|c| c.1) {
+                v.push(Opcao::Entregar);
+            }
+            if e.tipo == Tipo::Varios && n == 1 && self.escolhidos.is_empty() {
+                v.push(Opcao::Escolher);
+            }
+            if self.pode_mexer() {
+                v.push(Opcao::NovaPasta);
+            }
+            v.push(Opcao::NovaAba);
+            return self.perguntar(Questao::Menu(v), 0);
+        }
         if n > 0 {
             if n == 1 && self.escolhidos.is_empty() {
                 v.extend([Opcao::Abrir, Opcao::Escolher]);
@@ -1279,10 +1498,11 @@ impl Janela {
             Opcao::Lixeira => self.perguntar_da_lixeira(),
             Opcao::NovaPasta => {
                 if self.pode_mexer() {
-                    self.editar(Edita { de: None, texto: "Nova pasta".into(), fim: String::new() });
+                    self.editar(Edita { de: None, texto: "Nova pasta".into(), fim: String::new(), salvar: false });
                 }
             }
             Opcao::NovaAba => self.nova_aba(None),
+            Opcao::Entregar => return self.entregar(),
             Opcao::Mais => self.mais_opcoes(),
             Opcao::AbrirCom | Opcao::Propriedades => {
                 let mut v = self.alvos();
@@ -1439,7 +1659,7 @@ impl Janela {
         let (Some(p), true) = (v.pop(), v.is_empty()) else { return };
         let pasta = self.a.vistos.iter().find(|i| p.file_name() == Some(self.a.dados.arquivo(**i as usize).as_os_str())).is_some_and(|i| self.a.dados.itens[*i as usize].pasta());
         let texto = |s: Option<&std::ffi::OsStr>| s.map_or(String::new(), |s| s.to_string_lossy().into_owned());
-        let e = if pasta { Edita { texto: texto(p.file_name()), fim: String::new(), de: Some(p) } } else { Edita { texto: texto(p.file_stem()), fim: p.extension().map_or(String::new(), |e| format!(".{}", e.to_string_lossy())), de: Some(p) } };
+        let e = if pasta { Edita { texto: texto(p.file_name()), fim: String::new(), salvar: false, de: Some(p) } } else { Edita { texto: texto(p.file_stem()), fim: p.extension().map_or(String::new(), |e| format!(".{}", e.to_string_lossy())), salvar: false, de: Some(p) } };
         self.editar(e);
     }
     fn editar(&mut self, e: Edita) {
@@ -1454,20 +1674,28 @@ impl Janela {
             self.foco = self.m.abas[self.m.aba].aqui.foco.clone().and_then(|f| self.achar(&f)).map(Onde::Item);
         }
     }
-    fn confirmar_o_nome(&mut self) {
-        let Some(e) = self.edita.clone() else { return };
+    fn confirmar_o_nome(&mut self) -> Feito {
+        let Some(e) = self.edita.clone() else { return Feito::default() };
         let nome = match acoes::nome_serve(&(e.texto.trim().to_string() + &e.fim)).and_then(|n| if e.texto.trim().is_empty() { Err("Escreva um nome") } else { Ok(n) }) {
             Ok(n) => n,
-            Err(m) => return self.recado = m.into(),
+            Err(m) => {
+                self.recado = m.into();
+                return Feito::default();
+            }
         };
+        if e.salvar {
+            return self.salvar_como(nome);
+        }
         let era = e.de.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
         if era.as_deref() == Some(nome.as_str()) {
-            return self.largar_o_nome();
+            self.largar_o_nome();
+            return Feito::default();
         }
         // Mudar só a caixa das letras é o mesmo arquivo.
         let igual = |a: &str, b: &str| a.to_lowercase() == b.to_lowercase();
         if !era.is_some_and(|x| igual(&x, &nome)) && (0..self.a.dados.itens.len()).any(|i| igual(&self.a.dados.nome(i), &nome)) {
-            return self.recado = "Já existe um com esse nome aqui".into();
+            self.recado = "Já existe um com esse nome aqui".into();
+            return Feito::default();
         }
         self.largar_o_nome();
         self.largar_a_escolha();
@@ -1476,6 +1704,7 @@ impl Janela {
             Some(p) => self.fazer(Fazer::Nome, vec![p], nome, None),
             None => self.fazer(Fazer::Pasta, Vec::new(), nome, None),
         }
+        Feito::default()
     }
 
     fn fazer(&mut self, fazer: Fazer, itens: Vec<PathBuf>, nome: String, area: Option<u32>) {
@@ -1536,7 +1765,7 @@ impl Janela {
     /// fica pronto por cima da janela.
     fn pode_ser_um_arrasto(&mut self) {
         let mut p = POINT::default();
-        if self.levador.is_some() || !botao_apertado() || unsafe { GetCursorPos(&mut p) }.is_err() {
+        if self.levador.is_some() || self.escolha.is_some() || !botao_apertado() || unsafe { GetCursorPos(&mut p) }.is_err() {
             return;
         }
         let de = *self.saiu_em.get_or_insert(p);
@@ -1565,7 +1794,7 @@ impl Janela {
 
     /// O cursor andou com o botão apertado num item.
     fn comecar_arrasto(&mut self, i: usize, p: (f32, f32)) {
-        let Some(&n) = self.a.vistos.get(i).filter(|_| self.pode_mexer()) else { return };
+        let Some(&n) = self.a.vistos.get(i).filter(|_| self.pode_mexer() && self.escolha.is_none()) else { return };
         // Num dos escolhidos vão todos; noutro, só ele.
         if !self.escolhidos.contains(&n) {
             self.largar_a_escolha();
@@ -1879,6 +2108,8 @@ impl Janela {
             Onde::Item(i) => return self.abrir_item(i),
             Onde::Botao(i) => return self.responder_pergunta(i),
             Onde::Rolagem => {}
+            Onde::Confirmar => return self.entregar(),
+            Onde::Desistir => return Feito { fecha: true, ..Default::default() },
         }
         Feito::default()
     }
@@ -1886,8 +2117,7 @@ impl Janela {
     /// Enter com algo digitado: um caminho, ou o primeiro que a busca achou.
     fn enter(&mut self) -> Feito {
         if self.edita.is_some() {
-            self.confirmar_o_nome();
-            return Feito::default();
+            return self.confirmar_o_nome();
         }
         if let (Some(p), None | Some(Onde::Busca)) = (caminho_digitado(&self.busca), self.foco) {
             self.ir(p, false);
@@ -1998,6 +2228,7 @@ impl Janela {
                     // Da penúltima fileira se chega à última, mesmo que ela não tenha esta coluna.
                     (_, 1) if i + cs < n => Onde::Item(i + cs),
                     (_, 1) if i / cs < (n - 1) / cs => Onde::Item(n - 1),
+                    (_, 1) if self.escolha.is_some() => Onde::Confirmar,
                     _ => Onde::Item(i),
                 }
             }
@@ -2005,8 +2236,16 @@ impl Janela {
                 (1, _) => na_lista(),
                 (_, -1) if i == 0 => Onde::Voltar,
                 (_, -1) => Onde::Lugar(i - 1),
+                (_, 1) if i + 1 >= self.lugares.len() && self.escolha.is_some() => Onde::Desistir,
                 (_, 1) => Onde::Lugar((i + 1).min(self.lugares.len().max(1) - 1)),
                 _ => Onde::Lugar(i),
+            },
+            o @ (Onde::Confirmar | Onde::Desistir) => match (dx, dy) {
+                (_, -1) if n > 0 => Onde::Item(vista.end - 1),
+                (_, -1) => na_lista(),
+                (-1, _) => Onde::Desistir,
+                (1, _) => Onde::Confirmar,
+                _ => o,
             },
             o @ (Onde::Aba(_) | Onde::NovaAba | Onde::Fechar(_)) => match (dx, dy) {
                 (_, 1) => Onde::Voltar,
@@ -2082,6 +2321,9 @@ impl Janela {
         if !self.busca.trim().is_empty() {
             return Some((format!("Nada com \"{}\" nesta pasta", self.busca.trim()), "A busca olha só os nomes daqui, sem entrar nas pastas.".into()));
         }
+        if self.escolha.as_ref().is_some_and(|e| !e.0.tipos.is_empty() || e.0.tipo == Tipo::Pasta) && !self.a.dados.itens.is_empty() {
+            return Some(("Nada daqui serve".into(), "Há arquivos nesta pasta, mas não do tipo pedido.".into()));
+        }
         let ocultos = self.a.dados.itens.len();
         Some(("Esta pasta está vazia".into(), if ocultos > 0 { format!("{} ocultos: Ctrl+H mostra", milhar(ocultos)) } else { String::new() }))
     }
@@ -2093,6 +2335,10 @@ impl Janela {
         }
         if !self.recado.is_empty() {
             return self.recado.clone();
+        }
+        if let Some((e, _)) = self.escolha.as_ref().filter(|_| self.edita.as_ref().is_none_or(|e| e.salvar)) {
+            let tipos = if e.tipos.is_empty() { String::new() } else { format!(" · {}", e.tipos.join(", ")) };
+            return format!("{}{tipos}", e.titulo);
         }
         if let Some(e) = &self.edita {
             let fim = if e.fim.is_empty() { String::new() } else { format!(" (o {} continua)", e.fim) };
@@ -2150,6 +2396,9 @@ impl Janela {
         if self.edita.is_some() {
             return vec![(vec![Accept], "Confirmar"), (vec![Search], "Teclado"), (vec![Back], "Desistir")];
         }
+        if self.escolha.is_some() {
+            return vec![(vec![Accept], if self.escolhidos.is_empty() { "Abrir" } else { "Marcar" }), (vec![Menu], "Opções"), (vec![Back], "Voltar")];
+        }
         if !self.escolhidos.is_empty() {
             return vec![(vec![Accept], "Escolher"), (vec![Menu], "Opções"), (vec![Back], "Largar"), (vec![LeftTrigger, RightTrigger], "Página")];
         }
@@ -2185,7 +2434,7 @@ impl Janela {
             trilha_em: self.painel.medir_trilha(&trilha, &self.medidas),
             trilha,
             busca: self.edita.as_ref().map_or(&self.busca, |e| &e.texto).clone(),
-            nome_de: self.edita.as_ref().map(|e| if e.de.is_some() { "Nome novo" } else { "Nome da pasta" }),
+            nome_de: self.edita.as_ref().map(|e| if e.salvar { "Nome do arquivo" } else if e.de.is_some() { "Nome novo" } else { "Nome da pasta" }),
             lateral: self.lateral(),
             lateral_subiu: 0.,
             ordem: (self.m.ordem as usize, self.m.inverso),
@@ -2199,6 +2448,7 @@ impl Janela {
             dicas: self.dicas(),
             controle: if PLAYSTATION.load(Ordering::Relaxed) { Family::PlayStation } else { Family::Xbox },
             foco: self.foco,
+            confirmar: self.confirmar(),
             pergunta: self.pergunta.as_ref().map(|q| {
                 let nome = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 let (titulo, texto) = match q {
@@ -2209,6 +2459,7 @@ impl Janela {
                         (if self.escolhidos.is_empty() { um.unwrap_or_else(|| nome_da(self.aqui())) } else { quantos(self.escolhidos.len()) }, String::new())
                     }
                     Questao::Programas(t, v) => (t.clone(), if v.is_empty() { "Perguntando aos outros programas…".into() } else { String::new() }),
+                    Questao::Trocar(p) => (nome(p), "Já existe um com este nome aqui. Salvar por cima troca o que está nele.".into()),
                     Questao::Lixeira(v) => (if let [p] = &v[..] { nome(p) } else { quantos(v.len()) }, "Vai para a Lixeira do Windows, de onde dá para restaurar. O que não couber nela o Windows pergunta antes de apagar.".into()),
                 };
                 let todos = self.botoes();
@@ -2483,7 +2734,7 @@ pub fn entrada(kind: crate::input::Kind) -> Vec<Acao> {
             return f;
         }
         match kind {
-            Kind::Accept if j.edita.is_some() => j.confirmar_o_nome(),
+            Kind::Accept if j.edita.is_some() => f = j.confirmar_o_nome(),
             // Escolhendo vários, o A marca; abrir é de um só.
             Kind::Accept if livre && !j.escolhidos.is_empty() && matches!(j.foco, Some(Onde::Item(_))) => {
                 if let Some(Onde::Item(i)) = j.foco {
@@ -2558,11 +2809,18 @@ fn tecla(j: &mut Janela, k: VIRTUAL_KEY, ctrl: bool, alt: bool, shift: bool) -> 
     }
     if j.edita.is_some() {
         match k {
-            VK_RETURN => j.confirmar_o_nome(),
+            VK_RETURN => f = j.confirmar_o_nome(),
             VK_ESCAPE => j.largar_o_nome(),
             _ => return f,
         }
         j.repintar();
+        return f;
+    }
+    // Escolhendo para o Matrix não se mexe em nada: só se cria pasta.
+    if j.escolha.is_some() && (matches!(k, VK_F2 | VK_DELETE) || ctrl && matches!(k, VK_C | VK_X | VK_V)) {
+        return f;
+    }
+    if ctrl && k == VK_A && j.escolha.as_ref().is_some_and(|e| e.0.tipo != Tipo::Varios) {
         return f;
     }
     let ultimo = j.total().max(1) - 1;
@@ -2650,6 +2908,11 @@ fn soltou(j: &mut Janela, onde: (f32, f32)) -> Feito {
     };
     let mut f = Feito::default();
     if o == Onde::Busca && j.edita.is_some() {
+        return f;
+    }
+    if o == Onde::Confirmar {
+        f = j.entregar();
+        j.repintar();
         return f;
     }
     j.largar_o_nome();

@@ -5596,6 +5596,7 @@ unsafe fn run() -> windows::core::Result<()> {
         }
         if frame == 0 { boot_mark("laco: frente e telas divididas"); }
         if ui.esconder_barra && !background_test && !console_test { janelas_vivas::preparar(); }
+        arquivos::atender_escolha();
         if frame == 0 { boot_mark("laco: janelas vivas"); }
         let barras_a_cada = std::time::Duration::from_millis(if barras_mudou { BARRA_JA }
             else if active_game.is_some() && launcher_stage.is_none() && !DASHBOARD_REQUESTED.with(std::cell::Cell::get) && frente_das_barras != hwnd

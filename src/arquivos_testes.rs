@@ -139,7 +139,7 @@ pub(super) fn apertar(k: VIRTUAL_KEY) {
     let h = com(|j| j.hwnd).unwrap();
     unsafe { SendMessageW(h, WM_KEYDOWN, WPARAM(k.0 as usize), LPARAM(0)) };
 }
-fn escrever(s: &str) {
+pub(super) fn escrever(s: &str) {
     let h = com(|j| j.hwnd).unwrap();
     s.encode_utf16().for_each(|c| {
         unsafe { SendMessageW(h, WM_CHAR, WPARAM(c as usize), LPARAM(0)) };
@@ -249,10 +249,10 @@ fn a_janela_dos_arquivos_de_verdade() {
     entrada(Kind::Alternate);
     assert_eq!(com(|j| j.m.ordem), Some(Ordem::Tipo));
     (0..3).for_each(|_| drop(entrada(Kind::Alternate)));
-    // As opções da pasta: a última é a aba nova.
+    // As opções da pasta: a dos outros programas e as propriedades vêm por último.
     entrada(Kind::Menu);
-    assert_eq!(com(|j| j.botoes().last().copied()).unwrap(), Some("Nova aba"));
-    com(|j| j.foco = Some(Onde::Botao(j.botoes().len() - 1)));
+    assert_eq!(com(|j| j.botoes().last().cloned()).unwrap().as_deref(), Some("Propriedades"));
+    com(|j| j.foco = Some(Onde::Botao(j.botoes().iter().position(|b| b == "Nova aba").unwrap())));
     entrada(Kind::Accept);
     ate(pronta);
     assert_eq!(com(|j| (j.m.abas.len(), j.m.aba)), Some((2, 1)));
@@ -1130,6 +1130,27 @@ fn fotos_dos_arquivos() {
             j.pergunta = Some(Questao::Instalar(p.join("jogo.iso")));
             j.foco = Some(Onde::Botao(0));
         });
+        foto("arrasto", &p, false, &|j| {
+            let l = j.medidas.lista;
+            j.comecar_arrasto(4, (l.x + 200., l.y + 150.));
+            j.arrastar(Some((l.x + 220., l.y + 60.)), (false, false));
+        });
+        foto("programas", &p, false, &|j| {
+            let v = (0..20).map(|i| crate::arquivos_menu::Item { nome: format!("Opção {i} de um programa"), qual: i, abre: i % 5 == 0 }).collect();
+            j.perguntar(Questao::Programas("Roteiro & dicas.txt".into(), vec![v]), 16);
+            j.mostrar_o_botao();
+        });
+        foto("escolher", &p, false, &|j| {
+            let e = Escolha { titulo: "Escolha a intro e os sons do tema", tipo: Tipo::Varios, tipos: &["mp3", "zip"], nome: String::new() };
+            j.escolha = Some((e, std::sync::mpsc::channel().0));
+            j.controle = true;
+            j.ler_pasta(None);
+        });
+        foto("copiando", &p, false, &|j| {
+            obras().push((1, Fazer::Copiar, Andamento { parte: 0.42, nome: "jogo.iso".into() }, Default::default()));
+            j.repintar();
+        });
+        obras().clear();
         foto("busca", &p, false, &|j| j.buscar("nada disto".into()));
     }
     let _ = std::fs::remove_dir_all(&r);
