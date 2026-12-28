@@ -152,11 +152,16 @@ fn medir_a_central() {
     };
     (0..3).for_each(|_| { uma(); });
     let antes = privada();
-    let mut v: Vec<f64> = (0..15).map(|_| uma()).collect();
-    bombear(1200);
-    let depois = privada();
+    let mut v = Vec::new();
+    let mut depois = Vec::new();
+    // Em três partes: o que cresce sem parar aparece em todas.
+    for _ in 0..3 {
+        v.extend((0..15).map(|_| uma()));
+        bombear(1200);
+        depois.push(format!("{:.1}", privada()));
+    }
     v.sort_by(f64::total_cmp);
-    println!("abrir a central com 60 avisos em 4K: mediana {:.1} ms, pior {:.1} ms; memória antes {antes:.1} MB, depois de 15 aberturas {depois:.1} MB", v[7], v[14]);
+    println!("abrir a central com 60 avisos em 4K: mediana {:.1} ms, pior {:.1} ms; memória antes {antes:.1} MB, depois de 15, 30 e 45 aberturas {depois:?} MB", v[22], v[44]);
     // Parada na tela, e sem nada na tela.
     let gasto = |oque: &str| {
         use windows::Win32::System::Threading::*;

@@ -2512,6 +2512,11 @@ fn main() -> windows::core::Result<()> {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(arquivos_acoes::ARG)) {
         std::process::exit(std::env::args_os().nth(2).map_or(2, |p| arquivos_acoes::processo(std::path::Path::new(&p))));
     }
+    // As notificações dos outros programas, lidas à parte: ver `avisos_de_fora`.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(avisos_de_fora::ARG)) {
+        avisos_de_fora::processo();
+        return Ok(());
+    }
     if let Some(link) = std::env::args().skip_while(|a| a != "--nxm").nth(1) {
         nexus::recolher_link(&link);
         return Ok(());

@@ -8,6 +8,11 @@
 //! Windows anota cada programa que avisou, e uma leitura de tempos em tempos só com elas ligadas. Desligadas
 //! nas Configurações do Windows, a thread dorme.
 //!
+//! QUEM AS LÊ É OUTRO PROCESSO, o próprio Matrix com `ARG`: há relato de versões do Windows 11 em que pedir o
+//! texto delas derruba o programa que pede (não deu para repetir aqui, com elas desligadas). Se ele cair, a
+//! lista fica como estava; na terceira vez seguida, o Matrix para de tentar. Com elas desligadas, ele nem fica
+//! aberto. Os dois conversam por um cano de memória, sem arquivo.
+//!
 //! O CARTÃO DELAS é o do próprio Windows enquanto o Explorer está de pé: outro nosso sairia em dobro. O dos
 //! balões é sempre daqui, porque a bandeja os tira do pedido que segue para o Explorer.
 //!
@@ -18,6 +23,8 @@ use crate::barra_console::Acao;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use windows::core::w;
 use windows::Win32::Foundation::*;
@@ -150,6 +157,8 @@ static ESTADO: AtomicU8 = AtomicU8::new(0);
 static LIGADAS: AtomicBool = AtomicBool::new(false);
 static ACORDA: AtomicUsize = AtomicUsize::new(0);
 static LIDAS: Mutex<Option<Vec<Lida>>> = Mutex::new(None);
+/// Quem lê, para se poder fechá-lo de fora.
+static LEITOR: Mutex<Option<Child>> = Mutex::new(None);
 static TIRAR: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 
@@ -158,7 +167,11 @@ fn tranca<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 pub fn estado() -> Estado {
-    match ESTADO.load(Ordering::Acquire) {
+    estado_de(ESTADO.load(Ordering::Acquire))
+}
+
+fn estado_de(n: u8) -> Estado {
+    match n {
         1 => Estado::Ligadas,
         2 => Estado::Desligadas,
         3 => Estado::SemPermissao,
@@ -198,7 +211,7 @@ fn ler_uma(n: &windows::UI::Notifications::UserNotification) -> windows::core::R
     let textos: Vec<String> = n.Notification()?.Visual()?.GetBinding(&KnownNotificationBindings::ToastGeneric()?)?.GetTextElements()?.into_iter().filter_map(|t| Some(t.Text().ok()?.to_string())).collect();
     Ok(Lida {
         id: n.Id()?,
-        app: app.as_ref().ok().and_then(|a| a.AppUserModelId().ok()).map(|s| s.to_string()).unwrap_or_default(),
+        app: app.as_ref().ok().and_then(|a| a.AppUserModelId().ok()).map(|s| aparar(&s.to_string(), 200)).unwrap_or_default(),
         de: app.ok().and_then(|a| a.DisplayInfo().ok()?.DisplayName().ok()).map(|s| aparar(&s.to_string(), 60)).unwrap_or_default(),
         titulo: aparar(textos.first().map_or("", String::as_str), 120),
         texto: aparar(&textos.get(1..).unwrap_or_default().join(" "), 400),
@@ -207,7 +220,7 @@ fn ler_uma(n: &windows::UI::Notifications::UserNotification) -> windows::core::R
 }
 
 /// As que estão na central do Windows.
-fn ler() -> (Estado, Vec<Lida>) {
+fn ler(tirar: &[u32]) -> (Estado, Vec<Lida>) {
     use windows::UI::Notifications::Management::*;
     use windows::UI::Notifications::*;
     let desligadas = ToastNotificationManager::CreateToastNotifierWithId(&windows::core::HSTRING::from(crate::notificacoes::AUMID))
@@ -217,8 +230,8 @@ fn ler() -> (Estado, Vec<Lida>) {
     if l.GetAccessStatus().is_ok_and(|s| s == UserNotificationListenerAccessStatus::Denied) {
         return (Estado::SemPermissao, Vec::new());
     }
-    for id in std::mem::take(&mut *tranca(&TIRAR)) {
-        let _ = l.RemoveNotification(id);
+    for id in tirar {
+        let _ = l.RemoveNotification(*id);
     }
     match l.GetNotificationsAsync(NotificationKinds::Toast).and_then(|o| o.get()) {
         // Uma que não se deixa ler não leva as outras junto.
@@ -227,10 +240,108 @@ fn ler() -> (Estado, Vec<Lida>) {
     }
 }
 
+/* ---------------- o processo que lê ---------------- */
+
+pub const ARG: &str = "--ler-avisos";
+/// Antes de uma resposta, depois de cada aviso e de cada parte dele. `aparar` tira os três do texto.
+const RESPOSTA: char = '\u{2}';
+const AVISO: char = '\u{1e}';
+const PARTE: char = '\u{1f}';
+
+fn responder(e: Estado, v: &[Lida]) -> String {
+    let mut s = format!("{RESPOSTA}{}", e as u8);
+    for l in v {
+        s.push(AVISO);
+        s.push_str(&[&l.id.to_string(), &l.app, &l.de, &l.titulo, &l.texto, &l.minuto.to_string() as &str].join(&PARTE.to_string()));
+    }
+    s.push('\n');
+    s
+}
+
+fn entender(linha: &str) -> Option<(Estado, Vec<Lida>)> {
+    let mut v = linha.split_once(RESPOSTA)?.1.trim_end().split(AVISO);
+    let e = estado_de(v.next()?.parse().ok()?);
+    let lidas = v.filter_map(|l| {
+        let p: Vec<&str> = l.split(PARTE).collect();
+        let [id, app, de, titulo, texto, minuto] = p[..] else { return None };
+        Some(Lida { id: id.parse().ok()?, app: app.into(), de: de.into(), titulo: titulo.into(), texto: texto.into(), minuto: minuto.parse().ok()? })
+    });
+    Some((e, lidas.collect()))
+}
+
+/// O papel de quem lê: a cada linha que chega (os números a dispensar), uma resposta. O Matrix fechou, o
+/// cano acaba e ele sai.
+pub fn processo() {
+    use windows::Win32::System::WinRT::*;
+    unsafe {
+        let _ = RoInitialize(RO_INIT_MULTITHREADED);
+    }
+    servir(ler);
+}
+
+fn servir(ler: impl Fn(&[u32]) -> (Estado, Vec<Lida>)) {
+    for l in std::io::stdin().lock().lines().map_while(Result::ok) {
+        let tirar: Vec<u32> = l.split(' ').filter_map(|n| n.parse().ok()).collect();
+        let (e, v) = ler(&tirar);
+        let mut o = std::io::stdout().lock();
+        if o.write_all(responder(e, &v).as_bytes()).and_then(|_| o.flush()).is_err() {
+            return;
+        }
+    }
+}
+
+type Canos = (ChildStdin, BufReader<ChildStdout>);
+
+fn abrir_leitor() -> Option<Canos> {
+    use std::os::windows::process::CommandExt;
+    let mut c = Command::new(std::env::current_exe().ok()?);
+    if cfg!(test) {
+        c.args(["--ignored", "--nocapture", "--exact", "avisos_de_fora::tests::papel_de_quem_le"]);
+    } else {
+        c.arg(ARG);
+    }
+    let mut c = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW.0).spawn().ok()?;
+    let canos = (c.stdin.take()?, BufReader::new(c.stdout.take()?));
+    *tranca(&LEITOR) = Some(c);
+    // Desligaram enquanto ele nascia: quem desligou não o viu para fechar.
+    if !LIGADAS.load(Ordering::Acquire) {
+        fechar_leitor();
+    }
+    Some(canos)
+}
+
+fn fechar_leitor() {
+    if let Some(mut c) = tranca(&LEITOR).take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+}
+
+/// `None`: quem lê caiu.
+fn perguntar(canos: &mut Option<Canos>) -> Option<(Estado, Vec<Lida>)> {
+    if canos.is_none() {
+        *canos = abrir_leitor();
+    }
+    let (entra, sai) = canos.as_mut()?;
+    let ids: Vec<String> = std::mem::take(&mut *tranca(&TIRAR)).iter().map(u32::to_string).collect();
+    writeln!(entra, "{}", ids.join(" ")).ok()?;
+    loop {
+        let mut l = String::new();
+        if sai.read_line(&mut l).ok()? == 0 {
+            return None;
+        }
+        if let Some(r) = entender(&l) {
+            return Some(r);
+        }
+    }
+}
+
+/// Quantas quedas seguidas de quem lê até desistir.
+const QUEDAS: u32 = 3;
+
 unsafe fn vigiar(acorda: HANDLE) {
     use windows::Win32::System::Registry::*;
-    use windows::Win32::System::WinRT::*;
-    let _ = RoInitialize(RO_INIT_MULTITHREADED);
+    let (mut canos, mut quedas) = (None, 0);
     let mudou = CreateEventW(None, false, false, None).unwrap_or_default();
     // A primeira diz de cada programa; a segunda, se a pessoa as ligou ou desligou.
     let chaves: Vec<HKEY> = [w!(r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings"), w!(r"Software\Microsoft\Windows\CurrentVersion\PushNotifications")]
@@ -252,10 +363,26 @@ unsafe fn vigiar(acorda: HANDLE) {
                 *a = RegNotifyChangeKeyValue(*k, true, REG_NOTIFY_CHANGE_LAST_SET | REG_NOTIFY_CHANGE_NAME, mudou, true).is_ok();
             }
         }
-        let (e, v) = ler();
+        let e = match perguntar(&mut canos) {
+            Some((e, v)) => {
+                quedas = 0;
+                *tranca(&LIDAS) = Some(v);
+                e
+            }
+            None => {
+                quedas += 1;
+                Estado::NaoDeu
+            }
+        };
+        if e != Estado::Ligadas {
+            canos = None;
+            fechar_leitor();
+        }
         ESTADO.store(e as u8, Ordering::Release);
-        *tranca(&LIDAS) = Some(v);
         crate::wake::notify();
+        if quedas == QUEDAS {
+            break;
+        }
         let r = WaitForMultipleObjects(&eventos, false, if e == Estado::Ligadas { CONFERIR_MS } else { INFINITE });
         if r.0 == WAIT_OBJECT_0.0 + 1 {
             // Os dois pedidos dividem o evento, e um pedido vale por uma mudança: fazer de novo o que
@@ -273,7 +400,7 @@ unsafe fn vigiar(acorda: HANDLE) {
     if !mudou.is_invalid() {
         let _ = CloseHandle(mudou);
     }
-    RoUninitialize();
+    fechar_leitor();
 }
 
 fn ligar(quer: bool) {
@@ -281,6 +408,10 @@ fn ligar(quer: bool) {
         return;
     }
     acordar();
+    if !quer {
+        // A thread pode estar esperando uma resposta: sem quem lê, ela segue.
+        fechar_leitor();
+    }
     if let Some(t) = tranca(&THREAD).take() {
         let _ = t.join();
     }
@@ -497,6 +628,87 @@ mod tests {
         c.por(DeFora { id: 0, origem: Origem::Balao(7), de: String::new(), titulo: "b".into(), texto: String::new(), minuto: 0, imagem: None });
         c.lidas(vec![]);
         assert_eq!((titulos(&c), c.novas), (vec!["b"], 1));
+    }
+
+    #[test]
+    fn a_resposta_de_quem_le_vai_e_volta() {
+        let v = vec![Lida { id: 7, app: "A!B".into(), de: "é".into(), titulo: "t".into(), texto: String::new(), minuto: 9 }, lida(8)];
+        let (e, r) = entender(&format!("lixo antes{}", responder(Estado::Ligadas, &v))).unwrap();
+        assert_eq!((e, r.len(), r[0].id, r[0].app.as_str(), r[0].de.as_str(), r[0].minuto, r[1].titulo.as_str()), (Estado::Ligadas, 2, 7, "A!B", "é", 9, "t8"));
+        assert!(entender("sem marca\n").is_none() && entender("\u{2}x\n").is_none());
+        assert_eq!(entender("\u{2}1\u{1e}torta\u{1f}x\n").unwrap().1.len(), 0);
+        assert_eq!(entender("\u{2}2\n").unwrap().0, Estado::Desligadas);
+    }
+
+    const DE_MENTIRA: &str = "MATRIX_AVISOS_DE_MENTIRA";
+
+    /// Quem lê, num processo à parte. Com `DE_MENTIRA`, uma central inventada; na quinta pergunta ele morre
+    /// e, com "sempre", em todas.
+    #[test]
+    #[ignore = "é aberto por quem lê os avisos"]
+    fn papel_de_quem_le() {
+        let Ok(como) = std::env::var(DE_MENTIRA) else { return processo() };
+        let (ha, n) = (RefCell::new(vec![3, 2, 1]), Cell::new(0));
+        servir(|tirar| {
+            n.set(n.get() + 1);
+            if como == "sempre" || n.get() == 5 {
+                std::process::abort();
+            }
+            ha.borrow_mut().retain(|i| !tirar.contains(i));
+            if n.get() == 2 {
+                ha.borrow_mut().insert(0, 4);
+            }
+            (Estado::Ligadas, ha.borrow().iter().map(|i| lida(*i)).collect())
+        });
+        std::process::exit(0);
+    }
+
+    #[test]
+    #[ignore = "abre processos: roda sozinho, na área separada"]
+    fn quem_le_cai_e_o_matrix_segue() {
+        crate::arquivos::testes::separada();
+        std::env::set_var(DE_MENTIRA, "uma vez");
+        let espera = |o_que: &str, f: &dyn Fn() -> bool| {
+            let ate = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            while !f() {
+                volta(true, true, false);
+                assert!(std::time::Instant::now() < ate, "{o_que}: {:?}, {} avisos", estado(), todos().len());
+                std::thread::sleep(std::time::Duration::from_millis(3));
+            }
+        };
+        let quem = || tranca(&LEITOR).as_ref().map(Child::id);
+        espera("a primeira leitura", &|| todos().len() == 3);
+        assert_eq!((novas(), estado()), (0, Estado::Ligadas));
+        let primeiro = quem().unwrap();
+        reler();
+        espera("a nova", &|| todos().len() == 4);
+        assert_eq!((novas(), todos()[0].titulo.as_str()), (1, "t4"));
+        dispensar(todos()[1].id);
+        espera("a dispensada sair do Windows", &|| CAIXA.with(|c| c.borrow().tirando.is_empty()) && todos().len() == 3);
+        reler();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(quem(), Some(primeiro), "o mesmo processo atende todas");
+        // A quinta o derruba: a lista fica como estava, e a próxima pergunta abre outro.
+        reler();
+        espera("a queda", &|| estado() == Estado::NaoDeu);
+        assert!(todos().len() == 3 && quem().is_none());
+        reler();
+        espera("outro no lugar", &|| estado() == Estado::Ligadas && quem().is_some_and(|q| q != primeiro));
+        volta(false, false, false);
+        assert!(quem().is_none() && todos().is_empty(), "desligado, não sobra processo");
+        // Cai sempre: na terceira, desiste.
+        std::env::set_var(DE_MENTIRA, "sempre");
+        volta(true, true, false);
+        for _ in 0..30 {
+            reler();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(tranca(&THREAD).as_ref().unwrap().is_finished() && estado() == Estado::NaoDeu && quem().is_none());
+        volta(false, false, false);
+        // Religada, ela tenta de novo.
+        std::env::set_var(DE_MENTIRA, "uma vez");
+        espera("de novo", &|| todos().len() == 3);
+        volta(false, false, false);
     }
 
     #[test]
