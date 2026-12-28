@@ -244,6 +244,9 @@ mod artes_loja;
 mod deep_link;
 mod hatch;
 mod instalador;
+mod imagem_disco;
+#[cfg(test)]
+mod som_medida;
 mod piloto;
 mod runtimes;
 mod library_screen;
@@ -262,6 +265,7 @@ mod inicio;
 mod do_login;
 #[allow(dead_code)]
 mod elevacao;
+mod agendador;
 mod crack_hv;
 mod system_icons;
 mod sons_xbox;
