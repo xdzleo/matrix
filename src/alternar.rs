@@ -98,16 +98,40 @@ pub unsafe fn janelas_por_processo() -> std::collections::HashMap<u32, Vec<(usiz
     v
 }
 
-unsafe fn varrer(na_barra: impl Fn(HWND) -> bool) -> Vec<(Janela, bool)> {
+/// As do Alt+Tab do teclado, na pilha do Windows. As do Matrix também: no teclado ele é mais um programa.
+pub unsafe fn do_teclado() -> Vec<HWND> {
+    let mut v = todas();
+    v.retain(|h| na_troca(*h, 0));
+    v
+}
+
+/// O que se mostra de uma delas.
+pub unsafe fn detalhes(hwnd: HWND) -> Janela {
+    let exe = programa(hwnd, dono_de_verdade(hwnd));
+    Janela {
+        hwnd: hwnd.0 as usize,
+        titulo: titulo_de(hwnd),
+        icone: if exe.is_empty() { String::new() } else { format!("app-icone:{exe}") },
+        slot: -1,
+        aumid: String::new(),
+        tela: crate::monitors::of_window(hwnd).0 as isize,
+    }
+}
+
+unsafe fn todas() -> Vec<HWND> {
     let mut todas: Vec<HWND> = Vec::with_capacity(1024);
     unsafe extern "system" fn junta(hwnd: HWND, l: LPARAM) -> BOOL {
         (*(l.0 as *mut Vec<HWND>)).push(hwnd);
         true.into()
     }
     let _ = EnumWindows(Some(junta), LPARAM(&mut todas as *mut _ as isize));
+    todas
+}
+
+unsafe fn varrer(na_barra: impl Fn(HWND) -> bool) -> Vec<(Janela, bool)> {
     let nosso = GetCurrentProcessId();
     let mut lista = Vec::new();
-    for hwnd in todas {
+    for hwnd in todas() {
         if !na_troca(hwnd, nosso) {
             continue;
         }
@@ -146,7 +170,7 @@ unsafe fn na_troca(hwnd: HWND, nosso: u32) -> bool {
     }
     let mut pid = 0u32;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    if pid == 0 || pid == nosso || GetWindowTextLengthW(hwnd) == 0 || crate::monitors::is_shell(hwnd) {
+    if pid == 0 || pid == nosso || InternalGetWindowText(hwnd, &mut [0u16; 2]) == 0 || crate::monitors::is_shell(hwnd) {
         return false;
     }
     // As abas do Edge no Alt+Tab são janelas falsas do Explorer, uma por aba.
@@ -258,9 +282,11 @@ pub unsafe fn fora_da_barra(hwnd: HWND) -> bool {
     !GetPropW(hwnd, windows::core::w!("ITaskList_Deleted")).0.is_null()
 }
 
+/// O título que o Windows guarda. O `GetWindowText` pergunta à janela quando ela é deste processo, e a troca do
+/// teclado, que corre noutra thread, ficaria presa a um laço ocupado do Matrix.
 unsafe fn titulo_de(hwnd: HWND) -> String {
     let mut texto = [0u16; 256];
-    let n = GetWindowTextW(hwnd, &mut texto).max(0) as usize;
+    let n = InternalGetWindowText(hwnd, &mut texto).max(0) as usize;
     String::from_utf16_lossy(&texto[..n]).trim().to_string()
 }
 

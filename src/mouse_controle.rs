@@ -823,7 +823,7 @@ fn cobre_e_nao_e_jogo(classe: &str, exe: &str, windows: &str) -> bool {
 /// Um jogo que a Tungsten não abriu: tela cheia sem moldura (o jeito de todo jogo), ou
 /// um programa da pasta de jogos da Steam. A área de trabalho nunca é jogo, nem uma
 /// interface de aplicativo (o navegador em tela cheia, um launcher).
-unsafe fn parece_jogo(janela: HWND) -> bool {
+pub unsafe fn parece_jogo(janela: HWND) -> bool {
     if crate::monitors::is_shell(janela) || interface_de_app(janela) {
         return false;
     }

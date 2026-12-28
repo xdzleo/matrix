@@ -1,5 +1,6 @@
 //! A TECLA WINDOWS ABRE O MENU INICIAR DO MATRIX (`iniciar`) enquanto a barra dele está à vista. Sem a
-//! barra (na dashboard, no jogo, com um vídeo em tela cheia), a tecla é do Windows, e nenhum gancho existe.
+//! barra (na dashboard, no jogo, com um vídeo em tela cheia), a tecla é do Windows, e nenhum gancho existe,
+//! a não ser que a pessoa tenha ligado um dos atalhos de `teclas`, que usam este mesmo gancho.
 //!
 //! SÓ O TOQUE SOZINHO. Win+E, Win+R, Win+setas e as outras passam como sempre: a descida nunca é
 //! segurada. Na subida, uma tecla sem função entra no meio, e quem mais estiver ouvindo (o Windows, o
@@ -57,6 +58,11 @@ unsafe extern "system" fn teclado(codigo: i32, w: WPARAM, l: LPARAM) -> LRESULT 
         let k = &*(l.0 as *const KBDLLHOOKSTRUCT);
         // A de um programa não conta: é a que o próprio Matrix aperta quando quer o menu do Windows.
         let injetada = k.flags.0 & LLKHF_INJECTED.0 != 0;
+        // Alt+Tab, Win+V e Win+R do Matrix, cada um com a sua opção.
+        if !injetada && crate::teclas::gancho(k, matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN)) {
+            SOZINHA.store(false, Ordering::Relaxed);
+            return LRESULT(1);
+        }
         if !injetada && k.vkCode == VK_E.0 as u32 && (E_NOSSO.load(Ordering::Relaxed) || WIN_E.load(Ordering::Relaxed)) {
             let desce = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
             let baixa = |v: VIRTUAL_KEY| GetAsyncKeyState(v.0 as i32) < 0;

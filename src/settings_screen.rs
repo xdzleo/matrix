@@ -669,6 +669,12 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
                 ),
             }
         }
+        (Section::Tela, i) if i > screen_choices(ui).len() + 7 => (
+            "Alt+Tab do Matrix",
+            "A troca de janela do teclado em vidro, com a imagem ao vivo de cada uma. Em jogo com tela exclusiva ou anti-cheat, responde a do Windows.",
+            icon::APPS,
+            End::Toggle(ui.alt_tab),
+        ),
         (Section::Tela, i) if i > screen_choices(ui).len() + 6 => (
             "Win+E abre os arquivos do Matrix",
             "No lugar do Explorador do Windows, enquanto a barra do console estiver à vista. Se a janela do Matrix não abrir, o Explorador abre.",
@@ -890,7 +896,7 @@ pub fn action_count(section: Section, ui: &UiState) -> usize {
     match section {
         Section::Fontes => FONTES_ACTIONS + ui.sources.len(),
         Section::Xbox => XBOX_ACTIONS + ui.loja_contas.len() + ui.xbox_contas.len(),
-        Section::Tela => screen_choices(ui).len() + 8,
+        Section::Tela => screen_choices(ui).len() + 9,
         Section::Bloqueio => ui.tranca.bloqueio.len(),
         Section::Energia => ui.tranca.energia.len(),
         Section::Controle => section.actions() + ui.aparelhos.len() + crate::baterias::sem_linha(&ui.aparelhos, &ui.baterias).count(),

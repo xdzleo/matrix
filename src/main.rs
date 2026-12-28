@@ -43,6 +43,9 @@ mod arquivos_indice;
 mod arquivos_lugares;
 mod arquivos_vidro;
 mod tarefas_painel;
+mod teclas;
+mod troca_vidro;
+mod vidro_solto;
 mod modo_jogo;
 mod arranjo_vidro;
 mod arrasto;
@@ -611,6 +614,9 @@ fn save_prefs(ui: &layout::UiState) {
         arranjos: ui.arranjos,
         nascer_aqui: ui.nascer_aqui,
         arquivos_win_e: ui.arquivos_win_e,
+        alt_tab: ui.alt_tab,
+        copiados: ui.copiados,
+        executar: ui.executar,
         achar_arquivos: ui.achar_arquivos,
         zona_morta: ui.zona_morta,
         teclado_opacidade: ui.teclado_opacidade,
@@ -3987,6 +3993,9 @@ unsafe fn run() -> windows::core::Result<()> {
     ui.arranjos = preferences.arranjos;
     ui.nascer_aqui = preferences.nascer_aqui;
     ui.arquivos_win_e = preferences.arquivos_win_e;
+    ui.alt_tab = preferences.alt_tab;
+    ui.copiados = preferences.copiados;
+    ui.executar = preferences.executar;
     ui.achar_arquivos = preferences.achar_arquivos;
     ui.zona_morta = preferences.zona_morta;
     ui.teclado_opacidade = preferences.teclado_opacidade;
@@ -5309,7 +5318,7 @@ unsafe fn run() -> windows::core::Result<()> {
     // Uma barra de tarefas que uma versão antiga deixou escondida (a Vitrine caiu com um jogo
     // cobrindo a TV) volta agora, se estiver numa tela de verdade; e ao fechar, a guarda solta
     // todas como o Explorer as queria.
-    struct Barras; impl Drop for Barras { fn drop(&mut self) { mouse_controle::encerrar(); iniciar::destruir(); telas_painel::destruir(); arquivos::destruir(); tarefas_painel::destruir(); modo_jogo::encerrar(); barra_console::destruir(); vizinho_smooth::devolver_tudo(); barra_tarefas::soltar_tudo(); guarda_tv::restaurar_barras(); } }
+    struct Barras; impl Drop for Barras { fn drop(&mut self) { mouse_controle::encerrar(); iniciar::destruir(); telas_painel::destruir(); arquivos::destruir(); tarefas_painel::destruir(); teclas::destruir(); modo_jogo::encerrar(); barra_console::destruir(); vizinho_smooth::devolver_tudo(); barra_tarefas::soltar_tudo(); guarda_tv::restaurar_barras(); } }
     guarda_tv::restaurar_barras();
     let _barras = Barras;
     if !background_test && !console_test { modo_jogo::recuperar(); }
@@ -5649,7 +5658,8 @@ unsafe fn run() -> windows::core::Result<()> {
                 }
             }
             barra_console::atualizar(tela_console, ui.esconder_barra && livre && !background_test && !console_test, outras);
-            tecla_windows::armar(!background_test && !console_test && !barra_console::telas_a_vista().is_empty());
+            teclas::acertar(if background_test || console_test { 0 } else { teclas::opcoes(&ui) }, hwnd, &game_roots);
+            tecla_windows::armar(!background_test && !console_test && (teclas::quer_gancho() || !barra_console::telas_a_vista().is_empty()));
             arrasto::acertar(ui.arranjos && !background_test && !console_test, ui.nascer_aqui && !background_test && !console_test);
             if let Some(desde) = apps_na_area {
                 let tela = tela_console.0 as isize;
@@ -8232,6 +8242,12 @@ unsafe fn run() -> windows::core::Result<()> {
             /* E O GERENCIADOR DE TAREFAS. */
             if tarefas_painel::aberto() && !matches!(event.kind,input::Kind::Guide|input::Kind::GuideHold|input::Kind::ControllerChanged(_)) {
                 tarefas_painel::entrada(event.kind);
+                dirty=true;
+                continue;
+            }
+            /* O ALT+TAB DO TECLADO, para quem pegou o controle no meio da escolha. */
+            if troca_vidro::aberto() && !matches!(event.kind,input::Kind::Guide|input::Kind::GuideHold|input::Kind::ControllerChanged(_)) {
+                troca_vidro::entrada(event.kind);
                 dirty=true;
                 continue;
             }
@@ -11174,6 +11190,10 @@ unsafe fn run() -> windows::core::Result<()> {
                     }
                     /* TELA CHEIA SEMPRE. Desligar tira as marcas de escala que a
                      * Vitrine pôs; as resoluções corrigidas ficam (há a cópia .vitrine.bak). */
+                    (layout::SettingsSection::Tela, row) if row > settings_screen::screen_choices(&ui).len() + 7 => {
+                        ui.alt_tab = !ui.alt_tab;
+                        save_prefs(&ui);
+                    }
                     (layout::SettingsSection::Tela, row) if row > settings_screen::screen_choices(&ui).len() + 6 => {
                         ui.arquivos_win_e = !ui.arquivos_win_e;
                         save_prefs(&ui);

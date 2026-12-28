@@ -2059,6 +2059,10 @@ pub struct UiState {
     pub nascer_aqui: bool,
     /// Win+E abre os arquivos do Matrix no lugar do Explorer. Desligado de fábrica.
     pub arquivos_win_e: bool,
+    /// Alt+Tab, Win+V e Win+R do Matrix (ver `teclas`). Desligados de fábrica.
+    pub alt_tab: bool,
+    pub copiados: bool,
+    pub executar: bool,
     /// Os arquivos do PC na busca do menu Iniciar (ver `indice_arquivos`).
     pub achar_arquivos: bool,
     /// A zona morta do mouse do controle, em %.
@@ -2295,6 +2299,9 @@ impl Default for UiState {
             arranjos: true,
             nascer_aqui: true,
             arquivos_win_e: false,
+            alt_tab: false,
+            copiados: false,
+            executar: false,
             achar_arquivos: true,
             zona_morta: 0,
             teclado_opacidade: crate::teclado_flutuante::OPACIDADE_DE_FABRICA,
