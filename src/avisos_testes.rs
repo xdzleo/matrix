@@ -288,9 +288,9 @@ fn fotos_dos_avisos() {
         bombear(500);
         for i in 0..6 {
             let r = v.lugar_do_miudo(i).unwrap();
-            assert!(v.miudo_em((r.left + r.right) / 2) == Some(i) && !v.na_hora((r.left + r.right) / 2) && r.right < w);
+            assert!(v.miudo_em((r.left + r.right) / 2) == Some(i) && !v.no_relogio((r.left + r.right) / 2) && r.right < w);
         }
-        assert!(v.na_hora(w - 1) && v.miudo_em(w - 1).is_none());
+        assert!(v.no_relogio(w - 1) && v.miudo_em(w - 1).is_none());
         salvar(&format!("barra-{h}"), &v.raiz(), w as u32, altura as u32 * 2);
     }
 }
