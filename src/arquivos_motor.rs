@@ -213,6 +213,16 @@ fn de_verdade(h: HANDLE) -> String {
     }
 }
 
+/// Quando algo entrou na pasta ou saiu dela. A leitura e o aviso começam cada um na sua thread, e um arquivo
+/// criado depois de uma e antes do outro não seria visto por ninguém: horas diferentes contam que houve um.
+fn hora_da_pasta(h: HANDLE) -> u64 {
+    let mut i = BY_HANDLE_FILE_INFORMATION::default();
+    match unsafe { GetFileInformationByHandle(h, &mut i) } {
+        Ok(()) => (i.ftLastWriteTime.dwHighDateTime as u64) << 32 | i.ftLastWriteTime.dwLowDateTime as u64,
+        Err(_) => 0,
+    }
+}
+
 /// `filho` é `pai`, ou está dentro dele?
 pub fn dentro(pai: &str, filho: &str) -> bool {
     let limpo = |s: &str| s.trim_end_matches('\\').to_lowercase();
@@ -333,6 +343,8 @@ pub struct Lida {
     pub dados: Arc<Dados>,
     pub ordem: Vec<u32>,
     pub levou: Duration,
+    /// A hora da pasta antes da leitura: ver `hora_da_pasta`.
+    pub hora: u64,
 }
 
 /// Uma leitura em andamento. Largada, para.
@@ -356,13 +368,14 @@ impl Leitura {
                     onde = PathBuf::from(&real);
                     aberta = Pasta::abrir(&onde, FILE_FLAGS_AND_ATTRIBUTES(0))?;
                 }
+                let hora = hora_da_pasta(aberta.0);
                 let dados = ler_aberta(aberta.0, na_rede(&onde), &parou, |d| {
                     if !p.calada {
                         dizer(Chegou::Parte(Arc::new(d.clone()), ordenar(d, p.ordem, p.inverso, p.ocultos)));
                     }
                 })?;
                 let ordem = ordenar(&dados, p.ordem, p.inverso, p.ocultos);
-                Ok(Lida { onde, real, dados: Arc::new(dados), ordem, levou: t.elapsed() })
+                Ok(Lida { onde, real, dados: Arc::new(dados), ordem, levou: t.elapsed(), hora })
             })();
             if !parou.load(Ordering::Acquire) {
                 dizer(feito.map_or_else(Chegou::Falhou, Chegou::Pronta));
@@ -532,15 +545,15 @@ pub struct Vigia {
 unsafe impl Send for Vigia {}
 
 impl Vigia {
-    /// Abre fora daqui: numa rede lenta, isso demora. `pronto` recebe a pasta aberta.
-    pub fn novo(caminho: PathBuf, dizer: impl Fn(Aviso) + Send + 'static, pronto: impl FnOnce(usize) + Send + 'static) -> Option<Vigia> {
+    /// Abre fora daqui: numa rede lenta, isso demora. `pronto` recebe a pasta aberta e a
+    /// hora dela, já com o aviso valendo.
+    pub fn novo(caminho: PathBuf, dizer: impl Fn(Aviso) + Send + 'static, pronto: impl FnOnce(usize, u64) + Send + 'static) -> Option<Vigia> {
         let para = unsafe { CreateEventW(None, true, false, None) }.ok()?;
         let fim = para.0 as usize;
         let thread = std::thread::Builder::new().name("matrix-pasta-muda".into()).spawn(move || {
             sem_perguntas();
             let Ok(p) = Pasta::abrir(&caminho, FILE_FLAG_OVERLAPPED) else { return };
-            pronto(p.0 .0 as usize);
-            unsafe { ouvir(p.0, HANDLE(fim as *mut _), dizer) };
+            unsafe { ouvir(p.0, HANDLE(fim as *mut _), dizer, pronto) };
         });
         if thread.is_err() {
             unsafe {
@@ -586,7 +599,8 @@ impl Drop for Vigia {
     }
 }
 
-unsafe fn ouvir(pasta: HANDLE, para: HANDLE, dizer: impl Fn(Aviso)) {
+unsafe fn ouvir(pasta: HANDLE, para: HANDLE, dizer: impl Fn(Aviso), pronto: impl FnOnce(usize, u64)) {
+    let mut pronto = Some(pronto);
     let Ok(evento) = CreateEventW(None, true, false, None) else { return };
     let mut nomes = vec![0u32; 4096];
     let mudancas = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_ATTRIBUTES;
@@ -596,6 +610,9 @@ unsafe fn ouvir(pasta: HANDLE, para: HANDLE, dizer: impl Fn(Aviso)) {
         if ReadDirectoryChangesW(pasta, nomes.as_mut_ptr().cast(), (nomes.len() * 4) as u32, false, mudancas, None, Some(&mut o), None).is_err() {
             dizer(Aviso::Perdeu);
             break;
+        }
+        if let Some(f) = pronto.take() {
+            f(pasta.0 as usize, hora_da_pasta(pasta));
         }
         let quem = WaitForMultipleObjects(&[para, evento], false, INFINITE);
         let mut n = 0;
@@ -623,7 +640,7 @@ pub fn esperar(p: Pedido) -> (Leitura, mpsc::Receiver<(Instant, Chegou)>) {
 }
 
 #[cfg(test)]
-mod testes {
+pub mod testes {
     use super::*;
 
     /// Uma pasta de teste, apagada no fim.
@@ -644,6 +661,21 @@ mod testes {
     impl Drop for Rascunho {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(longo(&self.0));
+        }
+    }
+
+    /// O bash liga nos filhos o privilégio de cópia de segurança, que lê até o que é proibido. No Matrix ele
+    /// está desligado, e o teste tem de ver o mesmo que a pessoa.
+    pub fn sem_copia_de_seguranca() {
+        use windows::Win32::Security::*;
+        use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        unsafe {
+            let (mut t, mut quem) = (HANDLE::default(), LUID::default());
+            OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &mut t).unwrap();
+            LookupPrivilegeValueW(None, SE_BACKUP_NAME, &mut quem).unwrap();
+            let p = TOKEN_PRIVILEGES { PrivilegeCount: 1, Privileges: [LUID_AND_ATTRIBUTES { Luid: quem, Attributes: TOKEN_PRIVILEGES_ATTRIBUTES(0) }] };
+            let _ = AdjustTokenPrivileges(t, false, Some(&p), 0, None, None);
+            let _ = CloseHandle(t);
         }
     }
 
@@ -742,6 +774,7 @@ mod testes {
 
     #[test]
     fn vazia_escondido_caminho_longo_e_o_que_nao_abre() {
+        sem_copia_de_seguranca();
         let r = Rascunho::novo("casos");
         assert!(ate_o_fim(pedido(&r.0)).unwrap().ordem.is_empty());
         let e = r.por("escondido.txt", 1);
@@ -809,7 +842,7 @@ mod testes {
         std::fs::create_dir(&p).unwrap();
         let (tx, rx) = mpsc::channel();
         let (px, pronto) = mpsc::channel();
-        let v = Vigia::novo(p.clone(), move |a| drop(tx.send(a)), move |h| drop(px.send(h))).unwrap();
+        let v = Vigia::novo(p.clone(), move |a| drop(tx.send(a)), move |h, _| drop(px.send(h))).unwrap();
         assert!(pronto.recv_timeout(Duration::from_secs(5)).unwrap() != 0);
         std::thread::sleep(Duration::from_millis(50));
         std::fs::write(p.join("novo.txt"), b"x").unwrap();
@@ -822,7 +855,7 @@ mod testes {
         drop(v);
         assert!(!p.exists());
         // Largada, a pasta fica livre na hora.
-        let v = Vigia::novo(r.0.clone(), |_| (), |_| ()).unwrap();
+        let v = Vigia::novo(r.0.clone(), |_| (), |_, _| ()).unwrap();
         v.largar_ja();
         std::fs::rename(&r.0, r.0.with_extension("outra")).unwrap();
         std::fs::rename(r.0.with_extension("outra"), &r.0).unwrap();
@@ -851,7 +884,9 @@ mod testes {
                 std::fs::create_dir_all(&p).unwrap();
                 for n in 0..quantos - 1 {
                     let nome = format!("{} {}.{}", ["Foto da viagem", "Relatório", "captura", "Ação", "nota"][n % 5], n.wrapping_mul(7919) % quantos, ["png", "txt", "mkv", "zip", "log"][n % 5]);
-                    std::fs::write(p.join(nome), vec![0u8; n % 9]).unwrap();
+                    if !p.join(&nome).exists() {
+                        std::fs::write(p.join(nome), vec![0u8; n % 9]).unwrap();
+                    }
                 }
                 std::fs::write(p.join("pronta"), b"").unwrap();
             }

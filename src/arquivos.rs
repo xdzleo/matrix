@@ -56,7 +56,7 @@ enum Volta {
     Pasta(Chegou),
     Ordenada(Vec<u32>),
     Lugares(Vec<Lugar>),
-    Ouvindo(usize),
+    Ouvindo(usize, u64),
     Aviso(Aviso),
     Decidido(Decisao),
 }
@@ -119,6 +119,11 @@ struct Aberta {
     leitura: Option<Leitura>,
     relendo: bool,
     mudou_no_meio: bool,
+    /// A releitura já tem hora: outro aviso não a empurra para depois.
+    marcada: bool,
+    /// A hora da pasta na leitura e quando o aviso passou a valer.
+    lida_as: Option<u64>,
+    ouvida_as: Option<u64>,
     levou: Duration,
     vigia: Option<Vigia>,
     aviso_do_disco: isize,
@@ -380,7 +385,7 @@ fn milhar(n: usize) -> String {
 pub fn tamanho(b: u64) -> String {
     let (mut v, mut i) = (b as f64, 0);
     // 999,95 já se escreveria "1000,0".
-    while v >= 999.95 && i < 5 || i == 0 && b >= 1024 {
+    while i < 5 && v >= if i == 0 { 1024. } else { 999.95 } {
         v /= 1024.;
         i += 1;
     }
@@ -616,7 +621,7 @@ impl Janela {
         self.a = Aberta { vez, dos_dados: velha.dos_dados, dados: velha.dados, ordem: velha.ordem, vistos: velha.vistos, lendo: true, ..Default::default() };
         self.pedir(vindo_de, false);
         let caminho = self.aqui().to_path_buf();
-        self.a.vigia = Vigia::novo(caminho, move |a| responder(vez, Volta::Aviso(a)), move |h| responder(vez, Volta::Ouvindo(h)));
+        self.a.vigia = Vigia::novo(caminho, move |a| responder(vez, Volta::Aviso(a)), move |h, hora| responder(vez, Volta::Ouvindo(h, hora)));
         unsafe { SetTimer(self.hwnd, RELOGIO_DA_ESPERA, ESPERA_MS, None) };
     }
 
@@ -1191,7 +1196,8 @@ impl Janela {
             if vez != self.a.vez {
                 continue;
             }
-            pintar = true;
+            // Um aviso que não se desenha não apaga o desenho pedido por outro da mesma leva.
+            let antes = std::mem::replace(&mut pintar, true);
             match v {
                 Volta::Pasta(Chegou::Parte(d, o)) => self.receber(d, o),
                 Volta::Pasta(Chegou::Pronta(l)) => {
@@ -1199,6 +1205,7 @@ impl Janela {
                     self.a.lendo = false;
                     self.a.erro = None;
                     self.a.levou = l.levou;
+                    self.a.lida_as = Some(l.hora);
                     self.a.real = l.real;
                     // A junção voltava para trás: o caminho é o de verdade, e não mais fundo.
                     if l.onde != self.aqui() {
@@ -1208,7 +1215,7 @@ impl Janela {
                     if !relida || *self.a.dados != *l.dados || self.a.ordem != l.ordem {
                         self.receber(l.dados, l.ordem);
                     }
-                    if std::mem::take(&mut self.a.mudou_no_meio) {
+                    if std::mem::take(&mut self.a.mudou_no_meio) || self.escapou() {
                         self.marcar_releitura();
                     }
                 }
@@ -1226,20 +1233,24 @@ impl Janela {
                         self.receber(d, o);
                     }
                 }
-                Volta::Ouvindo(h) => {
-                    pintar = false;
+                Volta::Ouvindo(h, hora) => {
+                    pintar = antes;
+                    self.a.ouvida_as = Some(hora);
+                    if self.escapou() {
+                        self.marcar_releitura();
+                    }
                     if let Some(v) = &mut self.a.vigia {
                         v.alca = h;
                         self.a.aviso_do_disco = unsafe { avisar_se_o_disco_sair(self.hwnd, h) };
                     }
                 }
                 Volta::Aviso(Aviso::Mudou) => {
-                    pintar = false;
+                    pintar = antes;
                     self.marcar_releitura();
                 }
                 Volta::Aviso(Aviso::Perdeu) => {
                     // Ler de novo é o que diz se a pasta sumiu ou se só o aviso acabou.
-                    pintar = false;
+                    pintar = antes;
                     self.largar_a_pasta();
                     self.marcar_releitura();
                 }
@@ -1259,12 +1270,18 @@ impl Janela {
         feito
     }
 
+    /// Algo mudou depois da leitura e antes de o aviso valer? Só a primeira leitura pode ter perdido isso.
+    fn escapou(&mut self) -> bool {
+        let (Some(l), Some(o)) = (self.a.lida_as, self.a.ouvida_as) else { return false };
+        self.a.ouvida_as = None;
+        l < o
+    }
+
     /// Lê de novo daqui a pouco: um programa que grava mil arquivos avisa mil vezes. Uma pasta que demora
     /// para ler espera mais, e nunca passa um quarto do tempo sendo relida.
     fn marcar_releitura(&mut self) {
         let espera = 120 + self.a.levou.as_millis().min(3000) as u32 * 3;
-        thread_local!(static MARCADA: Cell<u64> = const { Cell::new(0) });
-        if MARCADA.replace(self.a.vez) != self.a.vez || !self.a.relendo {
+        if !std::mem::replace(&mut self.a.marcada, true) {
             unsafe { SetTimer(self.hwnd, RELOGIO_DE_RELER, espera, None) };
         }
     }
@@ -1641,6 +1658,7 @@ unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 RELOGIO_DE_RELER => {
                     com(|j| {
+                        j.a.marcada = false;
                         j.reler();
                         if j.a.lendo {
                             j.repintar();

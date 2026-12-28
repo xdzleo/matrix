@@ -899,7 +899,9 @@ impl Painel {
                         Some(i) => p.image_fit(i, r, 1.),
                         None => {
                             p.stroke(r.inset(1., 1.), lado / 2., m.u(1.).max(1.), cor.texto.alpha(0.6));
-                            letra(p, f.pequena, b.fallback(c.controle), r, cor.texto, Lado::Meio);
+                            // "Menu" não cabe na bolinha: o sinal dele cabe.
+                            let nome = Some(b.fallback(c.controle)).filter(|n| n.chars().count() < 3).unwrap_or("≡");
+                            letra(p, f.pequena, nome, r, cor.texto, Lado::Meio);
                         }
                     }
                     x -= m.u(2.);

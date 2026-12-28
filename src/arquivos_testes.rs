@@ -82,11 +82,15 @@ fn passar() {
     }
 }
 /// Até `f`, sem dormir: mede o tempo de verdade.
+#[track_caller]
 fn ate(f: impl Fn(&Janela) -> bool) -> Duration {
     let t = Instant::now();
     while !com(|j| f(j)).unwrap_or(false) {
         passar();
-        assert!(t.elapsed() < Duration::from_secs(60), "não chegou");
+        if t.elapsed() > Duration::from_secs(10) {
+            let filas = CHEGARAM.lock().unwrap().len();
+            panic!("não chegou: {filas} na fila, {:?}", com(|j| (j.a.chegou, j.a.lendo, j.a.leitura.is_some(), j.a.erro.clone(), j.total(), j.painel.cena.as_ref().map(|c| c.linhas.len()))));
+        }
         std::hint::spin_loop();
     }
     t.elapsed()
@@ -194,11 +198,23 @@ impl Drop for Arvore {
 fn a_janela_dos_arquivos_de_verdade() {
     use crate::input::{Direction, Kind};
     separada();
+    motor::testes::sem_copia_de_seguranca();
     let r = Arvore::nova("uso");
     abrir_em(&r.0, ancora(1920, 1080, 60), None, false);
     ate(pronta);
     assert_eq!(na_tela_agora(), ["Fotos", "Jogos", "Ação.txt", "jogo.iso", "nota.txt"]);
     let direcao = |d| assert!(entrada(Kind::Move(d)).is_empty());
+
+    // A lista e um aviso na mesma leva: a lista é desenhada assim mesmo.
+    com(|j| {
+        let (vez, certa) = (j.a.vez, j.a.ordem.clone());
+        for ordem in [certa.iter().rev().copied().collect::<Vec<_>>(), certa] {
+            let primeira = j.a.dados.nome(ordem[0] as usize);
+            CHEGARAM.lock().unwrap().extend([(vez, Volta::Ordenada(ordem)), (vez, Volta::Aviso(Aviso::Mudou))]);
+            j.chegou();
+            assert_eq!(j.painel.cena.as_ref().unwrap().linhas[0].1.nome, primeira);
+        }
+    });
 
     // O CONTROLE: anda, entra, pula página, volta, e o foco volta para onde estava.
     direcao(Direction::Down);
@@ -276,7 +292,7 @@ fn a_janela_dos_arquivos_de_verdade() {
     apertar(VK_RETURN);
     ate(pronta);
     assert_eq!(aqui(), r.0.join("Fotos"), "um caminho digitado");
-    apertar(VK_ESCAPE);
+    clicar(Onde::Voltar);
     ate(pronta);
 
     // A pasta muda por fora: a lista muda sozinha, e o foco segue no mesmo arquivo.
@@ -307,7 +323,7 @@ fn a_janela_dos_arquivos_de_verdade() {
     apertar(VK_RETURN);
     ate(|j| j.a.erro.is_some());
     assert_eq!(com(|j| j.a.erro.clone()), Some(Some(Erro::SemPermissao)));
-    apertar(VK_ESCAPE);
+    clicar(Onde::Voltar);
     ate(pronta);
     let some = r.0.join("Jogos");
     com(|j| {
@@ -443,6 +459,15 @@ fn medir_a_janela() {
         encerrar();
         bombear(1500);
         eprintln!("{n}: memória privada: antes {fechada:.1} MB, aberta {aberta:.1} MB, fechada {:.1} MB", privada());
+    }
+    // Quanto disso é do tamanho da tela.
+    for (w, h, barra) in [(1280, 720, 40), (1920, 1080, 60), (3840, 2160, 120)] {
+        abrir_em(&raiz.join("100"), ancora(w, h, barra), None, false);
+        ate(pronta);
+        bombear(1000);
+        eprintln!("{w}x{h}: memória privada aberta {:.1} MB", privada());
+        encerrar();
+        bombear(1000);
     }
 }
 
@@ -632,12 +657,18 @@ fn fotos_dos_arquivos() {
         foto("lista-controle", &p, false, &|j| {
             j.controle = true;
             j.foco = Some(Onde::Item(3));
-            j.nova_aba(None);
-            j.m.aba = 0;
-            j.a.chegou = true;
-            j.a.lendo = false;
+            let outra = Aba { aqui: Parada { caminho: r.join("Viagem de verão"), ..Default::default() }, ..Default::default() };
+            j.m.abas.push(outra);
         });
-        foto("lista-mouse", &p, false, &|j| j.controle = false);
+        // O fim da lista, com o nome que não cabe.
+        foto("lista-mouse", &p, false, &|j| {
+            j.controle = false;
+            j.aba().aqui.rolagem = 999;
+            j.limitar();
+            let r = j.medidas.a_vista(j.total(), j.rolagem());
+            j.ponto = Some((j.medidas.lista.x + 200., j.medidas.lista.y + j.medidas.linha * 3.5));
+            assert!(r.end == j.total());
+        });
         foto("cartoes", &p, true, &|j| {
             j.controle = true;
             j.foco = Some(Onde::Item(5));
