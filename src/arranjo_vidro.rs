@@ -85,6 +85,8 @@ pub struct Tela {
     _desenho: Layer,
     marca: Vitrine,
     na_mira: Option<Alvo>,
+    /// O lugar marcado por o cursor estar numa beira da tela, sem a paleta.
+    na_borda: Option<RECT>,
     a_vista: bool,
 }
 
@@ -127,7 +129,7 @@ impl Tela {
             // também com a transparência desligada no Windows.
             let nada = Backdrop::Wallpaper(gfx.compositor.CreateColorBrushWithColor(crate::smooth::vidro::ui_color(a.alpha(0.)))?.cast()?);
             let m = Vitrine::nova(gfx, w!("Onde a janela vai cair"), false, livre, &GlassStyle::new(gfx, nada, k, 0.5)?, &marca)?;
-            Ok(Tela { livre, k, cores, canto, paleta, foco, _desenho: desenho, marca: m, na_mira: None, a_vista: false })
+            Ok(Tela { livre, k, cores, canto, paleta, foco, _desenho: desenho, marca: m, na_mira: None, na_borda: None, a_vista: false })
         }
     }
 
@@ -165,10 +167,32 @@ impl Tela {
             return;
         };
         let _ = self.foco.go(em(a.r, self.canto), 5. * self.k, motor.follow(), Duration::from_millis(80));
+        self.por_a_marca(lugar, arrastada, era.is_some());
+    }
+
+    /// Marca onde a janela vai cair por causa da beira da tela; `None` a apaga.
+    pub fn marcar(&mut self, lugar: Option<RECT>, arrastada: HWND) {
+        if self.na_borda == lugar {
+            return;
+        }
+        let era = std::mem::replace(&mut self.na_borda, lugar);
+        match lugar {
+            Some(l) => self.por_a_marca(l, arrastada, era.is_some()),
+            // A paleta pode já tê-la tomado para ela.
+            None if self.na_mira.is_none() => drop(self.marca.vidro.pop_out(crate::barra_vidro::movimento().content_out())),
+            None => {}
+        }
+    }
+    pub fn marcando(&self) -> bool {
+        self.na_borda.is_some()
+    }
+
+    fn por_a_marca(&mut self, lugar: RECT, arrastada: HWND, ja: bool) {
+        let motor = crate::barra_vidro::movimento();
         let f = (6. * self.k).round();
         let r = em(lugar, (self.livre.left, self.livre.top)).inset(f, f);
-        let _ = self.marca.vidro.move_to(Shape { rect: r, radius: 12. * self.k }, era.and(motor.follow()));
-        if era.is_none() {
+        let _ = self.marca.vidro.move_to(Shape { rect: r, radius: 12. * self.k }, motor.follow().filter(|_| ja));
+        if !ja {
             unsafe {
                 // Logo atrás da que está na mão: ela continua à vista por cima do lugar marcado.
                 let _ = SetWindowPos(self.marca.h, arrastada, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -187,7 +211,7 @@ impl Tela {
 
     /// Tira as janelas da tela depois que o vidro sumiu.
     pub fn guardar(&mut self) {
-        if !self.a_vista {
+        if !self.a_vista && self.na_borda.is_none() {
             unsafe {
                 for v in [&self.paleta, &self.marca] {
                     let _ = v.vidro.hide();

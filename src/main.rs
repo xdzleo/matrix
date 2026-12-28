@@ -5392,7 +5392,7 @@ unsafe fn run() -> windows::core::Result<()> {
     // Uma barra de tarefas que uma versão antiga deixou escondida (a Vitrine caiu com um jogo
     // cobrindo a TV) volta agora, se estiver numa tela de verdade; e ao fechar, a guarda solta
     // todas como o Explorer as queria.
-    struct Barras; impl Drop for Barras { fn drop(&mut self) { area::encerrar(); mouse_controle::encerrar(); iniciar::destruir(); telas_painel::destruir(); arquivos::destruir(); tarefas_painel::destruir(); rapido::destruir(); calendario::destruir(); programas_painel::destruir(); teclas::destruir(); avisos_de_fora::destruir(); central_avisos::destruir(); avisos_vidro::destruir(); bandeja::destruir(); modo_jogo::encerrar(); barra_console::destruir(); vizinho_smooth::devolver_tudo(); barra_tarefas::soltar_tudo(); guarda_tv::restaurar_barras(); } }
+    struct Barras; impl Drop for Barras { fn drop(&mut self) { area::encerrar(); arrasto::encerrar(); mouse_controle::encerrar(); iniciar::destruir(); telas_painel::destruir(); arquivos::destruir(); tarefas_painel::destruir(); rapido::destruir(); calendario::destruir(); programas_painel::destruir(); teclas::destruir(); avisos_de_fora::destruir(); central_avisos::destruir(); avisos_vidro::destruir(); bandeja::destruir(); modo_jogo::encerrar(); barra_console::destruir(); vizinho_smooth::devolver_tudo(); barra_tarefas::soltar_tudo(); guarda_tv::restaurar_barras(); } }
     guarda_tv::restaurar_barras();
     let _barras = Barras;
     if !background_test && !console_test { modo_jogo::recuperar(); }

@@ -224,6 +224,8 @@ enum Pedido {
     /// Win+seta: esta janela, um passo.
     Seta { janela: isize, para: Direction },
     Atalho { janela: isize, qual: Atalho },
+    /// Solta na beira desta tela.
+    Por { janela: isize, tela: isize, lugar: Lugar },
     /// A tecla Windows subiu depois das setas: os outros pedaços perguntam quem vai para eles.
     Perguntar,
     /// A próxima tela (+1) ou a anterior (-1), dando a volta.
@@ -274,6 +276,9 @@ pub fn seta(janela: usize, para: Direction) {
 }
 pub fn atalho(janela: usize, qual: Atalho) {
     pedir(Pedido::Atalho { janela: janela as isize, qual });
+}
+pub fn por_no_lugar(janela: usize, tela: isize, lugar: Lugar) {
+    pedir(Pedido::Por { janela: janela as isize, tela, lugar });
 }
 pub fn perguntar() {
     pedir(Pedido::Perguntar);
@@ -641,7 +646,7 @@ unsafe fn arranjar_a_tela(a: &mut Arrumando) {
     }
     if a.grupo.is_empty() {
         a.grupo = std::iter::once(a.h)
-            .chain(crate::alternar::listar(HWND::default()).iter().map(|j| HWND(j.hwnd as *mut _)).filter(|h| {
+            .chain(das_outras().into_iter().filter(|h| {
                 *h != a.h && responde(*h) && estica(*h) && !IsIconic(*h).as_bool() && onde(&telas, *h) == i && !tela_cheia(*h, t)
             }))
             .filter_map(|h| como_esta(h).map(|p| (h, p)))
@@ -731,6 +736,15 @@ unsafe fn acompanhar_a_divisa(janelas: Vec<(isize, RECT)>) {
     }
 }
 
+/// As janelas dos outros programas, da de cima para a de baixo.
+unsafe fn das_outras() -> Vec<HWND> {
+    if cfg!(test) {
+        // Numa prova, as janelas são do próprio processo.
+        return crate::alternar::do_teclado();
+    }
+    crate::alternar::listar(HWND::default()).iter().map(|j| HWND(j.hwnd as *mut _)).collect()
+}
+
 #[derive(Default)]
 struct DasSetas {
     /// A última janela das setas, onde ela ficou e quando.
@@ -763,7 +777,7 @@ unsafe fn atalho_de_janela(d: &mut DasSetas, h: HWND, qual: Atalho) {
         }
         _ => {
             let menos = if qual == Atalho::SoEsta { h } else { HWND::default() };
-            let a_vista: Vec<HWND> = crate::alternar::listar(HWND::default()).iter().map(|j| HWND(j.hwnd as *mut _)).filter(|j| *j != menos && responde(*j) && !IsIconic(*j).as_bool()).collect();
+            let a_vista: Vec<HWND> = das_outras().into_iter().filter(|j| *j != menos && responde(*j) && !IsIconic(*j).as_bool()).collect();
             d.escondidas.retain(|(j, _)| IsIconic(*j).as_bool());
             let devolve = match qual {
                 Atalho::DevolverTudo => true,
@@ -881,6 +895,15 @@ unsafe fn trabalhar(rx: mpsc::Receiver<Pedido>) {
             }
             Pedido::Seta { janela, para } => andar_pela_seta(&mut das_setas, HWND(janela as *mut _), para),
             Pedido::Perguntar => perguntar_pelos_outros(&das_setas),
+            Pedido::Por { janela, tela, lugar } => {
+                let h = HWND(janela as *mut _);
+                let telas = telas();
+                if let (true, Some(t), Some(mut a)) = (responde(h), telas.iter().find(|t| t.alca == tela), como_esta(h).map(|p| Arrumando::nova(h, p))) {
+                    let de = &telas[onde(&telas, h)];
+                    if de.alca == tela { colocar(&mut a, t, lugar) } else { mudar_de_tela(&mut a, de, t, lugar) }
+                    das_setas.ultima = molduras(h).map(|m| (a, m.1, std::time::Instant::now()));
+                }
+            }
             Pedido::Atalho { janela, qual } => atalho_de_janela(&mut das_setas, HWND(janela as *mut _), qual),
             Pedido::Tela(n) => {
                 if let Some(a) = agora.as_mut().filter(|a| responde(a.h)) {
@@ -1195,6 +1218,16 @@ mod tests {
     use super::*;
     const fn r(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
         RECT { left, top, right, bottom }
+    }
+
+    #[test]
+    fn a_beira_da_tela_encaixa() {
+        use Lugar::*;
+        let t = r(1920, 0, 1920 + 3840, 2160);
+        let em = |x, y| crate::arranjo::na_borda(t, POINT { x, y }, 2.);
+        assert_eq!([em(1920, 1000), em(5759, 1000), em(1921, 10), em(5759, 2100), em(3000, 0)], [Some(Esquerda), Some(Direita), Some(CimaEsquerda), Some(BaixoDireita), Some(Cheia)]);
+        // Longe das beiras, embaixo, e na tela ao lado.
+        assert_eq!([em(1940, 1000), em(3000, 2159), em(3000, 40), em(1919, 1000)], [None; 4]);
     }
 
     #[test]

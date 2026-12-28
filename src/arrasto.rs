@@ -1,8 +1,8 @@
 //! A MÃO NAS JANELAS: ouve do Windows quando uma janela começa e acaba de ser arrastada, e quando uma nasce.
 //!
 //! ARRASTANDO (mouse ou cursor do controle): levou a janela para o alto da tela, a paleta de arranjos
-//! desce (`arranjo_vidro`); soltou num pedaço dela, a janela vai para o lugar. Os cantos e as laterais
-//! continuam sendo do Windows.
+//! desce (`arranjo_vidro`); soltou num pedaço dela, a janela vai para o lugar. Nos cantos, nos lados e no alto da
+//! tela, encaixa também: o encaixe do Windows fica desligado enquanto o Matrix está aberto (`DoWindows`).
 //!
 //! ESTICANDO uma janela que o Matrix encaixou, as vizinhas acompanham a divisa (`arranjo::acompanhar`).
 //!
@@ -46,7 +46,12 @@ const GUARDADA: Duration = Duration::from_secs(20);
 /// Chamada pelo laço a cada volta: barata quando nada mudou. A thread só nasce no primeiro ligado.
 pub fn acertar(arranjos: bool, nascer: bool) {
     let telas = unsafe { GetSystemMetrics(SM_CMONITORS) }.max(0) as u32;
+    static PRIMEIRA: AtomicBool = AtomicBool::new(true);
     let mudou = ARRANJOS.swap(arranjos, Ordering::AcqRel) != arranjos;
+    // Na primeira também: o Matrix de antes pode ter caído com ele desligado.
+    if mudou || PRIMEIRA.swap(false, Ordering::AcqRel) {
+        encaixe_do_windows(arranjos);
+    }
     let mudou = NASCER.swap(nascer, Ordering::AcqRel) != nascer || mudou;
     let mudou = TELAS.swap(telas, Ordering::AcqRel) != telas || mudou;
     if !mudou {
@@ -101,6 +106,8 @@ struct Mao {
     encaixadas: Vec<(isize, RECT)>,
     paleta: Option<(isize, RECT, f32, Paleta)>,
     mira: Option<(Alvo, RECT)>,
+    /// A tela e o lugar, com o cursor numa beira.
+    borda: Option<(isize, crate::encaixe::Lugar)>,
     desde: Instant,
 }
 
@@ -116,6 +123,43 @@ struct Estado {
     /// As que apareceram ainda sem jeito de app (o título e o tamanho vêm depois), e as levadas, para conferir.
     esperando: Vec<Espera>,
     ganchos: [HWINEVENTHOOK; 2],
+}
+
+/// O ENCAIXE DO WINDOWS (arrastar até a beira) fica desligado enquanto o do Matrix vale: com os dois, cada um poria a
+/// janela num lugar. É só desta sessão, nada é gravado no perfil: no próximo login ele volta sozinho. E num arquivo
+/// fica como a pessoa o tinha, para o caso de o Matrix cair antes de devolver.
+fn encaixe_do_windows(nosso: bool) {
+    let anotado = crate::session_store::directory().join("encaixe-do-windows.txt");
+    let ler = || unsafe {
+        let mut v = BOOL(1);
+        let _ = SystemParametersInfoW(SPI_GETDOCKMOVING, 0, Some(&mut v as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+        v.as_bool()
+    };
+    let por = |sim: bool| unsafe {
+        let r = SystemParametersInfoW(SPI_SETDOCKMOVING, 0, Some(sim as usize as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+        if r.is_err() || ler() != sim {
+            eprintln!("arrasto: o encaixe do Windows não mudou para {sim}");
+        }
+    };
+    if cfg!(test) {
+        return;
+    }
+    if nosso {
+        if !anotado.exists() {
+            if !ler() || std::fs::write(&anotado, "1").is_err() {
+                // Já estava desligado pela pessoa: não há o que devolver.
+                return;
+            }
+        }
+        por(false);
+    } else if anotado.exists() {
+        por(true);
+        let _ = std::fs::remove_file(&anotado);
+    }
+}
+/// O Matrix está fechando.
+pub fn encerrar() {
+    encaixe_do_windows(false);
 }
 
 struct Espera {
@@ -296,7 +340,7 @@ impl Estado {
         let Some(t) = telas.iter().find(|t| t.alca == m) else { return };
         self.largar_em = None;
         crate::arranjo_completar::fechar();
-        self.mao = Some(Mao { h, antes, cursor: cursor(), encaixadas: crate::encaixe::encaixadas(h, t), paleta: None, mira: None, desde: Instant::now() });
+        self.mao = Some(Mao { h, antes, cursor: cursor(), encaixadas: crate::encaixe::encaixadas(h, t), paleta: None, mira: None, borda: None, desde: Instant::now() });
     }
 
     unsafe fn arrastando(&mut self, agora: Instant) {
@@ -325,11 +369,16 @@ impl Estado {
                 v.esconder();
             }
             m.paleta = Some((t.alca, t.livre, k, arranjo::paleta(t.livre, k)));
-            m.mira = None;
+            (m.mira, m.borda) = (None, None);
         }
         let (_, livre, k, p) = m.paleta.as_ref().unwrap();
         let ja = self.tela.as_ref().is_some_and(|v| v.a_vista());
-        if !arranjo::a_vista(ja, c, p, *livre, *k) || !retangulo(m.h).is_some_and(|r| if r == m.antes { !esticando() } else { andou(m.antes, r) }) {
+        let na_mao = retangulo(m.h).is_some_and(|r| if r == m.antes { !esticando() } else { andou(m.antes, r) });
+        let paleta = na_mao && arranjo::a_vista(ja, c, p, *livre, *k);
+        let alvo = arranjo::alvo_em(p, c).filter(|_| paleta);
+        let borda = arranjo::na_borda(t.tudo, c, *k).filter(|_| na_mao && alvo.is_none());
+        m.borda = borda.map(|l| (t.alca, l));
+        if !paleta && borda.is_none() {
             m.mira = None;
             return self.fechar(agora);
         }
@@ -347,18 +396,24 @@ impl Estado {
                 }
             }
         }
-        m.mira = arranjo::alvo_em(p, c).map(|a| (a, arranjo::zonas(*livre, a.arranjo)[a.zona]));
-        let (mira, h) = (m.mira, m.h);
+        m.mira = alvo.map(|a| (a, arranjo::zonas(*livre, a.arranjo)[a.zona]));
+        let (mira, h, livre) = (m.mira, m.h, *livre);
         (self.guardar_em, self.largar_em) = (None, None);
         if let Some(v) = &mut self.tela {
-            v.mostrar();
-            v.mirar(mira, h);
+            if paleta {
+                v.mostrar();
+                v.mirar(mira, h);
+            } else {
+                v.esconder();
+            }
+            v.marcar(borda.map(|l| crate::encaixe::retangulo(livre, l)), h);
         }
     }
 
     fn fechar(&mut self, agora: Instant) {
-        if let Some(v) = self.tela.as_mut().filter(|v| v.a_vista()) {
+        if let Some(v) = self.tela.as_mut().filter(|v| v.a_vista() || v.marcando()) {
             v.esconder();
+            v.marcar(None, HWND::default());
             self.guardar_em = Some(agora + Duration::from_millis(200));
         }
         if self.tela.is_some() && self.largar_em.is_none() {
@@ -389,6 +444,11 @@ impl Estado {
                 }
             }
             return;
+        }
+        if let Some((tela, lugar)) = m.borda {
+            crate::saida_da_pessoa::arrumou(h.0 as usize);
+            crate::encaixe::por_no_lugar(h.0 as usize, tela, lugar);
+            return crate::encaixe::perguntar();
         }
         if !andou(m.antes, depois) && m.encaixadas.len() > 1 {
             crate::encaixe::acompanhar(m.encaixadas);

@@ -124,11 +124,32 @@ fn zonas_da_mini(m: RECT, livre: RECT, a: Arranjo) -> Vec<RECT> {
 }
 
 /// A paleta deve estar à vista? Aparece com o cursor chegando ao alto da tela, perto do meio, e só vai
-/// embora quando ele se afasta de verdade. Os cantos ficam para o encaixe do próprio Windows.
+/// embora quando ele se afasta de verdade. Os cantos e os lados são de `na_borda`.
 pub fn a_vista(ja: bool, c: POINT, p: &Paleta, livre: RECT, k: f32) -> bool {
     let u = |v: f32| (v * k).round() as i32;
     let (lado, baixo) = if ja { (u(140.), u(150.)) } else { (u(40.), u(46.)) };
     c.y >= livre.top - u(8.) && c.y < p.tudo.bottom + baixo && c.x >= p.tudo.left - lado && c.x < p.tudo.right + lado
+}
+
+/// O cursor encostou na beira da tela com uma janela na mão: onde ela vai cair. Perto de um canto, o quarto; nos
+/// lados, a metade; no alto, a tela toda.
+pub fn na_borda(tudo: RECT, c: POINT, k: f32) -> Option<crate::encaixe::Lugar> {
+    use crate::encaixe::Lugar::*;
+    let u = |v: f32| (v * k).round() as i32;
+    let (beira, canto) = (u(3.).max(2), u(110.));
+    let (esq, dir) = (c.x < tudo.left + beira, c.x >= tudo.right - beira);
+    let (alto, baixo) = (c.y < tudo.top + canto, c.y >= tudo.bottom - canto);
+    Some(match () {
+        _ if !dentro(&tudo, c) => return None,
+        _ if esq && alto => CimaEsquerda,
+        _ if esq && baixo => BaixoEsquerda,
+        _ if esq => Esquerda,
+        _ if dir && alto => CimaDireita,
+        _ if dir && baixo => BaixoDireita,
+        _ if dir => Direita,
+        _ if c.y < tudo.top + beira => Cheia,
+        _ => return None,
+    })
 }
 
 /// O pedaço debaixo do cursor. No vão entre dois do mesmo arranjo, vale o mais perto; fora da paleta, nada.
