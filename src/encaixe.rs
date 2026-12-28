@@ -707,10 +707,16 @@ unsafe fn acompanhar_a_divisa(janelas: Vec<(isize, RECT)>) {
     }
 }
 
-/// A janela das setas, onde ela ficou e quando.
-type DasSetas = Option<(Arrumando, RECT, std::time::Instant)>;
+#[derive(Default)]
+struct DasSetas {
+    /// A última janela das setas, onde ela ficou e quando.
+    ultima: Option<(Arrumando, RECT, std::time::Instant)>,
+    /// Cada uma como estava solta. Encaixar muda o que o Windows guarda como o tamanho normal dela, e sair do
+    /// máximo a devolveria para o pedaço, e não para como a pessoa a deixou.
+    soltas: Vec<(isize, RECT)>,
+}
 
-unsafe fn andar_pela_seta(ultima: &mut DasSetas, h: HWND, para: Direction) {
+unsafe fn andar_pela_seta(d: &mut DasSetas, h: HWND, para: Direction) {
     let telas = telas();
     let i = onde(&telas, h);
     let (Some(t), true) = (telas.get(i), responde(h) && !IsIconic(h).as_bool()) else { return };
@@ -719,12 +725,16 @@ unsafe fn andar_pela_seta(ultima: &mut DasSetas, h: HWND, para: Direction) {
     }
     // A que tem tamanho mínimo não coube no lugar, e medida pareceria solta: vale o pedido, se ninguém a moveu.
     let visto = molduras(h).map(|m| m.1);
-    let de = ultima.as_ref().filter(|u| u.0.h == h && Some(u.1) == visto).and_then(|u| u.0.lugar);
+    let de = d.ultima.as_ref().filter(|u| u.0.h == h && Some(u.1) == visto).and_then(|u| u.0.lugar).unwrap_or_else(|| medir(h, t));
+    if let (Lugar::Livre, Some(r)) = (de, visto) {
+        d.soltas.retain(|s| s.0 != h.0 as isize && IsWindow(HWND(s.0 as *mut _)).as_bool());
+        d.soltas.push((h.0 as isize, r));
+    }
     let Some(mut a) = como_esta(h).map(|p| Arrumando::nova(h, p)) else { return };
-    match seta_em(de.unwrap_or_else(|| medir(h, t)), para) {
+    match seta_em(de, para) {
         Seta::Nada => return,
         Seta::Minimiza => {
-            *ultima = None;
+            d.ultima = None;
             anotar_encaixe(h, None);
             let _ = ShowWindowAsync(h, SW_MINIMIZE);
             return;
@@ -734,6 +744,11 @@ unsafe fn andar_pela_seta(ultima: &mut DasSetas, h: HWND, para: Direction) {
                 anotar_encaixe(h, None);
             }
             colocar(&mut a, t, l);
+            // Só na tela em que ela estava solta: noutra, a posição não diz nada.
+            let meio = |r: &RECT| POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 };
+            if let Some(r) = d.soltas.iter().find(|s| l == Lugar::Livre && s.0 == h.0 as isize).map(|s| s.1).filter(|r| PtInRect(&t.tudo, meio(r)).as_bool()) {
+                por(h, r);
+            }
         }
         Seta::Anda(Passo::Vizinha(l)) => {
             let rs: Vec<RECT> = telas.iter().map(|t| t.tudo).collect();
@@ -744,12 +759,12 @@ unsafe fn andar_pela_seta(ultima: &mut DasSetas, h: HWND, para: Direction) {
             }
         }
     }
-    *ultima = molduras(h).map(|m| (a, m.1, std::time::Instant::now()));
+    d.ultima = molduras(h).map(|m| (a, m.1, std::time::Instant::now()));
 }
 
 /// A última que as setas puseram num pedaço da tela, se foi agora: quem vai para os outros?
-unsafe fn perguntar_pelos_outros(ultima: &DasSetas) {
-    let Some((a, r, quando)) = ultima else { return };
+unsafe fn perguntar_pelos_outros(d: &DasSetas) {
+    let Some((a, r, quando)) = &d.ultima else { return };
     if quando.elapsed() > std::time::Duration::from_secs(5) || molduras(a.h).map(|m| m.1) != Some(*r) {
         return;
     }
@@ -761,7 +776,7 @@ unsafe fn perguntar_pelos_outros(ultima: &DasSetas) {
 }
 
 unsafe fn trabalhar(rx: mpsc::Receiver<Pedido>) {
-    let mut das_setas: DasSetas = None;
+    let mut das_setas = DasSetas::default();
     let mut agora: Option<Arrumando> = None;
     let mut reservadas: Vec<isize> = Vec::new();
     let mut juntadas: Vec<(HWND, isize, WINDOWPLACEMENT)> = Vec::new();
@@ -1130,7 +1145,8 @@ mod tests {
         use windows::core::w;
         assert!(std::env::var_os("MATRIX_AREA_SEPARADA").is_some(), "rode por scripts/area-separada.py");
         unsafe {
-            let _ = windows::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            // O processo inteiro, como o Matrix: a fila das janelas tem a thread dela.
+            windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).unwrap();
             let h = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("setas"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 200, 200, 700, 500, None, None, None, None).unwrap();
             let bombear = |ms: u64| {
                 let ate = std::time::Instant::now() + std::time::Duration::from_millis(ms);
@@ -1148,7 +1164,7 @@ mod tests {
                 let i = onde(&t, h);
                 (i, medir(h, &t[i]))
             };
-            let tela = lugar().0;
+            let (tela, solta) = (lugar().0, molduras(h).unwrap().1);
             assert_eq!(lugar().1, Lugar::Livre);
             for (d, quer) in [(Direction::Left, Lugar::Esquerda), (Direction::Up, Lugar::CimaEsquerda), (Direction::Right, Lugar::CimaDireita), (Direction::Down, Lugar::Direita), (Direction::Down, Lugar::BaixoDireita), (Direction::Up, Lugar::Direita), (Direction::Up, Lugar::CimaDireita), (Direction::Up, Lugar::Cheia), (Direction::Up, Lugar::Cheia), (Direction::Down, Lugar::Livre)] {
                 let t = std::time::Instant::now();
@@ -1161,6 +1177,7 @@ mod tests {
                 bombear(60);
                 assert_eq!(lugar(), (tela, quer));
             }
+            assert_eq!(molduras(h).unwrap().1, solta, "de volta ao tamanho e ao lugar de antes");
             seta(h.0 as usize, Direction::Down);
             bombear(400);
             assert!(IsIconic(h).as_bool(), "de solta, minimiza");

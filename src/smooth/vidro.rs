@@ -781,9 +781,11 @@ mod testes_da_mola {
         assert_eq!(onde(&o, n, Instant::now()), Some((7., 0.)), "nunca se mexeu");
         let t = Instant::now();
         go(&v, n, None, 107., Some(S), Duration::ZERO).unwrap();
+        let demorou = t.elapsed().as_secs_f32();
         let (x, vel) = onde(&o, n, t + Duration::from_millis(60)).unwrap();
-        let (cx, cv) = S.sample(7., 0., 107., 0.06);
-        assert!((x - cx).abs() < 3. && (vel - cv).abs() < 60., "{x} {cx} {vel} {cv}");
+        // Partiu em algum ponto da chamada: entre o que seria no começo dela e no fim.
+        let (cedo, tarde) = (S.sample(7., 0., 107., 0.06), S.sample(7., 0., 107., 0.06 - demorou));
+        assert!(x <= cedo.0 + 0.1 && x >= tarde.0 - 0.1 && (demorou > 0.05 || vel > 0.), "{tarde:?} {x} {vel} {cedo:?}");
         assert_eq!(onde(&o, n, t + Duration::from_secs(5)), Some((107., 0.)), "chegou");
         // De volta antes de chegar: não salta.
         std::thread::sleep(Duration::from_millis(60));
