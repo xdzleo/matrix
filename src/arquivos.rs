@@ -1246,11 +1246,13 @@ impl Janela {
 
     /* ---- escolher para o Matrix ---- */
 
-    /// O que o botão entregaria agora.
-    fn a_entregar(&self) -> Vec<PathBuf> {
+    /// O que se entregaria agora: pelo botão de baixo, ou apontando (o menu do item).
+    fn a_entregar(&self, botao: bool) -> Vec<PathBuf> {
         let Some((e, _)) = &self.escolha else { return Vec::new() };
         let pasta = |p: &PathBuf| self.a.vistos.iter().find(|i| p.file_name() == Some(self.a.dados.arquivo(**i as usize).as_os_str())).is_some_and(|i| self.a.dados.itens[*i as usize].pasta());
-        let mut v = if e.tipo == Tipo::Salvar { Vec::new() } else { self.alvos() };
+        // O controle sempre tem uma pasta em foco, e sai dela para chegar ao botão: ali ele é o da pasta aberta.
+        let aberta = botao && self.controle && e.tipo == Tipo::Pasta;
+        let mut v = if e.tipo == Tipo::Salvar || aberta { Vec::new() } else { self.alvos() };
         v.retain(|p| pasta(p) == (e.tipo == Tipo::Pasta));
         match e.tipo {
             // Sem nenhuma apontada, a aberta.
@@ -1264,7 +1266,7 @@ impl Janela {
         if e.tipo == Tipo::Salvar {
             return Some(("Salvar aqui".into(), self.pode_mexer()));
         }
-        let v = self.a_entregar();
+        let v = self.a_entregar(true);
         let dito = match &v[..] {
             [p] if e.tipo == Tipo::Pasta => format!("Usar {}", nome_da(p)),
             [_, _, ..] => format!("Escolher {}", v.len()),
@@ -1289,7 +1291,7 @@ impl Janela {
             }
             Some(_) => {}
         }
-        let v = self.a_entregar();
+        let v = self.a_entregar(true);
         if v.is_empty() {
             return Feito::default();
         }
@@ -1502,6 +1504,10 @@ impl Janela {
                 }
             }
             Opcao::NovaAba => self.nova_aba(None),
+            Opcao::Entregar if self.escolha.as_ref().is_some_and(|e| e.0.tipo == Tipo::Pasta) => {
+                let v = self.a_entregar(false);
+                return self.responder_escolha(v);
+            }
             Opcao::Entregar => return self.entregar(),
             Opcao::Mais => self.mais_opcoes(),
             Opcao::AbrirCom | Opcao::Propriedades => {

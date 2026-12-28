@@ -266,10 +266,20 @@ fn escolher_para_o_matrix() {
     assert_eq!(r.try_recv(), Ok(Some(vec![p.0.join("a.txt"), p.0.join("b.txt")])));
     bombear(400);
 
-    // Uma pasta: a apontada, ou a aberta.
+    // Uma pasta, com o controle: o botão é o da pasta aberta, e o menu, o da que está em foco.
     let r = escolha_em(&p.0, Tipo::Pasta, &[], "");
     assert_eq!(nomes(), ["Destino", "Outra"]);
-    assert!(botao().0.starts_with("Usar matrix-soltar-escolher"));
+    com(|j| j.foco = Some(Onde::Item(1)));
+    assert!(botao().0.starts_with("Usar matrix-soltar-escolher"), "{}", botao().0);
+    entrada(Kind::Menu);
+    let b = achar_botao(|s| s == "Usar o escolhido");
+    com(|j| j.foco = Some(Onde::Botao(b)));
+    entrada(Kind::Accept);
+    assert_eq!(r.try_recv(), Ok(Some(vec![p.0.join("Outra")])));
+    bombear(400);
+
+    // Com o mouse: a apontada.
+    let r = escolha_em(&p.0, Tipo::Pasta, &[], "");
     clicar(item("Destino"));
     assert_eq!(botao().0, "Usar Destino");
     clicar(Onde::Confirmar);
@@ -455,6 +465,10 @@ fn a_pergunta_do_windows_nao_fecha_a_janela() {
     conferir_a_frente();
     bombear(300);
     assert!(aberto() && com(|j| j.rodape()).unwrap().starts_with("Copiando"), "{}", com(|j| j.rodape()).unwrap());
+    // Aqui ninguém pode ter a frente, e a janela não a teria de volta: chega de perguntar por ela.
+    unsafe {
+        let _ = KillTimer(com(|j| j.hwnd).unwrap(), RELOGIO_DA_FRENTE);
+    }
     unsafe { PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap() };
     ate(|_| obras().is_empty());
     bombear(100);
@@ -473,9 +487,71 @@ fn a_pergunta_do_windows_nao_fecha_a_janela() {
     ate(|_| obras().is_empty());
     bombear(100);
     println!("parada: {}", com(|j| j.rodape()).unwrap());
-    assert!(p.tem("grande.bin") && !p.tem(r"Outra\grande.bin"));
+    // Ou nem ficou, ou já tinha acabado: um pedaço com cara de arquivo inteiro, nunca.
+    let ficou = std::fs::read(p.0.join(r"Outra\grande.bin")).ok();
+    println!("o grande no destino: {:?}", ficou.as_ref().map(|b| (b.len() >> 20, b.iter().all(|b| *b == 1))));
+    assert!(p.tem("grande.bin") && ficou.is_none_or(|b| b.len() == 700 << 20 && b.iter().all(|b| *b == 1)));
+
+    // Muitos: os que faltavam não vão, e os que foram estão inteiros.
+    let muitos: Vec<PathBuf> = (0..400).map(|i| p.0.join(format!("m{i}.bin"))).collect();
+    muitos.iter().for_each(|m| std::fs::write(m, vec![2u8; 2 << 20]).unwrap());
+    com(|j| j.fazer_em(p.0.join(r"Destino\Dentro"), Fazer::Copiar, muitos.clone(), String::new(), None, None));
+    ate(|j| j.andamento().is_some_and(|a| a > 0.05));
+    obras().iter().for_each(|o| o.3.parar());
+    ate(|_| obras().is_empty());
+    let foram: Vec<Vec<u8>> = muitos.iter().filter_map(|m| std::fs::read(p.0.join(r"Destino\Dentro").join(m.file_name().unwrap())).ok()).collect();
+    println!("parado no meio de 400: {} foram", foram.len());
+    assert!(foram.len() < 400 && foram.iter().all(|b| b.len() == 2 << 20 && b.iter().all(|b| *b == 2)));
+    assert!(muitos.iter().all(|m| m.exists()));
     fechar();
     bombear(400);
+}
+
+/// Daqui para fora: o ajudante leva, com o botão do mouse passado ao puxador. Aqui não há mouse, e o arrasto do
+/// Windows acaba logo; o que se prova é a conversa inteira, e que ninguém fica preso.
+#[test]
+#[ignore = "MATRIX_EXE, na área de trabalho separada"]
+fn o_que_sai_daqui() {
+    separada();
+    abrir_a_area();
+    let p = Pasta::nova("sai");
+    let itens = [p.0.join("a.txt"), p.0.join("b.txt")];
+    let (diz, soube) = std::sync::mpsc::channel();
+    let i = Instant::now();
+    let d = Distante::novo("arrasto", move |r| drop(diz.send(r)));
+    let mut espera = |o_que: &str| loop {
+        let r = soube.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| panic!("faltou {o_que}")).expect("o ajudante caiu");
+        println!("{:.0} ms: {:?}", ms(i.elapsed()), r.iter().take(3).collect::<Vec<_>>());
+        if r[0] == o_que {
+            break r;
+        }
+    };
+    d.dizer(crate::recado!["levar"].into_iter().chain(itens.iter().map(|i| i.clone().into())).collect());
+    let puxador = HWND(ajudante::dito(&espera("pegue"), 1).parse::<isize>().unwrap() as *mut _);
+    assert!(ajudante::e_dele(puxador));
+    unsafe { PostMessageW(puxador, WM_LBUTTONDOWN, WPARAM(1), LPARAM(0)).unwrap() };
+    assert_eq!(ajudante::dito(&espera("levado"), 1), "0");
+    // O botão nunca chega: ele desiste sozinho. E o que não existe não se leva.
+    d.dizer(crate::recado!["levar"].into_iter().chain(itens.iter().map(|i| i.clone().into())).collect());
+    espera("pegue");
+    espera("levado");
+    d.dizer(crate::recado!["levar", p.0.join("nao ha.txt")]);
+    espera("levado");
+    drop((espera, d));
+
+    // Pela janela, com a pessoa já sem o botão apertado: o arrasto se larga, e nada muda.
+    abrir_em(&p.0, ancora(1920, 1080, 60), None, false);
+    ate(pronta);
+    pegar("a.txt");
+    com(Janela::passar_para_o_windows);
+    ate(|j| j.arrasto.is_none());
+    assert!(aberto() && p.tem("a.txt") && p.tem("b.txt"));
+    fechar();
+    let t = Instant::now();
+    while ajudante::quantos_vivos() > 0 && t.elapsed() < Duration::from_secs(10) {
+        bombear(50);
+    }
+    assert_eq!(ajudante::quantos_vivos(), 0, "ninguém fica para trás");
 }
 
 /// O arrasto do Windows inteiro, entre processos: outra thread faz o papel do outro programa, e o alvo é o do
