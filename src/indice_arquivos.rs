@@ -10,7 +10,8 @@
 //! kernel e acorda só quando o diário já andou um bom pedaço (ele tem fim, e o que passa se perde):
 //! anota o que mudou num registro ao lado do índice, e volta a dormir.
 //!
-//! COM JOGO ABERTO nada é montado, e a thread espera mais antes de acordar.
+//! COM JOGO ABERTO nada é montado, e a thread espera mais antes de acordar. Uma montagem que estava no
+//! meio é largada, com a memória dela, e recomeça depois do jogo.
 //!
 //! OS NOMES DOS ARQUIVOS SÃO DA PESSOA: o índice só abre para administradores, sai do disco quando
 //! ela desliga a opção, e nenhum nome vai para registro nenhum.
@@ -476,17 +477,6 @@ fn registros(b: &[u64], n: usize, mut f: impl FnMut(u64, u64, u32, u32, &[u16]))
 /// O número da raiz, igual em todo NTFS.
 const RAIZ: u64 = 5 | 5 << 48;
 
-/// Espera enquanto houver jogo. `false`: a opção foi desligada.
-fn deixam() -> bool {
-    if JOGO.load(Acquire) {
-        let mut q = quadro();
-        while JOGO.load(Acquire) && ligado() {
-            q = MUDOU.wait(q).unwrap_or_else(|e| e.into_inner());
-        }
-    }
-    ligado()
-}
-
 /// Prioridade de fundo: o disco e a memória dos outros vêm antes. Com alguém esperando a busca, a de
 /// sempre. Desfaz quando sai.
 struct Fundo(bool);
@@ -504,10 +494,10 @@ impl Fundo {
             }
         }
     }
-    /// Espera enquanto houver jogo. `false`: a opção foi desligada.
+    /// `false`: um jogo abriu ou a opção foi desligada. Esperar o jogo aqui seguraria centenas de MB.
     fn deixam(&mut self) -> bool {
         self.acertar(ABERTAS.load(Acquire) == 0);
-        deixam()
+        ligado() && !JOGO.load(Acquire)
     }
 }
 impl Drop for Fundo {
@@ -749,11 +739,20 @@ struct Cuidado {
     /// Lido com a busca aberta, e ainda não no registro.
     a_gravar: Vec<Evento>,
     /// A montagem em andamento, e o que ela diz ao acabar.
-    obra: Option<Arc<Mutex<Option<bool>>>>,
+    obra: Option<Arc<Mutex<Option<Fim>>>>,
     /// Não dá para usar o que há no disco: precisa montar.
     falta: bool,
     /// Já tentou e não deu: só na próxima vez que o Matrix abrir.
     desistiu: bool,
+}
+
+/// Como uma montagem acabou.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fim {
+    Pronta,
+    /// Um jogo abriu no meio, ou a opção foi desligada: recomeça quando der.
+    Largada,
+    NaoDeu,
 }
 
 struct Espera {
@@ -940,7 +939,13 @@ impl Cuidado {
         let fim = Arc::new(Mutex::new(None));
         self.obra = Some(fim.clone());
         let nasceu = std::thread::Builder::new().name("matrix-indice-obra".into()).spawn(move || {
-            let deu = montar(&d, tem_diario, juntar).is_some();
+            let mut fundo = Fundo::novo();
+            let deu = match montar(&d, tem_diario, juntar, &mut fundo) {
+                Some(()) => Fim::Pronta,
+                None if !fundo.deixam() => Fim::Largada,
+                None => Fim::NaoDeu,
+            };
+            drop(fundo);
             *fim.lock().unwrap_or_else(|e| e.into_inner()) = Some(deu);
             chamar();
         });
@@ -953,8 +958,8 @@ impl Cuidado {
     fn receber(&mut self) -> bool {
         let Some(deu) = self.obra.as_ref().and_then(|o| *o.lock().unwrap_or_else(|e| e.into_inner())) else { return false };
         self.obra = None;
-        self.desistiu = !deu;
-        if deu {
+        self.desistiu = deu == Fim::NaoDeu;
+        if deu == Fim::Pronta {
             largarem(self.vivo.take());
             self.a_gravar.clear();
             let _ = std::fs::remove_file(arquivo(&self.disco, "mud"));
@@ -972,16 +977,16 @@ impl Cuidado {
 
 /// Monta um volume, ou só junta ao índice dele o que está no registro (`juntar`: o ponto do diário e
 /// qual é ele).
-fn montar(d: &Disco, tem_diario: bool, juntar: Option<(i64, u64)>) -> Option<()> {
-    let mut fundo = Fundo::novo();
+fn montar(d: &Disco, tem_diario: bool, juntar: Option<(i64, u64)>, fundo: &mut Fundo) -> Option<()> {
     fundo.deixam().then_some(())?;
     let (obra, cabeca) = if let Some((usn, diario)) = juntar.filter(|_| tem_diario) {
         (do_disco(d, true)?.refazer(), Cabeca { serie: 0, diario, usn, quando: agora() })
     } else if tem_diario {
-        ler_mft(abrir_volume(&d.raiz)?.0, &mut fundo).map_err(|e| eprintln!("índice: a MFT não veio ({:#x})", e.code().0)).ok()?
+        ler_mft(abrir_volume(&d.raiz)?.0, fundo).map_err(|e| eprintln!("índice: a MFT não veio ({:#x})", e.code().0)).ok()?
     } else {
-        percorrer(&d.raiz, &mut fundo)?
+        percorrer(&d.raiz, fundo)?
     };
+    fundo.deixam().then_some(())?;
     criar_pasta().ok()?;
     obra.gravar(&arquivo(d, "novo"), Cabeca { serie: d.serie, ..cabeca }).map_err(|e| eprintln!("índice: não foi gravado ({})", e.kind())).ok()
 }
@@ -1043,7 +1048,7 @@ unsafe fn cuidar() {
         // Uma montagem de cada vez: cada uma é um disco inteiro e a memória dos nomes dele.
         let calmo = querem || nasceu.elapsed() >= calma();
         let cheio = |c: &Cuidado| c.h.is_some() && !querem && c.registro_cheio();
-        if calmo && (querem || !JOGO.load(Acquire)) && v.iter().all(|c| c.obra.is_none()) {
+        if calmo && !JOGO.load(Acquire) && v.iter().all(|c| c.obra.is_none()) {
             if let Some(c) = v.iter_mut().find(|c| (c.falta || cheio(c)) && !c.desistiu) {
                 c.montar();
             }
@@ -1137,14 +1142,19 @@ fn calma() -> Duration {
     if cfg!(test) || std::env::var_os("MATRIX_INDICE_JA").is_some() { Duration::ZERO } else { CALMA }
 }
 
+/// A pasta dos índices, a opção e a busca são uma só no processo: um teste de cada vez nelas.
+#[cfg(test)]
+pub fn sozinho() -> MutexGuard<'static, ()> {
+    static VEZ: Mutex<()> = Mutex::new(());
+    VEZ.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// Os discos do teste, no lugar dos do PC.
     pub(super) static DISCOS: Mutex<Option<Vec<Disco>>> = Mutex::new(None);
-    /// A pasta dos índices é uma só: um teste de cada vez nela.
-    static PASTA: Mutex<()> = Mutex::new(());
 
     fn ev(poe: bool, frn: u64, mae: u64, nome: &str) -> Evento {
         Evento { poe, pasta: false, frn, mae, nome: nome.as_bytes().to_vec() }
@@ -1242,7 +1252,7 @@ mod tests {
 
         // Um índice guardado: retoma de um ponto que o diário tem; de um que ele já esqueceu, ou de outro
         // diário, pede montagem, e o velho serve enquanto isso.
-        let _pasta = PASTA.lock().unwrap_or_else(|e| e.into_inner());
+        let _pasta = sozinho();
         criar_pasta().unwrap();
         let disco = c.disco.clone();
         for (diario, usn, falta) in [(d.UsnJournalID, d.NextUsn, false), (d.UsnJournalID, d.FirstUsn - 1, true), (d.UsnJournalID ^ 1, d.NextUsn, true)] {
@@ -1254,8 +1264,11 @@ mod tests {
             g.acordar(&mut buf);
             assert!(g.vivo.is_some());
             g.dormir();
-            let _ = (std::fs::remove_file(arquivo(&disco, "idx")), std::fs::remove_file(arquivo(&disco, "mud")));
+            drop(g);
+            apagar();
+            criar_pasta().unwrap();
         }
+        apagar();
         std::fs::remove_dir_all(raiz).unwrap();
     }
 
@@ -1301,15 +1314,23 @@ mod tests {
     #[test]
     fn percorre_busca_e_some_ao_desligar() {
         static AVISOS: AtomicUsize = AtomicUsize::new(0);
-        let _pasta = PASTA.lock().unwrap_or_else(|e| e.into_inner());
+        let _pasta = sozinho();
         let raiz = std::env::temp_dir().join(format!("matrix-indice-anda-{}", std::process::id()));
         std::fs::create_dir_all(raiz.join("Álbum de Viagem/dentro")).unwrap();
         std::fs::write(raiz.join("Álbum de Viagem/dentro/Praia do Sul.jpg"), vec![1; 5000]).unwrap();
         std::fs::write(raiz.join("Álbum de Viagem/lista.txt"), b"abc").unwrap();
         *DISCOS.lock().unwrap() = Some(vec![Disco { raiz: raiz.to_string_lossy().into_owned(), serie: 0xabc, ntfs: false, de_dentro: true }]);
         assert!(buscar("praia", 5).is_empty(), "desligado, não procura");
+        let ate_quando = Instant::now();
+        com_jogo(true);
         ligar(true);
         abrir();
+        while !montando() && ate_quando.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(montando() && !pasta().exists(), "com jogo aberto nada é montado");
+        com_jogo(false);
         procurar("praia sul", || drop(AVISOS.fetch_add(1, SeqCst)));
         let ate = Instant::now() + Duration::from_secs(20);
         while !resposta().is_some_and(|r| !r.1.is_empty()) && Instant::now() < ate {
@@ -1330,9 +1351,6 @@ mod tests {
         assert_eq!(tamanho_da_pasta(&raiz.join("nada")), None);
         assert_eq!(tamanho_da_pasta(&raiz.join("Álbum de Viagem/lista.txt")), None);
 
-        // Com jogo aberto nada é montado, e sem jogo volta a andar.
-        com_jogo(true);
-        com_jogo(false);
         let dos_indices = pasta();
         assert!(dos_indices.is_dir());
         ligar(false);

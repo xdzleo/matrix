@@ -1235,6 +1235,7 @@ mod tests {
 
     #[test]
     fn digitar_busca_e_voltar_desfaz_antes_de_fechar() {
+        let _so = indice::sozinho();
         let mut m = menu();
         m.relistar();
         assert_eq!(m.recentes.len(), 1, "o do quick resume está nos recentes");
@@ -1284,6 +1285,7 @@ mod tests {
 
     #[test]
     fn todos_os_apps_tem_abas_e_letras() {
+        let _so = indice::sozinho();
         let mut m = menu();
         let nomes = ["Alfa", "Beta", "Bravo", "Hytale", "Zeta"];
         m.jogos = (0..80).map(|i| Jogo { alvo: i.to_string(), nome: format!("{} {i:02}", nomes[i / 16]), ..Default::default() }).collect();
@@ -1315,6 +1317,7 @@ mod tests {
 
     #[test]
     fn os_arquivos_entram_na_busca_sem_mexer_no_foco() {
+        let _so = indice::sozinho();
         let achado = |nome: &str| Achado { nome: nome.into(), caminho: format!(r"X:\Papéis\{nome}").into(), pasta: false };
         let mut m = menu();
         "cele".chars().for_each(|c| m.digitar(c));
@@ -1410,6 +1413,7 @@ mod tests {
             indice::ligar(true);
             bombear(daqui(1000), &|| false);
             bombear(daqui(100_000), &|| !indice::montando());
+            assert!(!indice::montando(), "o PC está ocupado demais para medir");
             eprintln!("o índice montado em {:.1} s", t.elapsed().as_secs_f64());
             medir("com arquivos");
             medir("com arquivos, outra vez");
