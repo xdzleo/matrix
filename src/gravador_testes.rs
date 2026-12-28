@@ -15,7 +15,7 @@ impl Cena for Quadros {
     fn tamanho(&self) -> (u32, u32) { self.tamanho }
     fn placa(&self) -> &Placa { &self.placa }
     fn comecar(&mut self, quadro: Arc<dyn Fn(&ID3D11Texture2D, (u32, u32), i64) + Send + Sync>, fechou: Arc<AtomicBool>) -> Result<Box<dyn std::any::Any>> {
-        let (texturas, tamanho, quantos) = (Livre(self.texturas.clone()), self.tamanho, self.quantos);
+        let (texturas, quantos) = (Livre(self.texturas.clone()), self.quantos);
         Ok(Box::new(Junta(Some(std::thread::spawn(move || {
             let texturas = &texturas;
             let comeco = agora();
@@ -23,7 +23,10 @@ impl Cena for Quadros {
                 let hora = comeco + n as i64 * QUADRO;
                 let falta = hora - agora();
                 if falta > 0 { std::thread::sleep(Duration::from_nanos(falta as u64 * 100)); }
-                quadro(&texturas.0[n as usize % texturas.0.len()], tamanho, hora);
+                let t = &texturas.0[n as usize % texturas.0.len()];
+                let mut d = D3D11_TEXTURE2D_DESC::default();
+                unsafe { t.GetDesc(&mut d); }
+                quadro(t, (d.Width, d.Height), hora);
             }
             fechou.store(true, Ordering::Release);
         })))))
@@ -202,5 +205,80 @@ fn grava_a_cena() {
         drop(b);
         let c = gravar(&mut Quadros { placa: p, texturas, tamanho: (w, h), quantos: n("CENA_N") }, None, Path::new(&v("SAIDA")), n("QUALIDADE"), &AtomicBool::new(false)).unwrap();
         println!("gravados {} perdidos {}", c.gravados, c.perdidos);
+    }
+}
+
+/// A captura de verdade, sem nada na tela de ninguém: o Windows compõe e fotografa um visual que não está em
+/// janela nenhuma. Troca de cor a cada quadro, muda de tamanho no meio, e o arquivo tem que contar o mesmo.
+#[test]
+#[ignore = "precisa do compositor: só na sessão da pessoa (não aparece nada)"]
+fn a_captura_do_windows_vira_arquivo() {
+    use windows::Win32::System::WinRT::*;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    use windows::UI::{Color, Composition::Compositor};
+    unsafe {
+        let _fila = CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA }).unwrap();
+        let c = Compositor::new().unwrap();
+        let v = c.CreateSpriteVisual().unwrap();
+        let cor = |k: usize| Color { A: 255, R: CORES[k % 4][0], G: CORES[k % 4][1], B: CORES[k % 4][2] };
+        let pincel = c.CreateColorBrushWithColor(cor(0)).unwrap();
+        v.SetBrush(&pincel).unwrap();
+        v.SetSize(windows::Foundation::Numerics::Vector2 { X: 1280.0, Y: 720.0 }).unwrap();
+        let item = Livre(GraphicsCaptureItem::CreateFromVisual(&v).unwrap());
+        let f = arquivo("visual");
+        let (parar, caminho) = (Arc::new(AtomicBool::new(false)), f.0.clone());
+        let t = { let parar = parar.clone(); std::thread::spawn(move || {
+            iniciar();
+            let item = item;
+            let mut j = Janela { placa: Placa::nova(None).unwrap(), item: { item }.0, entre: 10_000_000 / 144 };
+            gravar(&mut j, None, &caminho, QUALIDADE, &parar)
+        }) };
+        let (nasceu, mut n) = (Instant::now(), 0);
+        while !t.is_finished() {
+            let mut m = MSG::default();
+            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() { DispatchMessageW(&m); }
+            // Uma cor a cada décimo de segundo.
+            let k = nasceu.elapsed().as_millis() as usize / 100;
+            pincel.SetColor(Color { A: 255 - (n % 2) as u8, ..cor(k) }).unwrap();
+            n += 1;
+            if k == 20 { v.SetSize(windows::Foundation::Numerics::Vector2 { X: 640.0, Y: 720.0 }).unwrap(); }
+            if k >= 40 { parar.store(true, Ordering::Release); }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        let conta = t.join().unwrap().expect("a gravação");
+        // Dentro da imagem nos dois casos: encolhida no meio (320 a 960) ou no canto (0 a 640).
+        let q = ler_video(&f.0, (400, 360));
+        println!("no fim, o ponto 100 é {:?} e o 900 é {:?}", ler_video(&f.0, (100, 360)).last().unwrap().1, ler_video(&f.0, (900, 360)).last().unwrap().1);
+        let mut trocas = Vec::new();
+        for (hora, c) in &q {
+            let Some(k) = CORES.iter().position(|d| (0..3).all(|i| c[i].abs_diff(d[i]) <= 6)) else {
+                let i = q.iter().position(|x| x.0 == *hora).unwrap();
+                panic!("cor estranha no quadro {i}: {:?}", &q[i.saturating_sub(3)..(i + 6).min(q.len())]);
+            };
+            if trocas.last().is_none_or(|u: &(i64, usize)| u.1 != k) { trocas.push((*hora, k)); }
+        }
+        let vaos: Vec<i64> = q.windows(2).map(|p| p[1].0 - p[0].0).collect();
+        println!("{} quadros em {:.2} s, {} perdidos, {} trocas de cor, maior vão {:.0} ms", q.len(), q.last().unwrap().0 as f64 / 1e7, conta.perdidos, trocas.len(), *vaos.iter().max().unwrap() as f64 / 1e4);
+        assert!(trocas.windows(2).all(|p| p[1].1 == (p[0].1 + 1) % 4), "fora de ordem: {trocas:?}");
+        assert!(trocas.len() >= 35 && conta.perdidos == 0);
+    }
+}
+
+/// A janela que encolheu no meio da gravação: a imagem no centro, na cor certa, e preto dos lados.
+#[test]
+fn a_janela_que_encolheu_fica_no_meio_com_preto_dos_lados() {
+    iniciar();
+    unsafe {
+        let p = Placa::nova(None).unwrap();
+        if let Err(e) = da_placa(&p, false) { eprintln!("sem codificador nesta placa: {e}"); return; }
+        let texturas = CORES.iter().map(|c| textura(&p, 640, 720, &[c[2], c[1], c[0], 255].repeat(640 * 720))).collect();
+        let f = arquivo("encolheu");
+        gravar(&mut Quadros { placa: p, texturas, tamanho: (1280, 720), quantos: 40 }, None, &f.0, QUALIDADE, &AtomicBool::new(false)).unwrap();
+        for (x, dentro) in [(20, false), (300, false), (340, true), (640, true), (940, true), (980, false)] {
+            for (n, (_, cor)) in ler_video(&f.0, (x, 360)).iter().enumerate() {
+                let certa = if dentro { CORES[n % 4] } else { [0; 3] };
+                assert!((0..3).all(|k| cor[k].abs_diff(certa[k]) <= 5), "ponto {x}, quadro {n}: {cor:?}, era {certa:?}");
+            }
+        }
     }
 }

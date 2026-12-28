@@ -141,6 +141,8 @@ mod game_session;
 mod process_exit;
 mod console_guard;
 mod game_capture;
+mod gravador;
+mod gravador_mkv;
 mod capture_audio;
 mod capture_pipe;
 mod session_store;
@@ -2508,6 +2510,10 @@ fn main() -> windows::core::Result<()> {
     // Copiar, mover e mandar para a Lixeira, sem administrador: ver `arquivos_acoes`.
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(arquivos_acoes::ARG)) {
         std::process::exit(std::env::args_os().nth(2).map_or(2, |p| arquivos_acoes::processo(std::path::Path::new(&p))));
+    }
+    // A gravação do jogo, num processo à parte: ver `gravador`.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(gravador::ARG)) {
+        std::process::exit(gravador::processo(&std::env::args_os().skip(2).collect::<Vec<_>>()));
     }
     // Abrir documento, link e app da Loja, sem administrador: ver `abrir_comum`.
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(abrir_comum::ARG)) {

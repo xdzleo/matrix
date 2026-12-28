@@ -23,7 +23,7 @@ use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::*;
 use windows::Graphics::DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Direct3D::*;
+use windows::Win32::Graphics::Direct3D::{Fxc, *};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::{Common::*, *};
 use windows::Win32::Graphics::Gdi::*;
@@ -38,10 +38,11 @@ const TAXA: i64 = 60;
 const QUADRO: i64 = 10_000_000 / TAXA;
 /// Quanto um lado espera o outro (imagem parada, som em silêncio) antes de o arquivo seguir sem ele.
 const FOLGA: i64 = 5_000_000;
-const ESPERA: usize = 6;
+/// Quantos quadros esperam pelo codificador num tropeço da máquina (um quarto de segundo). Só ocupam memória ali.
+const ESPERA: usize = 16;
 
 /// A qualidade pedida ao codificador, de 0 a 100: ver as medidas em `gravador_testes`.
-pub const QUALIDADE: u32 = 70;
+pub const QUALIDADE: u32 = 80;
 
 /// Os objetos daqui são de uso livre entre threads (a placa é protegida, e o codificador é assíncrono).
 struct Livre<T>(T);
@@ -111,50 +112,126 @@ unsafe fn entre_quadros(m: HMONITOR) -> i64 {
     10_000_000 / hz.clamp(24, 1000) as i64
 }
 
-/// De BGRA, do tamanho que vier, para o NV12 do vídeo: o tamanho do vídeo não muda no meio, e a janela que
-/// mudou cabe nele sem deformar.
+/// De BGRA, do tamanho que vier, para o NV12 do vídeo (BT.709, faixa de TV): o tamanho do vídeo não muda no meio,
+/// e a janela que mudou cabe nele sem deformar.
+///
+/// O conversor de vídeo da placa faria isto, mas põe a cor no meio de cada quatro pontos, e todo tocador a lê na
+/// coluna da esquerda, como manda o H.264: as bordas coloridas saíam deslocadas. Aqui ela já vai no lugar, com um
+/// filtro que não borra (Lanczos de 2 lóbulos, em 16 leituras porque o amostrador junta os vizinhos de mesmo sinal).
+const TINTA: &str = r#"
+Texture2D<float4> de : register(t0); SamplerState junto : register(s0);
+cbuffer C : register(b0) { float2 zero, passo, fim, borda; }
+float4 tudo(uint n : SV_VertexID) : SV_Position { return float4(n == 1 ? 3 : -1, n == 2 ? -3 : 1, 0, 1); }
+float3 ler(float2 p) { return de.SampleLevel(junto, clamp(zero + p * passo, borda, fim), 0).rgb; }
+float luz(float4 p : SV_Position) : SV_Target { return (16 + 219 * dot(ler(p.xy), float3(.2126, .7152, .0722))) / 255; }
+float2 cor(float4 p : SV_Position) : SV_Target {
+    // A coluna da esquerda, entre as duas linhas.
+    float2 c = float2(p.x * 2 - .5, p.y * 2);
+    static const float2 X[4] = { {-3, -.0316}, {-.5341, .5316}, {.5341, .5316}, {3, -.0316} };
+    static const float2 Y[4] = { {-1.3372, -.0508}, {-.3557, .5508}, {.3557, .5508}, {1.3372, -.0508} };
+    float3 s = 0;
+    [unroll] for (int i = 0; i < 4; i++) [unroll] for (int j = 0; j < 4; j++) s += ler(c + float2(X[i].x, Y[j].x)) * (X[i].y * Y[j].y);
+    float y = dot(s, float3(.2126, .7152, .0722));
+    return (128 + 224 * clamp(float2((s.b - y) / 1.8556, (s.r - y) / 1.5748), -.5, .5)) / 255;
+}
+"#;
+
 struct Conversor {
-    dev: ID3D11VideoDevice,
-    ctx: ID3D11VideoContext1,
+    dev: ID3D11Device3,
+    ctx: ID3D11DeviceContext,
+    um_por_vez: ID3D11Multithread,
     saida: (u32, u32),
-    feito: Option<((u32, u32), ID3D11VideoProcessorEnumerator, ID3D11VideoProcessor)>,
+    vertice: ID3D11VertexShader,
+    luz: ID3D11PixelShader,
+    cor: ID3D11PixelShader,
+    contas: ID3D11Buffer,
+    junto: ID3D11SamplerState,
+    /// As texturas são sempre as mesmas poucas, em rodízio: a porta para cada uma se abre uma vez só.
+    alvos: Vec<(ID3D11Texture2D, u32, Option<ID3D11RenderTargetView>, Option<ID3D11RenderTargetView>)>,
+    vistas: Vec<(ID3D11Texture2D, Option<ID3D11ShaderResourceView>, (u32, u32))>,
+}
+
+unsafe fn compilar(entrada: windows::core::PCSTR, alvo: windows::core::PCSTR) -> Result<Vec<u8>> {
+    let mut b = None;
+    Fxc::D3DCompile(TINTA.as_ptr().cast(), TINTA.len(), None, None, None, entrada, alvo, Fxc::D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &mut b, None)?;
+    let b: ID3DBlob = b.ok_or(E_FAIL)?;
+    Ok(std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()).to_vec())
 }
 
 impl Conversor {
     unsafe fn novo(p: &Placa, saida: (u32, u32)) -> Result<Self> {
-        Ok(Self { dev: p.dev.cast()?, ctx: p.ctx.cast()?, saida, feito: None })
+        use windows::core::s;
+        let (mut vertice, mut luz, mut cor, mut contas, mut junto) = (None, None, None, None, None);
+        p.dev.CreateVertexShader(&compilar(s!("tudo"), s!("vs_5_0"))?, None, Some(&mut vertice))?;
+        p.dev.CreatePixelShader(&compilar(s!("luz"), s!("ps_5_0"))?, None, Some(&mut luz))?;
+        p.dev.CreatePixelShader(&compilar(s!("cor"), s!("ps_5_0"))?, None, Some(&mut cor))?;
+        p.dev.CreateBuffer(&D3D11_BUFFER_DESC { ByteWidth: 32, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() }, None, Some(&mut contas))?;
+        p.dev.CreateSamplerState(&D3D11_SAMPLER_DESC { Filter: D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT, AddressU: D3D11_TEXTURE_ADDRESS_CLAMP, AddressV: D3D11_TEXTURE_ADDRESS_CLAMP, AddressW: D3D11_TEXTURE_ADDRESS_CLAMP, ComparisonFunc: D3D11_COMPARISON_NEVER, ..Default::default() }, Some(&mut junto))?;
+        Ok(Self { dev: p.dev.cast()?, ctx: p.ctx.clone(), um_por_vez: p.ctx.cast()?, saida, vertice: vertice.ok_or(E_FAIL)?, luz: luz.ok_or(E_FAIL)?, cor: cor.ok_or(E_FAIL)?, contas: contas.ok_or(E_FAIL)?, junto: junto.ok_or(E_FAIL)?, alvos: Vec::new(), vistas: Vec::new() })
     }
 
     /// `util`: a parte da textura que tem imagem.
     unsafe fn passar(&mut self, de: &ID3D11Texture2D, util: (u32, u32), para: &ID3D11Texture2D, fatia: u32) -> Result<()> {
-        if self.feito.as_ref().is_none_or(|f| f.0 != util) {
-            let taxa = DXGI_RATIONAL { Numerator: TAXA as u32, Denominator: 1 };
-            let e = self.dev.CreateVideoProcessorEnumerator(&D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
-                InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, InputFrameRate: taxa, InputWidth: util.0, InputHeight: util.1,
-                OutputFrameRate: taxa, OutputWidth: self.saida.0, OutputHeight: self.saida.1, Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
-            })?;
-            let p = self.dev.CreateVideoProcessor(&e, 0)?;
-            // Nada de melhorar a imagem por conta própria: a gravação é o que estava na tela.
-            self.ctx.VideoProcessorSetStreamAutoProcessingMode(&p, 0, false);
-            self.ctx.VideoProcessorSetStreamFrameFormat(&p, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
-            self.ctx.VideoProcessorSetStreamColorSpace1(&p, 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
-            self.ctx.VideoProcessorSetOutputColorSpace1(&p, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
-            let origem = RECT { left: 0, top: 0, right: util.0 as i32, bottom: util.1 as i32 };
-            // Um ponto a menos num lado ímpar é cortado, e não espremido.
-            let destino = caber(util, self.saida);
-            let origem = if destino.1 { RECT { right: self.saida.0 as i32, bottom: self.saida.1 as i32, ..origem } } else { origem };
-            self.ctx.VideoProcessorSetStreamSourceRect(&p, 0, true, Some(&origem));
-            self.ctx.VideoProcessorSetStreamDestRect(&p, 0, true, Some(&destino.0));
-            self.feito = Some((util, e, p));
+        let achado = self.alvos.iter().position(|a| a.0 == *para && a.1 == fatia);
+        let alvo = |f| -> Result<Option<ID3D11RenderTargetView>> {
+            let mut v = None;
+            self.dev.CreateRenderTargetView(para, Some(&D3D11_RENDER_TARGET_VIEW_DESC { Format: f, ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2DARRAY, Anonymous: D3D11_RENDER_TARGET_VIEW_DESC_0 { Texture2DArray: D3D11_TEX2D_ARRAY_RTV { MipSlice: 0, FirstArraySlice: fatia, ArraySize: 1 } } }), Some(&mut v))?;
+            Ok(v)
+        };
+        let achado = match achado {
+            Some(i) => i,
+            None => {
+                let novo = (para.clone(), fatia, alvo(DXGI_FORMAT_R8_UNORM)?, alvo(DXGI_FORMAT_R8G8_UNORM)?);
+                self.alvos.push(novo);
+                self.alvos.len() - 1
+            }
+        };
+        let (_, _, y, uv) = &self.alvos[achado];
+        let mut d = D3D11_TEXTURE2D_DESC::default();
+        de.GetDesc(&mut d);
+        let vista = match self.vistas.iter().find(|v| v.0 == *de) {
+            Some(v) => v.1.clone(),
+            None => {
+                let mut v = None;
+                self.dev.CreateShaderResourceView(de, None, Some(&mut v))?;
+                // A janela mudou de tamanho: as texturas de antes já não voltam, e não ficam ocupando a placa.
+                if self.vistas.len() >= 4 || self.vistas.first().is_some_and(|a| a.2 != (d.Width, d.Height)) { self.vistas.clear(); }
+                self.vistas.push((de.clone(), v.clone(), (d.Width, d.Height)));
+                v
+            }
+        };
+        // Um ponto a menos num lado ímpar é cortado, e não espremido.
+        let (r, exato) = caber(util, self.saida);
+        let (w, h) = ((r.right - r.left) as f32, (r.bottom - r.top) as f32);
+        let (tw, th) = (d.Width as f32, d.Height as f32);
+        let passo = if exato { [1.0 / tw, 1.0 / th] } else { [util.0 as f32 / w / tw, util.1 as f32 / h / th] };
+        // A posição no vídeo vira posição na textura; a leitura não sai da parte que tem imagem.
+        let contas = [-(r.left as f32) * passo[0], -(r.top as f32) * passo[1], passo[0], passo[1], (util.0 as f32 - 0.5) / tw, (util.1 as f32 - 0.5) / th, 0.5 / tw, 0.5 / th];
+        // O codificador usa a mesma placa noutra thread: ninguém entra no meio destes ajustes.
+        self.um_por_vez.Enter();
+        let c = &self.ctx;
+        c.ClearState();
+        c.UpdateSubresource(&self.contas, 0, None, contas.as_ptr().cast(), 0, 0);
+        c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        c.VSSetShader(&self.vertice, None);
+        c.PSSetShaderResources(0, Some(&[vista]));
+        c.PSSetSamplers(0, Some(&[Some(self.junto.clone())]));
+        c.PSSetConstantBuffers(0, Some(&[Some(self.contas.clone())]));
+        // As duas partes antes de desenhar qualquer uma: moram na mesma textura.
+        for (a, preto) in [(y, 16.0 / 255.0), (uv, 128.0 / 255.0)] {
+            if let Some(a) = a.as_ref().filter(|_| !exato) { c.ClearRenderTargetView(a, &[preto; 4]); }
         }
-        let Some((_, e, p)) = &self.feito else { return Err(E_FAIL.into()) };
-        let (mut entra, mut sai) = (None, None);
-        self.dev.CreateVideoProcessorInputView(de, e, &D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC { FourCC: 0, ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D, Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 } } }, Some(&mut entra))?;
-        self.dev.CreateVideoProcessorOutputView(para, e, &D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC { ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2DARRAY, Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 { Texture2DArray: D3D11_TEX2D_ARRAY_VPOV { MipSlice: 0, FirstArraySlice: fatia, ArraySize: 1 } } }, Some(&mut sai))?;
-        let mut s = [D3D11_VIDEO_PROCESSOR_STREAM { Enable: true.into(), pInputSurface: std::mem::ManuallyDrop::new(entra), ..Default::default() }];
-        let r = self.ctx.VideoProcessorBlt(p, sai.as_ref(), 0, &s);
-        std::mem::ManuallyDrop::drop(&mut s[0].pInputSurface);
-        r
+        for (alvo, tinta, meio) in [(y, &self.luz, 1.0), (uv, &self.cor, 0.5)] {
+            c.OMSetRenderTargets(Some(&[alvo.clone()]), None);
+            c.RSSetViewports(Some(&[D3D11_VIEWPORT { TopLeftX: r.left as f32 * meio, TopLeftY: r.top as f32 * meio, Width: w * meio, Height: h * meio, MinDepth: 0.0, MaxDepth: 1.0 }]));
+            c.PSSetShader(tinta, None);
+            c.Draw(3, 0);
+        }
+        c.ClearState();
+        // Sem isto a textura da captura ficaria presa até o próximo quadro.
+        c.Flush();
+        self.um_por_vez.Leave();
+        Ok(())
     }
 }
 
@@ -226,6 +303,7 @@ pub struct Codificador {
     pub hevc: bool,
     pub tamanho: (u32, u32),
     entrou: AtomicU32,
+    saiu: AtomicU32,
     perdeu: AtomicU32,
 }
 unsafe impl Send for Codificador {}
@@ -253,7 +331,6 @@ impl Codificador {
             por(&CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_Quality.0 as u32);
             por(&CODECAPI_AVEncCommonQuality, qualidade);
             por(&CODECAPI_AVEncMPVGOPSize, 250);
-            if let Some(v) = std::env::var("GRAV_QVS").ok().and_then(|v| v.parse().ok()) { por(&CODECAPI_AVEncCommonQualityVsSpeed, v); }
         }
         mft.SetOutputType(0, &sai, 0)?;
         let entra = tipo_de_video(&MFVideoFormat_NV12, w, h)?;
@@ -270,7 +347,7 @@ impl Codificador {
         amostras.InitializeSampleAllocatorEx(1, 24, &a, &entra)?;
         mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
         mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
-        Ok(Self { mft: Livre(mft), fila: Default::default(), conversor: Mutex::new(Conversor::novo(p, (w, h))?), amostras, hevc, tamanho: (w, h), entrou: AtomicU32::new(0), perdeu: AtomicU32::new(0) })
+        Ok(Self { mft: Livre(mft), fila: Default::default(), conversor: Mutex::new(Conversor::novo(p, (w, h))?), amostras, hevc, tamanho: (w, h), entrou: AtomicU32::new(0), saiu: AtomicU32::new(0), perdeu: AtomicU32::new(0) })
     }
 
     fn fila(&self) -> std::sync::MutexGuard<'_, Fila> { self.fila.lock().unwrap_or_else(|e| e.into_inner()) }
@@ -367,10 +444,16 @@ impl Codificador {
                     if self.hevc { mkv::hvcc(&cab) } else { mkv::avcc(&cab) }
                 };
                 tem_cabecalho |= cabecalho.is_some();
+                self.saiu.fetch_add(1, Ordering::Relaxed);
                 if dados.is_empty() { continue; }
                 if tx.send(Peca::Video { t, chave, dados, cabecalho }).is_err() { return Ok(()); }
             }
         }
+    }
+
+    fn situacao(&self) -> String {
+        let f = self.fila();
+        format!("entraram {}, saíram {}, esperando {}, ele aceita {}", self.entrou.load(Ordering::Relaxed), self.saiu.load(Ordering::Relaxed), f.espera.len(), f.aceita)
     }
 
     pub fn conta(&self) -> Conta {
@@ -643,6 +726,8 @@ pub fn gravar(cena: &mut dyn Cena, pid: Option<u32>, arquivo: &Path, qualidade: 
         let (mut v_ate, mut a_ate) = (-1i64, -1i64);
         let (mut captura, mut parou, mut erro, mut acabou) = (Some(captura), None, None, false);
         let nasceu = Instant::now();
+        // Quantos já tinham saído do codificador, e quando saiu o último.
+        let mut andou = (0, Instant::now());
         while !acabou {
             match rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(Peca::Video { t, chave, dados, cabecalho }) => {
@@ -662,6 +747,10 @@ pub fn gravar(cena: &mut dyn Cena, pid: Option<u32>, arquivo: &Path, qualidade: 
             }
             let zero = inicio.load(Ordering::Acquire);
             if zero == 0 && nasceu.elapsed() > Duration::from_secs(8) { erro.get_or_insert("a janela não deu nenhum quadro".into()); }
+            // A fila cheia e nada saindo: ele travou. Melhor saber agora do que no fim da partida.
+            let saiu = cod.saiu.load(Ordering::Relaxed);
+            if saiu != andou.0 || cod.fila().espera.len() < ESPERA { andou = (saiu, Instant::now()); }
+            if captura.is_some() && andou.1.elapsed() > Duration::from_secs(2) { erro.get_or_insert(format!("o codificador da placa travou ({})", cod.situacao())); }
             if captura.is_some() && (parar.load(Ordering::Acquire) || fechou.load(Ordering::Acquire) || erro.is_some()) {
                 captura = None;
                 calar.store(true, Ordering::Release);
@@ -669,7 +758,7 @@ pub fn gravar(cena: &mut dyn Cena, pid: Option<u32>, arquivo: &Path, qualidade: 
                 if let Err(e) = cod.acabou() { erro.get_or_insert(format!("o fim do vídeo não veio: {e}")); }
             }
             // O codificador que não responde não segura o arquivo: o que já veio fica.
-            if parou.is_some_and(|p| p.1.elapsed() > Duration::from_secs(4)) { erro.get_or_insert("o codificador da placa não respondeu".into()); break; }
+            if parou.is_some_and(|p| p.1.elapsed() > Duration::from_secs(4)) { erro.get_or_insert(format!("o codificador da placa não respondeu ({})", cod.situacao())); break; }
             if let Some(m) = &mut saida {
                 let velho = agora() - zero - FOLGA;
                 let ate = if audio.is_empty() && cabecalho_do_som.is_empty() { i64::MAX } else { v_ate.max(velho).min(a_ate.max(velho)) };
