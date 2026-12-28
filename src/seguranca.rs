@@ -127,19 +127,33 @@ fn powershell() -> PathBuf {
 
 /// O VBS rodando, pelo WMI do Device Guard (2 = rodando).
 fn vbs() -> Option<bool> {
-    use std::os::windows::process::CommandExt;
-    let saida = std::process::Command::new(powershell())
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "(Get-CimInstance -Namespace root\\Microsoft\\Windows\\DeviceGuard -ClassName Win32_DeviceGuard).VirtualizationBasedSecurityStatus",
-        ])
-        .creation_flags(0x0800_0000)
-        .output()
-        .ok()?;
-    let n: u32 = String::from_utf8_lossy(&saida.stdout).trim().parse().ok()?;
-    Some(n == 2)
+    estado_do_vbs().map(|n| n == 2).map_err(|e| eprintln!("vbs: {e}")).ok()
+}
+
+/// 0: desligado. 1: ligado e sem rodar. 2: rodando. O WMI é um serviço do Windows, e a pergunta vai
+/// direto a ele: o PowerShell era um programa inteiro aberto só para repassá-la.
+fn estado_do_vbs() -> windows::core::Result<i32> {
+    use windows::core::{w, BSTR, PCWSTR, VARIANT};
+    use windows::Win32::System::{Com::*, Rpc::{RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE}, Wmi::*};
+    /// O prazo de resposta: a primeira pergunta depois de ligar o PC ainda sobe o serviço.
+    const PRAZO_MS: i32 = 30_000;
+    crate::agendador::mta();
+    unsafe {
+        // O provedor do Device Guard responde como a pessoa que pergunta, e não como o serviço.
+        let como_eu = |p: &windows::core::IUnknown| CoSetProxyBlanket(p, RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, PCWSTR::null(), RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, None, EOAC_NONE);
+        let localizador: IWbemLocator = CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)?;
+        let vazio = BSTR::new();
+        let servico = localizador.ConnectServer(&BSTR::from("ROOT\\Microsoft\\Windows\\DeviceGuard"), &vazio, &vazio, &vazio, WBEM_FLAG_CONNECT_USE_MAX_WAIT.0, &vazio, None)?;
+        como_eu(&servico.clone().into())?;
+        let achados = servico.ExecQuery(&BSTR::from("WQL"), &BSTR::from("SELECT VirtualizationBasedSecurityStatus FROM Win32_DeviceGuard"), WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, None)?;
+        como_eu(&achados.clone().into())?;
+        let (mut item, mut quantos) = ([None], 0);
+        achados.Next(PRAZO_MS, &mut item, &mut quantos).ok()?;
+        let Some(item) = item[0].take() else { return Err(windows::Win32::Foundation::E_FAIL.into()) };
+        let mut valor = VARIANT::default();
+        item.Get(w!("VirtualizationBasedSecurityStatus"), 0, &mut valor, None, None)?;
+        i32::try_from(&valor)
+    }
 }
 
 pub fn ler() -> Estado {
@@ -352,6 +366,31 @@ mod tests {
         assert!(e.lido);
         // Em qualquer Windows moderno a integridade de código responde.
         assert!(e.assinatura.is_some());
+    }
+
+    /// A mesma resposta do PowerShell, e quanto cada um leva.
+    #[test]
+    #[ignore = "mede: abre o PowerShell dez vezes"]
+    fn o_vbs_direto_responde_como_o_powershell() {
+        use std::os::windows::process::CommandExt;
+        use std::time::Instant;
+        let antigo = || {
+            let s = std::process::Command::new(powershell()).args(["-NoProfile", "-NonInteractive", "-Command",
+                "(Get-CimInstance -Namespace root\\Microsoft\\Windows\\DeviceGuard -ClassName Win32_DeviceGuard).VirtualizationBasedSecurityStatus"])
+                .creation_flags(0x0800_0000).output().unwrap();
+            String::from_utf8_lossy(&s.stdout).trim().parse::<i32>().unwrap()
+        };
+        let mut tempos = [Vec::new(), Vec::new()];
+        for _ in 0..10 {
+            let t = Instant::now(); let a = antigo(); tempos[0].push(t.elapsed().as_secs_f64() * 1e3);
+            let t = Instant::now(); let b = estado_do_vbs().unwrap(); tempos[1].push(t.elapsed().as_secs_f64() * 1e3);
+            assert_eq!(a, b);
+        }
+        for (n, v) in ["PowerShell", "direto"].into_iter().zip(&mut tempos) {
+            println!("{n}: primeira {:.1} ms", v[0]);
+            v.sort_by(f64::total_cmp);
+            println!("{n}: mediana {:.1} ms, pior {:.1} ms ({} rodadas)", v[v.len() / 2], v[v.len() - 1], v.len());
+        }
     }
 
     #[test]
