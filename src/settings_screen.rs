@@ -397,6 +397,12 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
             icon::REFRESH,
             End::Arrow,
         ),
+        (Section::Aplicativos, 9) => (
+            "Modo jogo (experimental)",
+            "Com um jogo aberto, programas parados no fundo gastam menos processador. Fechou o jogo, voltam ao que eram.",
+            icon::SPEED,
+            End::Toggle(ui.modo_jogo),
+        ),
         (Section::Aplicativos, _) => (
             "Assistente automático",
             "Ativar a navegação por controle ao abrir um launcher.",

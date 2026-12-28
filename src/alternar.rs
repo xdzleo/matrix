@@ -89,6 +89,15 @@ pub unsafe fn listar_as_duas() -> Vec<(Janela, bool)> {
     varrer(|h| !fora_da_barra(h) && !atravessa(h))
 }
 
+/// As janelas de cada processo, com o título: as mesmas da troca de aplicativo.
+pub unsafe fn janelas_por_processo() -> std::collections::HashMap<u32, Vec<(usize, String)>> {
+    let mut v = std::collections::HashMap::<u32, Vec<(usize, String)>>::new();
+    for (j, _) in varrer(|_| false) {
+        v.entry(dono_de_verdade(HWND(j.hwnd as *mut _))).or_default().push((j.hwnd, j.titulo));
+    }
+    v
+}
+
 unsafe fn varrer(na_barra: impl Fn(HWND) -> bool) -> Vec<(Janela, bool)> {
     let mut todas: Vec<HWND> = Vec::with_capacity(1024);
     unsafe extern "system" fn junta(hwnd: HWND, l: LPARAM) -> BOOL {
@@ -257,7 +266,7 @@ unsafe fn titulo_de(hwnd: HWND) -> String {
 
 /// O processo de quem é a janela. Os apps da Loja moram dentro de uma moldura do
 /// ApplicationFrameHost: o ícone certo é o do app, que é a janela filha de outro processo.
-unsafe fn dono_de_verdade(hwnd: HWND) -> u32 {
+pub(crate) unsafe fn dono_de_verdade(hwnd: HWND) -> u32 {
     let mut pid = 0u32;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
     if !programa(hwnd, pid).ends_with("applicationframehost.exe") {
@@ -519,7 +528,7 @@ pub fn forcar(alvo: usize) {
     });
 }
 
-fn pode_forcar(nome: &str) -> bool {
+pub(crate) fn pode_forcar(nome: &str) -> bool {
     let n = nome.to_ascii_lowercase();
     !n.is_empty() && !matches!(n.as_str(), "explorer.exe" | "applicationframehost.exe" | "consent.exe") && !crate::processos::protegido(&n)
 }

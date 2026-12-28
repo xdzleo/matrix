@@ -83,6 +83,8 @@ pub struct Item {
     pub iniciar: bool,
     /// O das telas: o sinal também é pintado aqui.
     pub telas: bool,
+    /// O do gerenciador de tarefas, igual.
+    pub tarefas: bool,
     /// Um jogo: fica na ilha ao lado. Todos vêm antes dos apps.
     pub jogo: bool,
     /// No quick resume.
@@ -431,9 +433,16 @@ fn marca_do_windows(p: &Painter, a: Rect) {
 
 /// O sinal de tela do Windows (`TVMonitor`), já no maior tamanho que ele chega a ter.
 fn sinal_da_tela(lado: i32, cor: Color) -> Option<Rc<Bitmap>> {
+    sinal_solto("\u{E7F4}", lado, cor)
+}
+
+/// O pulso (`Diagnostic`), do gerenciador de tarefas.
+const PULSO: &str = "\u{E9D9}";
+
+fn sinal_solto(sinal: &str, lado: i32, cor: Color) -> Option<Rc<Bitmap>> {
     unsafe {
         let f = fonte_de_sinais(lado * 3 / 4);
-        let b = escrever(f, "\u{E7F4}", lado, lado, cor, true);
+        let b = escrever(f, sinal, lado, lado, cor, true);
         let _ = DeleteObject(f);
         b
     }
@@ -919,12 +928,14 @@ impl Vidro {
                 let img = do_icone(item.icone);
                 let letra = if item.telas {
                     sinal_da_tela((i * CRESCE).ceil() as i32, cena.cores.texto)
+                } else if item.tarefas {
+                    sinal_solto(PULSO, (i * CRESCE).ceil() as i32, cena.cores.texto)
                 } else if img.is_none() && !item.iniciar { escrever(self.fontes.normal, &item.inicial, i as i32, i as i32, cena.cores.texto, true) } else { None };
                 // Mais pontos do que se vê parado: ele cresce debaixo do cursor.
-                v.foto.paint(i, i, if img.is_some() || item.iniciar || item.telas { CRESCE } else { 1. }, |p: &mut Painter| match &img {
+                v.foto.paint(i, i, if img.is_some() || item.iniciar || item.telas || item.tarefas { CRESCE } else { 1. }, |p: &mut Painter| match &img {
                     Some(b) => p.image_fit(b, p.area(), 1.),
                     None if item.iniciar => marca_do_windows(p, p.area()),
-                    None if item.telas => letra.iter().for_each(|l| p.image_fit(l, p.area(), 1.)),
+                    None if item.telas || item.tarefas => letra.iter().for_each(|l| p.image_fit(l, p.area(), 1.)),
                     None => {
                         p.fill(p.area(), i / 4., Color::WHITE.alpha(0.16));
                         if let Some(l) = &letra {
