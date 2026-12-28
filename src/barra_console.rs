@@ -1096,7 +1096,7 @@ pub fn atualizar(console: HMONITOR, passiva: bool, outras: bool) {
                     continue;
                 }
                 let mut mudou = outro_perfil && b.principal || era_principal != b.principal || eram_varias != b.varias_telas;
-                if !focada && !e_barra(frente.0 as usize) && !crate::iniciar::e_ele(frente.0 as usize) && !crate::telas_painel::e_ele(frente.0 as usize) && b.frente != frente.0 as usize {
+                if !focada && !e_barra(frente.0 as usize) && !crate::iniciar::e_ele(frente.0 as usize) && !crate::telas_painel::e_ele(frente.0 as usize) && !crate::arranjo_completar::e_ela(frente.0 as usize) && b.frente != frente.0 as usize {
                     b.frente = frente.0 as usize;
                     mudou = true;
                 }

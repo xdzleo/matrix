@@ -1,7 +1,7 @@
 //! O RESTO DO ARRANJO: soltou uma janela num pedaço da paleta, e os pedaços que sobraram perguntam quem
 //! vai para eles, um de cada vez, com as outras janelas abertas em miniatura ao vivo.
 //!
-//! NÃO PRENDE NINGUÉM: Esc, um clique no vazio ou qualquer outra janela na frente encerra, e o que já foi
+//! NÃO PRENDE NINGUÉM: Esc, o B, um clique no vazio ou qualquer outra janela na frente encerra, e o que já foi
 //! arrumado fica. Pedaço que já tem uma janela encaixada à vista não pergunta. Sem outra janela para
 //! oferecer, nada aparece.
 //!
@@ -16,6 +16,7 @@ use crate::smooth::vidro::{Backdrop, Glass, GlassStyle, Palette, Shape};
 use crate::smooth::{rect, Rect};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -60,6 +61,9 @@ struct Escolha {
     teve_a_frente: bool,
 }
 
+/// A janela da pergunta, para as outras threads (0 fechada).
+static NA_TELA: AtomicUsize = AtomicUsize::new(0);
+
 thread_local! {
     static ESCOLHA: RefCell<Option<Escolha>> = const { RefCell::new(None) };
     static CLASSE: Cell<bool> = const { Cell::new(false) };
@@ -71,6 +75,11 @@ fn com<T>(f: impl FnOnce(&mut Escolha) -> T) -> Option<T> {
 
 pub fn aberta() -> bool {
     ESCOLHA.with(|p| p.try_borrow().map_or(true, |p| p.is_some()))
+}
+
+/// Esta janela é a da pergunta? De qualquer thread.
+pub fn e_ela(h: usize) -> bool {
+    h != 0 && NA_TELA.load(Ordering::Acquire) == h
 }
 
 /// A janela `posta` foi para a `zona` deste arranjo: pergunta pelos outros pedaços.
@@ -93,6 +102,7 @@ pub unsafe fn oferecer(tela: &crate::encaixe::Tela, k: f32, a: Arranjo, zona: us
         Ok(e) => {
             let h = e.hwnd;
             ESCOLHA.with(|c| *c.borrow_mut() = Some(e));
+            NA_TELA.store(h.0 as usize, Ordering::Release);
             perguntar();
             // Fora do empréstimo: o Windows responde a este chamando a janela.
             pedir_a_frente(h);
@@ -142,6 +152,7 @@ pub fn fechar() {
     // A janela sai fora do empréstimo: o Windows a chama ao destruí-la.
     if let Some(e) = ESCOLHA.with(|p| p.try_borrow_mut().ok().and_then(|mut p| p.take())) {
         let h = e.hwnd;
+        NA_TELA.store(0, Ordering::Release);
         let mut e = e;
         e.minis.show(&[], 0.);
         unsafe { e.fontes.soltar() };
@@ -365,6 +376,11 @@ unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
             }
             return LRESULT(0);
         }
+        // O B do controle, no modo mouse: desiste.
+        WM_RBUTTONUP => {
+            fechar();
+            return LRESULT(0);
+        }
         WM_KEYDOWN => {
             let t = VIRTUAL_KEY(wp.0 as u16);
             match t {
@@ -464,6 +480,8 @@ mod tests {
             let z = arranjo::zonas(t.livre, Arranjo::UmaEDuas);
             println!("abriu em {:.1} ms", abrir(&t, Arranjo::UmaEDuas, 0, f[0].1));
             assert!(aberta());
+            let dela = com(|e| e.hwnd.0 as usize).unwrap();
+            assert!(std::thread::spawn(move || e_ela(dela)).join().unwrap(), "o mouse do controle precisa saber dela");
             assert_eq!(visto(com(|e| e.hwnd).unwrap()), z[1], "a pergunta fica no pedaço dela");
             girar(400);
             // A segunda, com um clique.
@@ -480,6 +498,7 @@ mod tests {
             com(|e| e.focar(Some(i)));
             SendMessageW(h, WM_KEYDOWN, WPARAM(VK_RETURN.0 as usize), LPARAM(0));
             println!("a terceira no lugar em {:.1} ms", chegou(f[2].1, z[2]));
+            assert!(!e_ela(dela));
             assert!(!aberta() && !IsWindow(h).as_bool(), "acabou, e a janela da pergunta sai");
             assert_eq!(visto(f[0].1), z[0], "a primeira não se mexeu");
 

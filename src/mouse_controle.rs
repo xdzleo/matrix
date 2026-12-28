@@ -722,6 +722,10 @@ unsafe fn pode_agir_porque() -> (Option<bool>, &'static str) {
     if crate::iniciar::e_ele(frente.0 as usize) {
         return if crate::iniciar::digitando() { (Some(false), "") } else { (None, "menu Iniciar na frente") };
     }
+    // A pergunta dos pedaços vazios vem de um arrasto: quem arrastou com o cursor escolhe com ele.
+    if crate::arranjo_completar::e_ela(frente.0 as usize) {
+        return (Some(false), "");
+    }
     if crate::telas_painel::e_ele(frente.0 as usize) {
         return (None, "painel das telas na frente");
     }
