@@ -81,6 +81,8 @@ pub struct Item {
     pub tela: u8,
     /// O botão Iniciar do Windows: a marca é pintada aqui.
     pub iniciar: bool,
+    /// O das telas: o sinal também é pintado aqui.
+    pub telas: bool,
     /// Um jogo: fica na ilha ao lado. Todos vêm antes dos apps.
     pub jogo: bool,
     /// No quick resume.
@@ -424,6 +426,16 @@ fn marca_do_windows(p: &Painter, a: Rect) {
     let l = (lado - vao) / 2.;
     for (x, y, cor) in [(0., 0., 0x74d7ff), (1., 0., 0x47bdfb), (0., 1., 0x35aef5), (1., 1., 0x1791e8)] {
         p.fill(rect(a.x + x * (l + vao), a.y + y * (l + vao), l, l), raio, rgb(cor));
+    }
+}
+
+/// O sinal de tela do Windows (`TVMonitor`), já no maior tamanho que ele chega a ter.
+fn sinal_da_tela(lado: i32, cor: Color) -> Option<Rc<Bitmap>> {
+    unsafe {
+        let f = fonte_de_sinais(lado * 3 / 4);
+        let b = escrever(f, "\u{E7F4}", lado, lado, cor, true);
+        let _ = DeleteObject(f);
+        b
     }
 }
 
@@ -905,11 +917,14 @@ impl Vidro {
             };
             if nasceu || v.item.icone != item.icone || v.foto.stale() || v.fora.Size()?.X != i {
                 let img = do_icone(item.icone);
-                let letra = if img.is_none() && !item.iniciar { escrever(self.fontes.normal, &item.inicial, i as i32, i as i32, cena.cores.texto, true) } else { None };
+                let letra = if item.telas {
+                    sinal_da_tela((i * CRESCE).ceil() as i32, cena.cores.texto)
+                } else if img.is_none() && !item.iniciar { escrever(self.fontes.normal, &item.inicial, i as i32, i as i32, cena.cores.texto, true) } else { None };
                 // Mais pontos do que se vê parado: ele cresce debaixo do cursor.
-                v.foto.paint(i, i, if img.is_some() || item.iniciar { CRESCE } else { 1. }, |p: &mut Painter| match &img {
+                v.foto.paint(i, i, if img.is_some() || item.iniciar || item.telas { CRESCE } else { 1. }, |p: &mut Painter| match &img {
                     Some(b) => p.image_fit(b, p.area(), 1.),
                     None if item.iniciar => marca_do_windows(p, p.area()),
+                    None if item.telas => letra.iter().for_each(|l| p.image_fit(l, p.area(), 1.)),
                     None => {
                         p.fill(p.area(), i / 4., Color::WHITE.alpha(0.16));
                         if let Some(l) = &letra {

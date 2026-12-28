@@ -117,6 +117,11 @@ unsafe fn varrer(na_barra: impl Fn(HWND) -> bool) -> Vec<(Janela, bool)> {
     lista
 }
 
+/// É uma janela de programa, das que entram no Alt+Tab, e não é nossa.
+pub(crate) unsafe fn e_de_app(hwnd: HWND) -> bool {
+    na_troca(hwnd, std::process::id())
+}
+
 /// A regra do Alt+Tab: visível, não escondida pelo Windows (outra área de trabalho, app
 /// suspenso), sem dono ou marcada como janela de app, e não janela de ferramenta.
 unsafe fn na_troca(hwnd: HWND, nosso: u32) -> bool {

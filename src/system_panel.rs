@@ -142,6 +142,8 @@ pub enum Command {
     Apagar(Box<crate::jogos_no_disco::Jogo>),
     Connect(crate::system_network::Network, zeroize::Zeroizing<String>),
     Display(crate::display_mode::Mode),
+    /// Em qual tela (`\\\\.\\DISPLAY2`), e o modo.
+    DisplayEm(String, crate::display_mode::Mode),
     /// Um download terminou com uma ROM nesta pasta: o emulador dela é instalado e
     /// configurado, se ainda não há um, e os Clássicos são procurados de novo.
     ClassicoPronto(std::path::PathBuf),
@@ -162,6 +164,8 @@ pub enum Event {
     Snapshot(Snapshot),
     Message(Page, String),
     DisplayFinished(bool, String),
+    /// O mesmo, pedido pelo painel das telas da barra: em qualquer tela, e o Matrix fica onde está.
+    TelaTrocada(bool, String),
 }
 pub struct Service {
     tx: mpsc::SyncSender<Command>,
@@ -348,55 +352,12 @@ impl Service {
                         Event::DisplayFinished(false, "Teste: modo de tela preservado".into())
                     }
                     Command::Display(mode) => {
-                        let previous = crate::display_mode::current();
-                        // O supervisor é outro processo: a tela do console vai junto, senão a
-                        // troca caía na principal do Windows (e a lista era da do console).
-                        let tela = crate::display_mode::device_name();
-                        let result = std::env::current_exe()
-                            .and_then(|_p| {
-                                std::process::Command::new(crate::update_store::helper())
-                                    .args([
-                                        "--display-preview",
-                                        &mode.width.to_string(),
-                                        &mode.height.to_string(),
-                                        &mode.hz.to_string(),
-                                    ])
-                                    .args((!tela.is_empty()).then_some(tela))
-                                    .creation_flags(0x08000000)
-                                    .spawn()
-                            })
-                            .and_then(|mut child| {
-                                let deadline =
-                                    std::time::Instant::now() + std::time::Duration::from_secs(23);
-                                loop {
-                                    if let Some(status) = child.try_wait()? {
-                                        break Ok(status);
-                                    }
-                                    if std::time::Instant::now() >= deadline {
-                                        let _ = child.kill();
-                                        break child.wait();
-                                    }
-                                    std::thread::sleep(std::time::Duration::from_millis(50));
-                                }
-                            });
-                        let kept = matches!(result,Ok(s) if s.code()==Some(0));
-                        if !kept {
-                            crate::display_mode::recover();
-                            if let Ok(previous) = previous {
-                                let _ = crate::display_mode::apply(
-                                    previous,
-                                    windows::Win32::Graphics::Gdi::CDS_TYPE(0),
-                                );
-                            }
-                        }
-                        Event::DisplayFinished(
-                            kept,
-                            if kept {
-                                "Modo de tela salvo".into()
-                            } else {
-                                "Modo anterior restaurado".into()
-                            },
-                        )
+                        let kept = trocar_modo(&crate::display_mode::device_name(), mode);
+                        Event::DisplayFinished(kept, recado_do_modo(kept).into())
+                    }
+                    Command::DisplayEm(tela, mode) => {
+                        let kept = trocar_modo(&tela, mode);
+                        Event::TelaTrocada(kept, recado_do_modo(kept).into())
                     }
                 };
                 if events.send(event).is_err() {
@@ -830,4 +791,42 @@ pub fn discos_fixos() -> (u64, u64) {
         }
     }
     soma
+}
+
+fn recado_do_modo(ficou: bool) -> &'static str {
+    if ficou { "Modo de tela salvo" } else { "Modo anterior restaurado" }
+}
+
+/// Troca o modo de uma tela com a pergunta de 15 segundos. Quem pergunta é o supervisor, outro processo: a
+/// tela vai junto, senão a troca cairia na principal. `true`: a pessoa ficou com o novo.
+fn trocar_modo(tela: &str, mode: crate::display_mode::Mode) -> bool {
+    let previous = crate::display_mode::em(tela);
+    let result = std::process::Command::new(crate::update_store::helper())
+        .args(["--display-preview", &mode.width.to_string(), &mode.height.to_string(), &mode.hz.to_string()])
+        .args((!tela.is_empty()).then_some(tela))
+        .creation_flags(0x08000000)
+        .spawn()
+        .and_then(|mut child| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(23);
+            loop {
+                if let Some(status) = child.try_wait()? {
+                    break Ok(status);
+                }
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    break child.wait();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        });
+    let kept = matches!(result, Ok(s) if s.code() == Some(0));
+    if !kept {
+        crate::display_mode::recover();
+        if let Ok(previous) = previous {
+            if crate::display_mode::em(tela) != Ok(previous) {
+                let _ = crate::display_mode::apply_em(tela, previous);
+            }
+        }
+    }
+    kept
 }

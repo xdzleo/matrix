@@ -79,6 +79,19 @@ pub fn rect() -> Option<RECT> {
 pub fn current() -> Result<Mode, String> {
     current_on(&device())
 }
+fn larga(gdi: &str) -> Vec<u16> {
+    if gdi.is_empty() { Vec::new() } else { gdi.encode_utf16().chain(std::iter::once(0)).collect() }
+}
+/// O modo de agora de uma tela qualquer; vazio é a principal.
+#[allow(dead_code)]
+pub fn em(gdi: &str) -> Result<Mode, String> {
+    current_on(&larga(gdi))
+}
+/// Aplica nela, sem gravar: o que o Windows guarda dela continua como estava.
+#[allow(dead_code)]
+pub fn apply_em(gdi: &str, value: Mode) -> Result<(), String> {
+    apply_on(&larga(gdi), value, CDS_TYPE(0))
+}
 /// O modo da tela principal do Windows, qualquer que seja a do console.
 pub fn principal() -> Result<Mode, String> {
     current_on(&[])

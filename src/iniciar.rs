@@ -451,7 +451,7 @@ unsafe fn criar() -> Option<(HWND, HWND)> {
     Some((h, vitrine))
 }
 
-unsafe fn enfeitar(h: HWND) {
+pub(crate) unsafe fn enfeitar(h: HWND) {
     // Cobre muito da tela, mas não é um programa em tela cheia: sem esta marca o Windows pode calar
     // as notificações.
     let _ = SetPropW(h, w!("NonRudeHWND"), HANDLE(1 as _));

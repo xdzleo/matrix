@@ -657,6 +657,18 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
                 ),
             }
         }
+        (Section::Tela, i) if i > screen_choices(ui).len() + 5 => (
+            "App abre na tela em que você está",
+            "Com duas telas ou mais, o programa que você abre aparece onde está o cursor, e não onde ficou da última vez.",
+            icon::MONITOR,
+            End::Toggle(ui.nascer_aqui),
+        ),
+        (Section::Tela, i) if i > screen_choices(ui).len() + 4 => (
+            "Arranjos ao arrastar janelas",
+            "Leve a janela para o alto da tela e solte num dos pedaços: metades, terços, quartos. Esticar uma acerta as vizinhas.",
+            icon::MONITOR,
+            End::Toggle(ui.arranjos),
+        ),
         (Section::Tela, i) if i > screen_choices(ui).len() + 3 => (
             "Controle total das janelas",
             "Com o controle em uso, app novo abre maximizado na sua tela. Na barra, o segundo X força o app a fechar.",
@@ -860,7 +872,7 @@ pub fn action_count(section: Section, ui: &UiState) -> usize {
     match section {
         Section::Fontes => FONTES_ACTIONS + ui.sources.len(),
         Section::Xbox => XBOX_ACTIONS + ui.loja_contas.len() + ui.xbox_contas.len(),
-        Section::Tela => screen_choices(ui).len() + 5,
+        Section::Tela => screen_choices(ui).len() + 7,
         Section::Bloqueio => ui.tranca.bloqueio.len(),
         Section::Energia => ui.tranca.energia.len(),
         Section::Controle => section.actions() + ui.aparelhos.len() + crate::baterias::sem_linha(&ui.aparelhos, &ui.baterias).count(),

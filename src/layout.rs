@@ -2052,6 +2052,9 @@ pub struct UiState {
     pub barras_todas: bool,
     /// O controle manda nas janelas (ver `encaixe::AGRESSIVO`).
     pub controle_total: bool,
+    /// A paleta de arranjos ao arrastar uma janela, e o app nascer na tela da pessoa (ver `arrasto`).
+    pub arranjos: bool,
+    pub nascer_aqui: bool,
     /// A zona morta do mouse do controle, em %.
     pub zona_morta: u8,
     /// A opacidade do teclado da área de trabalho, em %.
@@ -2283,6 +2286,8 @@ impl Default for UiState {
             esconder_barra: true,
             barras_todas: true,
             controle_total: true,
+            arranjos: true,
+            nascer_aqui: true,
             zona_morta: 0,
             teclado_opacidade: crate::teclado_flutuante::OPACIDADE_DE_FABRICA,
             games_background: false,

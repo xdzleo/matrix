@@ -329,6 +329,15 @@ fn set_primary(target: &Monitor, validate_only: bool) -> Result<(), String> {
         return Ok(());
     }
     let (dx, dy) = (target.rect.left, target.rect.top);
+    por_em(&|(x, y)| (x - dx, y - dy), validate_only).map_err(|e| match e {
+        Some(n) => format!("O Windows recusou tornar {} a tela principal (código {n})", target.name),
+        None => "Não foi possível ler o arranjo das telas".into(),
+    })
+}
+
+/// O arranjo de agora com o canto de cada tela trocado por `novo`, numa chamada só. `Err(None)`: não deu
+/// para ler; `Err(Some(n))`: o Windows recusou.
+fn por_em(novo: &dyn Fn((i32, i32)) -> (i32, i32), validate_only: bool) -> Result<(), Option<i32>> {
     unsafe {
         // A tela que liga entre o tamanho e a leitura (ver `display_config_names`): repete.
         let mut lido = None;
@@ -350,12 +359,11 @@ fn set_primary(target: &Monitor, validate_only: bool) -> Result<(), String> {
             }
             break;
         }
-        let Some((paths, mut modes)) = lido else { return Err("Não foi possível ler o arranjo das telas".into()) };
+        let Some((paths, mut modes)) = lido else { return Err(None) };
         for mode in modes.iter_mut() {
             if mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
-                let position = &mut mode.Anonymous.sourceMode.position;
-                position.x -= dx;
-                position.y -= dy;
+                let p = &mut mode.Anonymous.sourceMode.position;
+                (p.x, p.y) = novo((p.x, p.y));
             }
         }
         let flags = if validate_only {
@@ -363,12 +371,101 @@ fn set_primary(target: &Monitor, validate_only: bool) -> Result<(), String> {
         } else {
             SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_SAVE_TO_DATABASE | SDC_ALLOW_CHANGES
         };
-        let result = SetDisplayConfig(Some(&paths), Some(&modes), flags);
-        if result != 0 {
-            return Err(format!("O Windows recusou tornar {} a tela principal (código {result})", target.name));
+        match SetDisplayConfig(Some(&paths), Some(&modes), flags) {
+            0 => Ok(()),
+            n => Err(Some(n)),
         }
     }
-    Ok(())
+}
+
+/// De que lado das outras uma tela fica.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum Lado {
+    Esquerda,
+    Direita,
+    Cima,
+    Baixo,
+}
+
+#[allow(dead_code)]
+impl Lado {
+    pub const TODOS: [Lado; 4] = [Lado::Esquerda, Lado::Cima, Lado::Direita, Lado::Baixo];
+    pub fn nome(self) -> &'static str {
+        match self {
+            Lado::Esquerda => "À esquerda",
+            Lado::Direita => "À direita",
+            Lado::Cima => "Em cima",
+            Lado::Baixo => "Embaixo",
+        }
+    }
+}
+
+/// O lado em que a tela `i` está; `None` quando ela fica entre as outras (ou é a única).
+#[allow(dead_code)]
+pub fn lado_de(telas: &[RECT], i: usize) -> Option<Lado> {
+    let r = *telas.get(i)?;
+    let outras = || telas.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, r)| r);
+    if telas.len() < 2 {
+        None
+    } else if outras().all(|o| r.left >= o.right) {
+        Some(Lado::Direita)
+    } else if outras().all(|o| r.right <= o.left) {
+        Some(Lado::Esquerda)
+    } else if outras().all(|o| r.bottom <= o.top) {
+        Some(Lado::Cima)
+    } else if outras().all(|o| r.top >= o.bottom) {
+        Some(Lado::Baixo)
+    } else {
+        None
+    }
+}
+
+/// O arranjo com a tela `i` encostada neste lado das outras, alinhada com a que está na ponta: assim as duas
+/// se tocam por uma beira inteira, e o mouse passa. A do canto 0,0 (a principal) continua nele.
+#[allow(dead_code)]
+pub fn ao_lado(telas: &[RECT], i: usize, lado: Lado) -> Vec<RECT> {
+    let mut v = telas.to_vec();
+    let outras = telas.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, r)| *r);
+    let ponta = match lado {
+        Lado::Esquerda => outras.min_by_key(|r| (r.left, r.top)),
+        Lado::Direita => outras.min_by_key(|r| (-r.right, r.top)),
+        Lado::Cima => outras.min_by_key(|r| (r.top, r.left)),
+        Lado::Baixo => outras.min_by_key(|r| (-r.bottom, r.left)),
+    };
+    let (Some(o), Some(&r)) = (ponta, telas.get(i)) else { return v };
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    let (x, y) = match lado {
+        Lado::Esquerda => (o.left - w, o.top),
+        Lado::Direita => (o.right, o.top),
+        Lado::Cima => (o.left, o.top - h),
+        Lado::Baixo => (o.left, o.bottom),
+    };
+    v[i] = RECT { left: x, top: y, right: x + w, bottom: y + h };
+    if let Some(p) = telas.iter().position(|r| r.left == 0 && r.top == 0) {
+        let (dx, dy) = (v[p].left, v[p].top);
+        for r in &mut v {
+            *r = RECT { left: r.left - dx, top: r.top - dy, right: r.right - dx, bottom: r.bottom - dy };
+        }
+    }
+    v
+}
+
+/// Põe a tela `id` neste lado das outras.
+#[allow(dead_code)]
+pub fn posicionar(id: &str, lado: Lado, validate_only: bool) -> Result<(), String> {
+    let telas = list();
+    let i = telas.iter().position(|m| m.e_a(id)).ok_or("Essa tela não está mais ligada")?;
+    if telas.len() < 2 {
+        return Err("É a única tela ligada".into());
+    }
+    let antes: Vec<RECT> = telas.iter().map(|m| m.rect).collect();
+    let depois = ao_lado(&antes, i, lado);
+    let novo = |p: (i32, i32)| antes.iter().position(|r| (r.left, r.top) == p).map_or(p, |j| (depois[j].left, depois[j].top));
+    por_em(&novo, validate_only).map_err(|e| match e {
+        Some(n) => format!("O Windows recusou essa posição (código {n})"),
+        None => "Não foi possível ler o arranjo das telas".into(),
+    })
 }
 
 /// Onde uma janela deve ficar ao mudar de `from` para `to`.
@@ -572,6 +669,35 @@ mod tests {
 
     fn r(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
         RECT { left, top, right, bottom }
+    }
+
+    #[test]
+    fn a_tela_encosta_do_lado_pedido_e_a_principal_fica_no_canto() {
+        let r = |x: i32, y: i32, w: i32, h: i32| RECT { left: x, top: y, right: x + w, bottom: y + h };
+        let toca = |a: RECT, b: RECT| {
+            let (x, y) = (a.right.min(b.right) - a.left.max(b.left), a.bottom.min(b.bottom) - a.top.max(b.top));
+            (x == 0 && y > 0) || (y == 0 && x > 0)
+        };
+        let arranjos = [
+            vec![r(0, 0, 3840, 2160), r(3840, 0, 1920, 1080)],
+            vec![r(0, 0, 2560, 1440), r(-1080, -300, 1080, 1920), r(2560, 200, 1920, 1080)],
+        ];
+        for telas in &arranjos {
+            for i in 0..telas.len() {
+                for lado in Lado::TODOS {
+                    let v = ao_lado(telas, i, lado);
+                    assert_eq!(lado_de(&v, i), Some(lado), "{telas:?} {i} {lado:?}");
+                    assert_eq!((v[0].left, v[0].top), (0, 0), "a principal saiu do canto");
+                    assert!((0..v.len()).any(|j| j != i && toca(v[i], v[j])), "não encosta em ninguém: {v:?}");
+                    for (a, b) in telas.iter().zip(&v) {
+                        assert_eq!((a.right - a.left, a.bottom - a.top), (b.right - b.left, b.bottom - b.top));
+                    }
+                }
+            }
+        }
+        assert_eq!(lado_de(&arranjos[1], 0), None, "a do meio não está de lado nenhum");
+        assert_eq!(lado_de(&[r(0, 0, 10, 10)], 0), None);
+        assert_eq!(ao_lado(&[r(0, 0, 10, 10)], 0, Lado::Cima), [r(0, 0, 10, 10)]);
     }
 
     #[test]

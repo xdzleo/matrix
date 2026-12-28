@@ -34,8 +34,9 @@
 //! quartos, maximizar, a tela do lado) e LB/RB a levam de tela em tela. A confirma, B põe
 //! tudo como estava. Quem mexe nas janelas é `encaixe`.
 //!
-//! No meio do arrumar, X divide a tela com outra janela (de novo, com a seguinte). Com mais
-//! de uma tela, Menu junta todas as janelas nesta, e de novo devolve cada uma.
+//! No meio do arrumar, X divide a tela com outra janela (de novo, com a seguinte), e Menu põe
+//! todas as janelas da tela num arranjo (de novo, o próximo). Fora dele, com mais de uma tela,
+//! Menu junta todas as janelas nesta, e de novo devolve cada uma.
 //!
 //! O MOUSE: clique traz (no que já está na frente, minimiza), o botão direito manda a janela
 //! para a próxima tela, o do meio fecha.
@@ -94,6 +95,10 @@ pub enum Acao {
     Jogar(String),
     /// O menu Iniciar, na barra desta tela.
     Iniciar(isize),
+    /// O painel das telas, na barra desta tela.
+    Telas(isize),
+    /// Testar este modo numa tela (`\\.\DISPLAY2`), com a pergunta de 15 segundos.
+    TrocarModo { tela: String, modo: crate::display_mode::Mode },
     /// O menu do botão direito dele (Win+X).
     MenuDoIniciar,
     /// Um app do menu Iniciar.
@@ -223,6 +228,8 @@ pub struct Item {
     pub aumid: String,
     /// O botão Iniciar, e não um programa.
     pub iniciar: bool,
+    /// O ícone das telas, o último da fila.
+    pub telas: bool,
     pub jogo: Option<Jogo>,
 }
 
@@ -287,6 +294,15 @@ impl Item {
         Item { nome: "Iniciar".into(), iniciar: true, ..Default::default() }
     }
 
+    fn botao_telas() -> Item {
+        Item { nome: "Telas".into(), telas: true, ..Default::default() }
+    }
+
+    /// Um botão da barra, e não um programa: não há ícone para ler.
+    fn botao(&self) -> bool {
+        self.iniciar || self.telas
+    }
+
     fn mais_recente(&self) -> Option<&(usize, String)> {
         self.janelas.iter().find(|j| j.0 == self.recente).or(self.janelas.first())
     }
@@ -320,6 +336,9 @@ fn assentar(itens: &mut Vec<Item>, antes: &[Item]) {
 pub fn acao_de(item: &Item, frente: usize, tela: isize) -> Option<Acao> {
     if item.iniciar {
         return Some(Acao::Iniciar(tela));
+    }
+    if item.telas {
+        return Some(Acao::Telas(tela));
     }
     // Aberto como um app qualquer, ele ficaria no modo livre, esperando uma janela que nunca vem.
     if e_o_matrix(&item.exe) {
@@ -543,6 +562,7 @@ impl Barra {
         for i in &self.itens {
             let mut chave = match &i.atalho {
                 _ if i.iniciar => "iniciar".into(),
+                _ if i.telas => "telas".into(),
                 _ if i.jogo.is_some() => format!("jogo|{}", i.jogo.as_ref().map_or("", |j| &j.alvo)),
                 Some(a) => a.to_string_lossy().into_owned(),
                 None => format!("{}|{}|{}", i.aumid, i.exe, if i.exe.is_empty() { i.janelas.first().map_or(0, |j| j.0) } else { 0 }),
@@ -555,10 +575,11 @@ impl Barra {
                 icone: crate::barra_icones::pegar(&i.chave_icone(), lado).map_or(0, |b| b.0 as isize),
                 inicial: inicial(&i.nome),
                 janelas: i.janelas.len(),
-                na_frente: i.janelas.iter().any(|(j, _)| *j == self.frente) || i.iniciar && crate::iniciar::na_tela(self.tela),
+                na_frente: i.janelas.iter().any(|(j, _)| *j == self.frente) || i.iniciar && crate::iniciar::na_tela(self.tela) || i.telas && crate::telas_painel::na_tela(self.tela),
                 chama: i.chama,
                 tela: if self.varias_telas { i.tela } else { 0 },
                 iniciar: i.iniciar,
+                telas: i.telas,
                 jogo: i.jogo.is_some(),
                 guardado: i.jogo.as_ref().is_some_and(|j| j.guardado),
             });
@@ -590,7 +611,7 @@ impl Barra {
         let (vermelho, azul, verde, amarelo, cinza) = (tom(cor(210, 64, 64), cor(223, 122, 114)), tom(cor(44, 124, 222), cor(118, 169, 220)), tom(cor(60, 170, 60), cor(134, 192, 108)), tom(cor(206, 160, 30), cor(217, 183, 102)), tom(cor(96, 91, 86), cor(200, 200, 200)));
         let forcar = crate::encaixe::AGRESSIVO.load(std::sync::atomic::Ordering::Relaxed) && self.alvo_do_foco().is_some_and(|h| fechando(h, Instant::now()).is_some());
         let mut dicas = if self.arrumando.is_some() {
-            vec![("B", vermelho, "Desfazer"), ("A", verde, "Pronto"), ("X", azul, "Dividir"), ("+", cinza, "Encaixar")]
+            vec![("B", vermelho, "Desfazer"), ("A", verde, "Pronto"), ("X", azul, "Dividir"), ("+", cinza, "Encaixar"), ("=", cinza, "Arranjo")]
         } else if self.foco == CARTAO {
             vec![("B", vermelho, "Voltar"), ("A", verde, "Perfil")]
         } else {
@@ -672,7 +693,7 @@ impl Barra {
         let altura = self.faixa.bottom - self.faixa.top;
         if self.vidro.is_some() {
             // Um tamanho só: quem o faz crescer é o compositor.
-            for i in self.itens.iter().filter(|i| !i.iniciar) {
+            for i in self.itens.iter().filter(|i| !i.botao()) {
                 crate::barra_icones::pedir(&i.chave_icone(), &[crate::barra_vidro::lado_do_icone(altura)]);
             }
             let foto = PERFIL.with(|p| p.borrow().0.as_ref().map(|p| p.foto.clone())).filter(|f| self.principal && !f.is_empty());
@@ -682,7 +703,7 @@ impl Barra {
             return;
         }
         let lados = lados_do_icone(altura);
-        let chaves: Vec<String> = self.itens.iter().filter(|i| !i.iniciar).map(Item::chave_icone).collect();
+        let chaves: Vec<String> = self.itens.iter().filter(|i| !i.botao()).map(Item::chave_icone).collect();
         for parte in [&lados[..1], &lados[1..]] {
             for c in &chaves {
                 crate::barra_icones::pedir(c, parte);
@@ -1075,7 +1096,7 @@ pub fn atualizar(console: HMONITOR, passiva: bool, outras: bool) {
                     continue;
                 }
                 let mut mudou = outro_perfil && b.principal || era_principal != b.principal || eram_varias != b.varias_telas;
-                if !focada && !e_barra(frente.0 as usize) && !crate::iniciar::e_ele(frente.0 as usize) && b.frente != frente.0 as usize {
+                if !focada && !e_barra(frente.0 as usize) && !crate::iniciar::e_ele(frente.0 as usize) && !crate::telas_painel::e_ele(frente.0 as usize) && b.frente != frente.0 as usize {
                     b.frente = frente.0 as usize;
                     mudou = true;
                 }
@@ -1090,6 +1111,10 @@ pub fn atualizar(console: HMONITOR, passiva: bool, outras: bool) {
                 };
                 assentar(&mut itens, &b.itens);
                 itens.insert(0, Item::botao_iniciar());
+                // Sem o vidro não há painel para abrir.
+                if b.vidro.is_some() {
+                    itens.push(Item::botao_telas());
+                }
                 itens.splice(0..0, jogos.into_iter().map(|j| { let janela = janelas.iter().find(|w| w.hwnd == j.janela); Item::do_jogo(j, janela) }));
                 marcar_telas(&mut itens, numero, &onde);
                 for i in &mut itens {
@@ -1270,7 +1295,7 @@ fn mesmo_item(velho: &Item, novos: &[Item]) -> Option<usize> {
         .iter()
         .position(|n| match (&velho.jogo, &n.jogo) {
             (Some(a), Some(b)) => a.alvo == b.alvo,
-            _ => velho.iniciar && n.iniciar || velho.atalho.is_some() && n.atalho == velho.atalho,
+            _ => velho.iniciar && n.iniciar || velho.telas && n.telas || velho.atalho.is_some() && n.atalho == velho.atalho,
         })
         .or_else(|| novos.iter().position(|n| n.janelas.iter().any(|(h, _)| velho.janelas.iter().any(|(v, _)| v == h))))
 }
@@ -1427,11 +1452,20 @@ pub unsafe fn atalho_da_frente(h: HWND, qual: usize) {
 
 /// O lugar do menu Iniciar na barra desta tela; `None` com a barra lisa, que não tem vidro.
 pub fn ancora(tela: isize) -> Option<Ancora> {
+    ancora_em(tela, |i| i.iniciar)
+}
+
+/// O do painel das telas.
+pub fn ancora_das_telas(tela: isize) -> Option<Ancora> {
+    ancora_em(tela, |i| i.telas)
+}
+
+fn ancora_em(tela: isize, qual: impl Fn(&Item) -> bool) -> Option<Ancora> {
     BARRAS.with(|b| {
         let b = b.borrow();
         let b = b.iter().find(|b| b.tela == tela && b.vidro.is_some())?;
         let r = b.faixa;
-        let i = b.itens.iter().position(|i| i.iniciar)?;
+        let i = b.itens.iter().position(qual)?;
         let (x, lado) = *b.posicoes().get(i)?;
         Some(Ancora {
             barra: b.hwnd.0 as usize,
@@ -1633,6 +1667,10 @@ fn arrumar(kind: crate::input::Kind) -> Option<Acao> {
                 crate::encaixe::dividir();
                 b.mexendo = Some(Instant::now());
             }
+            Kind::Menu => {
+                crate::encaixe::arranjar();
+                b.mexendo = Some(Instant::now());
+            }
             Kind::Accept | Kind::Search => acao = b.arrumando.take().map(Acao::Trazer),
             Kind::Back => {
                 crate::encaixe::desfazer();
@@ -1705,7 +1743,7 @@ fn quantos_jogos(itens: &[Item]) -> usize {
 
 /// O primeiro depois dos jogos e do Iniciar.
 fn primeiro_app(itens: &[Item]) -> usize {
-    itens.iter().position(|i| !i.iniciar && i.jogo.is_none()).unwrap_or(0)
+    itens.iter().position(|i| !i.botao() && i.jogo.is_none()).unwrap_or(0)
 }
 
 /// Em que ícone cai este `x` da barra, ou se é no `CARTAO`.
@@ -2184,6 +2222,16 @@ mod tests {
         let itens = juntar(&[fixo("ff.lnk", "ff.exe", "F")], &[loja(1, "ff.exe", "308046B0"), loja(2, "ff.exe", "")]);
         assert_eq!((itens.len(), itens[0].janelas.len()), (1, 2));
         assert_eq!(juntar(&[], &[janela(77, "", "Sem dono")])[0].chave_icone(), "janela:77");
+    }
+
+    #[test]
+    fn o_das_telas_abre_o_painel_e_segue_sendo_ele() {
+        let t = Item::botao_telas();
+        assert_eq!(acao_de(&t, 0, 7), Some(Acao::Telas(7)));
+        assert_eq!(acao_do_mouse(&t, 0, 7, WM_LBUTTONUP), Some(Acao::Telas(7)));
+        assert_eq!(acao_do_mouse(&t, 0, 7, WM_MBUTTONUP), None);
+        assert_eq!(mesmo_item(&t, &[Item::botao_iniciar(), Item::default(), Item::botao_telas()]), Some(2));
+        assert_eq!(primeiro_app(&[Item::botao_iniciar(), Item::botao_telas()]), 0, "sem app, o foco começa no Iniciar");
     }
 
     #[test]

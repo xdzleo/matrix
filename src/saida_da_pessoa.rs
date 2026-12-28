@@ -37,6 +37,22 @@ pub fn sair() {
     crate::mouse_controle::LIVRE.store(true, Ordering::Release);
 }
 
+/// A janela que a pessoa acabou de pôr num pedaço da tela, arrastando (0: nenhuma).
+static ARRUMADA: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Avisado antes de a janela mudar: o Matrix a larga em vez de puxá-la de volta para o meio.
+pub fn arrumou(janela: usize) {
+    ARRUMADA.store(janela, Ordering::Release);
+}
+
+/// Cada arrumação é contada uma vez.
+pub fn arrumada() -> Option<usize> {
+    if ARRUMADA.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    Some(ARRUMADA.swap(0, Ordering::AcqRel)).filter(|j| *j != 0)
+}
+
 /// A Tungsten ou o jogo voltaram: `true` se era este o modo, que acaba aqui.
 pub fn voltar() -> bool {
     let era = pelo_pc();
@@ -120,6 +136,13 @@ mod tests {
         assert!(decide(None, false, true), "clicou na janela");
         assert!(!decide(None, false, false), "apareceu sozinha");
         assert!(!decide(Some(VALE_MS), false, false), "o gesto já é velho");
+    }
+
+    #[test]
+    fn a_arrumada_e_contada_uma_vez() {
+        assert_eq!(arrumada(), None);
+        arrumou(42);
+        assert_eq!((arrumada(), arrumada()), (Some(42), None));
     }
 
     #[test]

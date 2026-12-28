@@ -19,7 +19,6 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Sessao, GlobalSystemMediaTransportControlsSessionManager as Gerente,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Tocando,
 };
-use windows::Win32::Devices::Display::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Media::Audio::{Endpoints::IAudioEndpointVolume, *};
 use windows::Win32::System::Com::*;
@@ -210,7 +209,7 @@ fn telas() -> Value {
     let ativas = monitors::list();
     let prefs = settings::load();
     let console = monitors::chosen(&ativas, &prefs.monitor).map(|m| m.id).unwrap_or_default();
-    let hdr = estados_hdr();
+    let hdr = monitor_activation::hdr();
     let lista: Vec<Value> = monitor_activation::available(&ativas).iter().map(|m| {
         let ligada = m.width() > 0;
         json!({
@@ -263,7 +262,7 @@ fn tela(corpo: &Value, matrix: &Matrix) -> Feito<String> {
         }
         "hdr" => {
             let quer = corpo["ligar"].as_bool().unwrap_or(false);
-            mudar_hdr(&alvo, quer)?;
+            monitor_activation::mudar_hdr(&alvo, quer, ensaio())?;
             Ok(format!("HDR {} em {}", if quer { "ligado" } else { "desligado" }, alvo.name))
         }
         "modo" => {
@@ -333,60 +332,6 @@ fn manter_modo() -> Feito<String> {
 }
 /// Soltar o teste devolve o modo de antes (ver `Drop for Preview`).
 pub fn desfazer_modo() { let _ = trava(&TESTANDO).take(); }
-
-/// Cada tela ligada: (caminho, tem HDR, está ligado).
-fn estados_hdr() -> Vec<(String, bool, bool)> {
-    caminhos().into_iter().filter_map(|(id, p)| {
-        let mut i = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO::default();
-        i.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
-        i.header.size = std::mem::size_of_val(&i) as u32;
-        i.header.adapterId = p.targetInfo.adapterId;
-        i.header.id = p.targetInfo.id;
-        if unsafe { DisplayConfigGetDeviceInfo(&mut i.header) } != 0 { return None; }
-        // Os bits: tem cor avançada; ligada; a cor ampla forçada, que não é HDR.
-        let v = unsafe { i.Anonymous.value };
-        Some((id, v & 1 != 0, v & 2 != 0 && v & 4 == 0))
-    }).collect()
-}
-fn mudar_hdr(alvo: &monitors::Monitor, ligar: bool) -> Feito {
-    let (_, p) = caminhos().into_iter().find(|(id, _)| alvo.e_a(id)).ok_or("Essa tela está desligada")?;
-    if !estados_hdr().iter().any(|h| h.1 && alvo.e_a(&h.0)) { return Err(format!("{} não tem HDR", alvo.name)); }
-    if ensaio() { return Ok(()); }
-    let mut s = DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE::default();
-    s.header.r#type = DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE;
-    s.header.size = std::mem::size_of_val(&s) as u32;
-    s.header.adapterId = p.targetInfo.adapterId;
-    s.header.id = p.targetInfo.id;
-    s.Anonymous.value = ligar as u32;
-    match unsafe { DisplayConfigSetDeviceInfo(&s.header) } { 0 => Ok(()), n => Err(format!("O Windows recusou o HDR (código {n})")) }
-}
-/// As saídas de vídeo ligadas, com o caminho de cada tela.
-fn caminhos() -> Vec<(String, DISPLAYCONFIG_PATH_INFO)> {
-    // A tela que liga entre o tamanho e a leitura pede outra volta (ver `monitors`).
-    for _ in 0..4 {
-        unsafe {
-            let (mut np, mut nm) = (0, 0);
-            if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm) != ERROR_SUCCESS { return Vec::new(); }
-            let (mut p, mut m) = (vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize], vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize]);
-            let r = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, p.as_mut_ptr(), &mut nm, m.as_mut_ptr(), None);
-            if r == ERROR_INSUFFICIENT_BUFFER { continue; }
-            if r != ERROR_SUCCESS { return Vec::new(); }
-            p.truncate(np as usize);
-            return p.into_iter().filter_map(|p| {
-                let mut t = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
-                t.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
-                t.header.size = std::mem::size_of_val(&t) as u32;
-                t.header.adapterId = p.targetInfo.adapterId;
-                t.header.id = p.targetInfo.id;
-                if DisplayConfigGetDeviceInfo(&mut t.header) != 0 { return None; }
-                let caminho = t.monitorDevicePath;
-                let fim = caminho.iter().position(|c| *c == 0).unwrap_or(caminho.len());
-                Some((String::from_utf16_lossy(&caminho[..fim]), p))
-            }).collect();
-        }
-    }
-    Vec::new()
-}
 
 /* ------------------------------------------------------------------ */
 /* O som                                                               */

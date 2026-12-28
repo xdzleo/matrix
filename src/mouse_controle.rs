@@ -722,6 +722,9 @@ unsafe fn pode_agir_porque() -> (Option<bool>, &'static str) {
     if crate::iniciar::e_ele(frente.0 as usize) {
         return if crate::iniciar::digitando() { (Some(false), "") } else { (None, "menu Iniciar na frente") };
     }
+    if crate::telas_painel::e_ele(frente.0 as usize) {
+        return (None, "painel das telas na frente");
+    }
     let mut pid = 0u32;
     GetWindowThreadProcessId(frente, Some(&mut pid));
     if pid == std::process::id() || frente.0 as usize == TUNGSTEN.load(Ordering::Acquire) {

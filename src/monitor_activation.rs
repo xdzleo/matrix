@@ -54,6 +54,39 @@ fn name(path: &DISPLAYCONFIG_PATH_INFO) -> Option<(String, String)> {
     (!id.is_empty()).then(|| (id, text(&target.monitorFriendlyDeviceName)))
 }
 
+/// Cada tela ligada que sabe mostrar cor avançada: (caminho, tem HDR, está ligado).
+#[allow(dead_code)]
+pub fn hdr() -> Vec<(String, bool, bool)> {
+    let Ok((paths, _)) = query(QDC_ONLY_ACTIVE_PATHS) else { return Vec::new() };
+    paths.iter().filter_map(|p| {
+        let (id, _) = name(p)?;
+        let mut i = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO::default();
+        i.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
+        i.header.size = std::mem::size_of_val(&i) as u32;
+        i.header.adapterId = p.targetInfo.adapterId;
+        i.header.id = p.targetInfo.id;
+        if unsafe { DisplayConfigGetDeviceInfo(&mut i.header) } != 0 { return None; }
+        // Os bits: tem cor avançada; ligada; a cor ampla forçada, que não é HDR.
+        let v = unsafe { i.Anonymous.value };
+        Some((id, v & 1 != 0, v & 2 != 0 && v & 4 == 0))
+    }).collect()
+}
+/// `validate_only`: só confere se a tela está ligada e tem HDR.
+#[allow(dead_code)]
+pub fn mudar_hdr(alvo: &Monitor, ligar: bool, validate_only: bool) -> Result<(), String> {
+    let (paths, _) = query(QDC_ONLY_ACTIVE_PATHS)?;
+    let p = paths.iter().find(|p| name(p).is_some_and(|(id, _)| alvo.e_a(&id))).ok_or("Essa tela está desligada")?;
+    if !hdr().iter().any(|h| h.1 && alvo.e_a(&h.0)) { return Err(format!("{} não tem HDR", alvo.name)); }
+    if validate_only { return Ok(()); }
+    let mut s = DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE::default();
+    s.header.r#type = DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE;
+    s.header.size = std::mem::size_of_val(&s) as u32;
+    s.header.adapterId = p.targetInfo.adapterId;
+    s.header.id = p.targetInfo.id;
+    s.Anonymous.value = ligar as u32;
+    match unsafe { DisplayConfigSetDeviceInfo(&s.header) } { 0 => Ok(()), n => Err(format!("O Windows recusou o HDR (código {n})")) }
+}
+
 /// Lista para Configurações > Tela. As telas ativas vêm primeiro; depois as
 /// conectadas que o Windows desativou (área zero: só integram a lista de
 /// aparelhos depois de ativadas); por fim as que ele não enxerga agora (`ausente`).

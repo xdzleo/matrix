@@ -220,6 +220,8 @@ impl Stage {
         if behind{let _=SetWindowPos(dashboard,source,0,0,0,0,flags);}
         true
     }
+    /// A pessoa escolheu outro lugar para a janela: ao sair, ela não volta para o de antes.
+    pub fn soltar(&mut self){self.original=None;self.was_zoomed=false;}
     /// A moldura sai da tela enquanto a janela não está à vista.
     pub fn hide_frame(&mut self)->bool{
         let shown=self.view.rect!=[0.;4];

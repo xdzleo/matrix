@@ -189,6 +189,12 @@ enum Pedido {
     Assumir { janela: isize, tela: isize, frente: bool },
     /// Uma olhada nas telas e nas janelas (ver `memoria_telas`).
     Lembrar,
+    /// A janela solta num pedaço da paleta de arranjos.
+    Encaixar { janela: isize, alvo: RECT },
+    /// A primeira foi esticada pela beira: as outras acompanham a divisa.
+    Acompanhar(Vec<(isize, RECT)>),
+    /// A janela sendo arrumada e as outras desta tela, no arranjo seguinte.
+    Arranjar,
     Reservar { barra: isize, faixa: RECT },
     Devolver(isize),
     Aviso(mpsc::Sender<()>),
@@ -233,6 +239,11 @@ pub fn assumir(janela: usize) {
     pedir(Pedido::Assumir { janela: janela as isize, tela, frente: destino.is_some() });
 }
 
+/// O Matrix acabou de abrir um app para uma tela: quem escolhe onde ele nasce é `nascer_em`.
+pub fn destino_em_vigor() -> bool {
+    DESTINO.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|(_, ate)| std::time::Instant::now() < ate)
+}
+
 static LEMBRANDO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Chamada de vez em quando pelo laço: devolve à tela que voltou as janelas que eram dela.
 /// Com um pedido ainda na fila (um app que não responde), não empilha outro.
@@ -240,6 +251,39 @@ pub fn lembrar() {
     if !LEMBRANDO.swap(true, std::sync::atomic::Ordering::AcqRel) {
         pedir(Pedido::Lembrar);
     }
+}
+/// As janelas que estão onde o Matrix as pôs, e a moldura que se via de cada uma.
+static ENCAIXADAS: Mutex<Vec<(isize, RECT)>> = Mutex::new(Vec::new());
+
+fn anotar_encaixe(h: HWND, lugar: Option<RECT>) {
+    let mut v = ENCAIXADAS.lock().unwrap_or_else(|e| e.into_inner());
+    v.retain(|(j, _)| *j != h.0 as isize && unsafe { IsWindow(HWND(*j as *mut _)) }.as_bool());
+    v.extend(lugar.map(|r| (h.0 as isize, r)));
+}
+
+/// `h` e as outras janelas encaixadas na mesma tela, que ainda estão no lugar. Vazio se `h` não é uma delas.
+pub unsafe fn encaixadas(h: HWND, t: &Tela) -> Vec<(isize, RECT)> {
+    let mut v = ENCAIXADAS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let perto = |a: RECT, b: RECT| (a.left - b.left).abs() <= 3 && (a.top - b.top).abs() <= 3 && (a.right - b.right).abs() <= 3 && (a.bottom - b.bottom).abs() <= 3;
+    v.retain(|(j, r)| {
+        let j = HWND(*j as *mut _);
+        IsWindowVisible(j).as_bool() && !IsIconic(j).as_bool() && !IsZoomed(j).as_bool() && crate::monitors::of_window(j).0 as isize == t.alca && molduras(j).is_some_and(|m| perto(m.1, *r))
+    });
+    match v.iter().position(|(j, _)| *j == h.0 as isize) {
+        Some(i) => v.swap(0, i),
+        None => v.clear(),
+    }
+    v
+}
+
+pub fn encaixar_em(janela: usize, alvo: RECT) {
+    pedir(Pedido::Encaixar { janela: janela as isize, alvo });
+}
+pub fn acompanhar(janelas: Vec<(isize, RECT)>) {
+    pedir(Pedido::Acompanhar(janelas));
+}
+pub fn arranjar() {
+    pedir(Pedido::Arranjar);
 }
 pub fn dividir() {
     pedir(Pedido::Dividir);
@@ -358,6 +402,14 @@ struct Arrumando {
     lugar: Option<Lugar>,
     /// A janela posta na outra metade, e como ela estava.
     par: Option<(HWND, WINDOWPLACEMENT)>,
+    /// O arranjo em vigor e todas as janelas que podem entrar nele, com o jeito de antes. A primeira é ela.
+    arranjo: Option<crate::arranjo::Arranjo>,
+    grupo: Vec<(HWND, WINDOWPLACEMENT)>,
+}
+impl Arrumando {
+    fn nova(h: HWND, antes: WINDOWPLACEMENT) -> Self {
+        Self { h, antes, lugar: None, par: None, arranjo: None, grupo: Vec::new() }
+    }
 }
 
 unsafe fn como_esta(h: HWND) -> Option<WINDOWPLACEMENT> {
@@ -388,7 +440,7 @@ unsafe fn levar(h: HWND, para: isize) -> bool {
         return false;
     }
     let Some(antes) = como_esta(h) else { return false };
-    let mut a = Arrumando { h, antes, lugar: None, par: None };
+    let mut a = Arrumando::nova(h, antes);
     let lugar = medir(h, &telas[de]);
     mudar_de_tela(&mut a, &telas[de], destino, lugar);
     true
@@ -430,8 +482,7 @@ unsafe fn dividir_a_tela(a: &mut Arrumando) {
     }
     let outra = HWND(outra as *mut _);
     let Some(antes) = como_esta(outra) else { return };
-    let _ = SetWindowPos(outra, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    let mut par = Arrumando { h: outra, antes, lugar: None, par: None };
+    let mut par = Arrumando::nova(outra, antes);
     soltar_do_maximo(outra);
     let de = onde(&telas, outra);
     if de != i {
@@ -439,7 +490,102 @@ unsafe fn dividir_a_tela(a: &mut Arrumando) {
     } else {
         colocar(&mut par, t, dela);
     }
+    logo_atras(outra, a.h);
     a.par = Some((outra, antes));
+}
+
+/// O arranjo seguinte: a janela arrumada no lugar principal, e as outras desta tela, da mais recente para a
+/// mais antiga, nos demais. Quem sobra volta para onde estava.
+unsafe fn arranjar_a_tela(a: &mut Arrumando) {
+    let telas = telas();
+    let i = onde(&telas, a.h);
+    let Some(t) = telas.get(i) else { return };
+    let estica = |h: HWND| GetWindowLongW(h, GWL_STYLE) as u32 & WS_THICKFRAME.0 != 0;
+    if tela_cheia(a.h, t) || !estica(a.h) {
+        return;
+    }
+    if let Some((h, antes)) = a.par.take() {
+        voltar_para(h, antes);
+    }
+    if a.grupo.is_empty() {
+        a.grupo = std::iter::once(a.h)
+            .chain(crate::alternar::listar(HWND::default()).iter().map(|j| HWND(j.hwnd as *mut _)).filter(|h| {
+                *h != a.h && responde(*h) && estica(*h) && !IsIconic(*h).as_bool() && onde(&telas, *h) == i && !tela_cheia(*h, t)
+            }))
+            .filter_map(|h| como_esta(h).map(|p| (h, p)))
+            .collect();
+    }
+    a.grupo.retain(|(h, _)| responde(*h));
+    let novo = crate::arranjo::seguinte(a.arranjo, a.grupo.len());
+    let zonas = crate::arranjo::zonas(t.livre, novo);
+    if a.arranjo.is_some_and(|era| era.quantas() > zonas.len()) {
+        for (h, antes) in a.grupo.iter().skip(zonas.len()) {
+            anotar_encaixe(*h, None);
+            voltar_para(*h, *antes);
+        }
+    }
+    let postas: Vec<(HWND, RECT)> = a.grupo.iter().map(|g| g.0).zip(zonas).collect();
+    por_varias(&postas);
+    // Só depois de estarem no lugar: antes disso elas apareceriam por cima ainda no lugar velho.
+    for par in postas.windows(2) {
+        logo_atras(par[1].0, par[0].0);
+    }
+    (a.arranjo, a.lugar) = (Some(novo), None);
+}
+
+/// Põe a janela logo atrás de outra que já está à vista. "Por cima de todas" sem ativar o Windows ignora
+/// quando o pedido vem de quem não está na frente, e a vizinha ficava no lugar certo, mas atrás do Matrix.
+unsafe fn logo_atras(h: HWND, da: HWND) {
+    let sempre_acima = |h: HWND| GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
+    // Atrás de uma "sempre acima" ela viraria "sempre acima" também.
+    let depois = if sempre_acima(da) && !sempre_acima(h) { HWND_TOP } else { da };
+    let _ = SetWindowPos(h, depois, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+}
+
+/// Várias janelas de uma vez: o Windows as move num pedido só, e a tela não mostra o meio do caminho.
+unsafe fn por_varias(janelas: &[(HWND, RECT)]) {
+    for (h, _) in janelas {
+        soltar_do_maximo(*h);
+    }
+    if let Ok(mut lote) = BeginDeferWindowPos(janelas.len() as i32) {
+        let inteiro = janelas.iter().all(|(h, alvo)| {
+            let Some((cru, visto)) = molduras(*h) else { return true };
+            let r = com_borda(*alvo, cru, visto);
+            match DeferWindowPos(lote, *h, HWND::default(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER) {
+                Ok(l) => {
+                    lote = l;
+                    true
+                }
+                Err(_) => false,
+            }
+        });
+        if inteiro {
+            let _ = EndDeferWindowPos(lote);
+        }
+    }
+    // Quem não foi (o lote recusado, a borda que mudou com a escala) vai agora, sozinha.
+    for (h, alvo) in janelas {
+        por(*h, *alvo);
+        anotar_encaixe(*h, molduras(*h).map(|m| m.1).filter(|v| v == alvo));
+    }
+}
+
+unsafe fn acompanhar_a_divisa(janelas: Vec<(isize, RECT)>) {
+    let Some(&(h, _)) = janelas.first() else { return };
+    let h = HWND(h as *mut _);
+    let Some((_, depois)) = molduras(h).filter(|_| responde(h)) else { return };
+    let telas = telas();
+    let Some(t) = telas.get(onde(&telas, h)) else { return };
+    let lugares: Vec<RECT> = janelas.iter().map(|j| j.1).collect();
+    anotar_encaixe(h, Some(depois));
+    let mudam: Vec<(HWND, RECT)> = crate::arranjo::acompanhar(&lugares, 0, depois, (200. * escala(t)) as i32)
+        .into_iter()
+        .map(|(i, r)| (HWND(janelas[i].0 as *mut _), r))
+        .filter(|(h, _)| responde(*h))
+        .collect();
+    if !mudam.is_empty() {
+        por_varias(&mudam);
+    }
 }
 
 unsafe fn trabalhar(rx: mpsc::Receiver<Pedido>) {
@@ -466,7 +612,7 @@ unsafe fn trabalhar(rx: mpsc::Receiver<Pedido>) {
                     let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
                 }
                 let _ = SetWindowPos(h, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                agora = Some(Arrumando { h, antes, lugar: None, par: None });
+                agora = Some(Arrumando::nova(h, antes));
             }
             Pedido::Andar(d) => {
                 if let Some(a) = agora.as_mut().filter(|a| responde(a.h)) {
@@ -486,9 +632,11 @@ unsafe fn trabalhar(rx: mpsc::Receiver<Pedido>) {
             }
             Pedido::Desfazer => {
                 if let Some(a) = agora.take() {
-                    if let Some((h, antes)) = a.par {
+                    for (h, antes) in a.par.into_iter().chain(a.grupo.into_iter().filter(|g| g.0 != a.h)) {
+                        anotar_encaixe(h, None);
                         voltar_para(h, antes);
                     }
+                    anotar_encaixe(a.h, None);
                     voltar_para(a.h, a.antes);
                 }
             }
@@ -497,6 +645,18 @@ unsafe fn trabalhar(rx: mpsc::Receiver<Pedido>) {
                     dividir_a_tela(a);
                 }
             }
+            Pedido::Arranjar => {
+                if let Some(a) = agora.as_mut().filter(|a| responde(a.h)) {
+                    arranjar_a_tela(a);
+                }
+            }
+            Pedido::Encaixar { janela, alvo } => {
+                let h = HWND(janela as *mut _);
+                if responde(h) {
+                    por_varias(&[(h, alvo)]);
+                }
+            }
+            Pedido::Acompanhar(janelas) => acompanhar_a_divisa(janelas),
             Pedido::Levar { janela, tela, cursor } => {
                 let h = HWND(janela as *mut _);
                 levar(h, tela);
@@ -735,6 +895,7 @@ unsafe fn colocar(a: &mut Arrumando, t: &Tela, lugar: Lugar) {
                 }
             }
             por(a.h, alvo);
+            anotar_encaixe(a.h, molduras(a.h).map(|m| m.1));
         }
     }
     a.lugar = Some(lugar);
@@ -840,6 +1001,61 @@ mod tests {
     fn a_borda_invisivel_vai_para_fora() {
         let v = com_borda(r(0, 0, 1280, 1392), r(100, 100, 914, 707), r(107, 100, 907, 700));
         assert_eq!(v, r(-7, 0, 1287, 1399));
+    }
+
+    /// Os arranjos com janelas de outros programas (`JANELAS`: os títulos, separados por `|`; três ou mais).
+    /// Feito para a área separada (`scripts/area-separada.py`): não usa mouse nem foco.
+    #[test]
+    #[ignore = "move janelas de outros programas"]
+    fn arranjos_de_verdade() {
+        use crate::arranjo::{zonas, Arranjo};
+        use windows::Win32::UI::HiDpi::*;
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let v: Vec<HWND> = std::env::var("JANELAS").unwrap().split('|').map(|t| FindWindowW(None, &windows::core::HSTRING::from(t)).unwrap()).collect();
+            let visto = |h: HWND| molduras(h).unwrap().1;
+            let todas = || v.iter().map(|h| visto(*h)).collect::<Vec<_>>();
+            let pronto = || { esperar(std::time::Duration::from_secs(3)); std::thread::sleep(std::time::Duration::from_millis(150)) };
+            let t = telas()[onde(&telas(), v[0])];
+            let antes = todas();
+            comecar(v[0].0 as usize);
+            for (vez, quero) in (0..6).zip([Arranjo::Duas, Arranjo::Principal, Arranjo::Tres, Arranjo::UmaEDuas, Arranjo::Centro, Arranjo::Duas]) {
+                let t0 = std::time::Instant::now();
+                arranjar();
+                esperar(std::time::Duration::from_secs(3));
+                let ms = t0.elapsed().as_secs_f32() * 1000.;
+                pronto();
+                let (z, agora) = (zonas(t.livre, quero), todas());
+                eprintln!("{vez} {quero:?}: {ms:.1} ms");
+                assert_eq!(agora[0], z[0], "{quero:?}: a principal");
+                assert!(z.iter().all(|z| agora.contains(z)), "{quero:?}: {agora:?}");
+                if z.len() < v.len() {
+                    assert_eq!(agora.iter().filter(|a| antes.contains(a)).count(), v.len() - z.len(), "quem sobra volta");
+                }
+            }
+            desfazer();
+            pronto();
+            assert_eq!(todas(), antes, "o desfazer");
+            // Encaixadas pela paleta, e a divisa.
+            let z = zonas(t.livre, Arranjo::UmaEDuas);
+            for (h, z) in v.iter().zip(&z) {
+                encaixar_em(h.0 as usize, *z);
+            }
+            pronto();
+            assert_eq!(todas(), z);
+            let presas = encaixadas(v[0], &t);
+            assert_eq!(presas.len(), 3);
+            let menor = RECT { right: z[0].right - 300, ..z[0] };
+            por(v[0], menor);
+            acompanhar(presas);
+            pronto();
+            assert_eq!(todas(), [menor, RECT { left: menor.right, ..z[1] }, RECT { left: menor.right, ..z[2] }]);
+            // Tirada do lugar, ela deixa de ser vizinha.
+            por(v[1], RECT { left: 100, top: 100, right: 900, bottom: 700 });
+            assert_eq!(encaixadas(v[0], &t).len(), 2);
+            assert!(encaixadas(v[1], &t).is_empty());
+            eprintln!("divisa: ok");
+        }
     }
 
     /// O caminho inteiro numa janela de verdade, transparente e sem foco (ninguém a vê):

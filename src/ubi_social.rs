@@ -908,6 +908,24 @@ async fn login() -> Option<i32> {
     Some(1)
 }
 
+/// O programa traz duas cifras de TLS: a de sempre (`ring`) e a do motor de torrent (`aws-lc-rs`). Com as
+/// duas, o rustls não escolhe sozinho e derruba a linha de quem liga por `wss://` (Discord, amigos da Steam,
+/// festa do Xbox, Ubisoft). Chamado no começo do programa; a segunda vez não faz nada.
+pub fn escolher_cifra() {
+    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+}
+
+#[cfg(test)]
+mod teste_cifra {
+    #[test]
+    fn uma_ligacao_segura_nao_derruba_a_linha() {
+        super::escolher_cifra();
+        super::escolher_cifra();
+        // Sem a escolha, é aqui que o rustls entra em pânico.
+        let _ = tokio_rustls::rustls::ClientConfig::builder();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

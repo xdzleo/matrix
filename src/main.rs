@@ -32,6 +32,11 @@ mod aviso_firewall;
 mod firewall;
 mod registro;
 mod janela_nova;
+mod arranjo;
+mod telas_painel;
+mod arranjo_vidro;
+mod arrasto;
+mod nasce_aqui;
 mod winhttp;
 mod loja_api;
 mod prioridade_rede;
@@ -578,6 +583,8 @@ fn save_prefs(ui: &layout::UiState) {
         esconder_barra: ui.esconder_barra,
         barras_todas: ui.barras_todas,
         controle_total: ui.controle_total,
+        arranjos: ui.arranjos,
+        nascer_aqui: ui.nascer_aqui,
         zona_morta: ui.zona_morta,
         teclado_opacidade: ui.teclado_opacidade,
         ps5_video: ui.ps5_video.chave().into(),
@@ -2452,6 +2459,7 @@ fn tempo_jogado(ui: &layout::UiState, alvo: &str) -> trofeus_switch::Tempo {
 
 fn main() -> windows::core::Result<()> {
     registrar_panico();
+    ubi_social::escolher_cifra();
     // O navegador entregou um link `nxm://` (o clique em "Slow download" no Nexus): guarda
     // para a instalação que está esperando e sai, sem abrir outra Vitrine.
     // As fotos da galeria de um mod, lidas da página dele por um navegador sem janela.
@@ -3945,6 +3953,8 @@ unsafe fn run() -> windows::core::Result<()> {
     ui.esconder_barra = preferences.esconder_barra;
     ui.barras_todas = preferences.barras_todas;
     ui.controle_total = preferences.controle_total;
+    ui.arranjos = preferences.arranjos;
+    ui.nascer_aqui = preferences.nascer_aqui;
     ui.zona_morta = preferences.zona_morta;
     ui.teclado_opacidade = preferences.teclado_opacidade;
     teclado_flutuante::OPACIDADE.store(ui.teclado_opacidade, std::sync::atomic::Ordering::Relaxed);
@@ -5265,7 +5275,7 @@ unsafe fn run() -> windows::core::Result<()> {
     // Uma barra de tarefas que uma versão antiga deixou escondida (a Vitrine caiu com um jogo
     // cobrindo a TV) volta agora, se estiver numa tela de verdade; e ao fechar, a guarda solta
     // todas como o Explorer as queria.
-    struct Barras; impl Drop for Barras { fn drop(&mut self) { mouse_controle::encerrar(); iniciar::destruir(); barra_console::destruir(); vizinho_smooth::devolver_tudo(); barra_tarefas::soltar_tudo(); guarda_tv::restaurar_barras(); } }
+    struct Barras; impl Drop for Barras { fn drop(&mut self) { mouse_controle::encerrar(); iniciar::destruir(); telas_painel::destruir(); barra_console::destruir(); vizinho_smooth::devolver_tudo(); barra_tarefas::soltar_tudo(); guarda_tv::restaurar_barras(); } }
     guarda_tv::restaurar_barras();
     let _barras = Barras;
     /* A BANCADA DO BOTÃO (`--bench-entrada N`): uma thread inventa N toques para os lados, com
@@ -5376,6 +5386,22 @@ unsafe fn run() -> windows::core::Result<()> {
                         // a tinha a toma de volta.
                         barra_console::soltar(true);
                         mouse_controle::abrir_iniciar(false);
+                    }
+                }
+                barra_console::Acao::Telas(tela)=>{
+                    barra_previa::fechar();
+                    if let Some(ancora)=barra_console::ancora_das_telas(tela) {
+                        barra_console::soltar(false);
+                        telas_painel::abrir(ancora);
+                    }
+                }
+                barra_console::Acao::TrocarModo{tela,modo}=>{
+                    if active_game.is_some() {
+                        telas_painel::dizer("Feche o jogo antes de trocar o modo da tela");
+                    } else if !display_modal {
+                        // O supervisor pergunta, e enquanto isso os botões do controle são dele.
+                        display_modal=system_panel.send(system_panel::Command::DisplayEm(tela,modo));
+                        if display_modal { telas_painel::fechar(); } else { telas_painel::dizer("Espere um instante e tente de novo"); }
                     }
                 }
                 barra_console::Acao::MenuDoIniciar=>{
@@ -5517,6 +5543,7 @@ unsafe fn run() -> windows::core::Result<()> {
              * ligado (`dividida`): só ali há outra pessoa no monitor, e a barra dela fica. */
             let outras = ui.barras_todas && !dividida;
             iniciar::vigiar();
+            telas_painel::vigiar();
             /* ABERTO PELO LOGIN: por cima e com a frente enquanto o Explorer se monta. Acaba quando a
              * pessoa sai, abre um jogo ou chama a janela de outro programa. */
             if do_login::no_topo() {
@@ -5545,6 +5572,7 @@ unsafe fn run() -> windows::core::Result<()> {
             }
             barra_console::atualizar(tela_console, ui.esconder_barra && livre && !background_test && !console_test, outras);
             tecla_windows::armar(!background_test && !console_test && !barra_console::telas_a_vista().is_empty());
+            arrasto::acertar(ui.arranjos && !background_test && !console_test, ui.nascer_aqui && !background_test && !console_test);
             if let Some(desde) = apps_na_area {
                 let tela = tela_console.0 as isize;
                 if livre && barra_console::telas_a_vista().contains(&tela) {
@@ -5937,6 +5965,21 @@ unsafe fn run() -> windows::core::Result<()> {
          * moldura sai da tela já e, se ela não voltar em 800 ms, a apresentação
          * acaba — como quando a janela é fechada. */
         let mut stage_lost=None;
+        /* ARRUMOU COM O MOUSE, A JANELA É DELA. O Matrix punha no meio a janela que aparece por cima
+         * dele, e a pessoa que a arrastava para um pedaço da tela a via voltar. Durante a abertura de
+         * um jogo o launcher continua na moldura. */
+        if let Some(j)=saida_da_pessoa::arrumada() {
+            let dela=launcher_stage.as_ref().map(|s|bridge_win::hwnd(s.target()).0 as usize==j);
+            if ui.bridge.launch_remaining.is_none()&&active_game.is_none()&&dela!=Some(false)&&monitors::on_console_screen(HWND(j as *mut _),hwnd) {
+                if let Some(s)=launcher_stage.as_mut(){
+                    s.soltar();
+                    largar_moldura(&mut ui,&bridge,&mut launcher_stage,&mut stage_return);
+                }
+                DASHBOARD_REQUESTED.with(|v|v.set(false));FOCUS_RETURN.with(|v|v.set(None));
+                saida_da_pessoa::sair();
+                barras_mudou=true;dirty=true;
+            }
+        }
         if let Some(stage)=launcher_stage.as_mut(){
             if stage.guard(hwnd,vitrine_topmost){
                 stage_missing=None;
@@ -6200,6 +6243,11 @@ unsafe fn run() -> windows::core::Result<()> {
                     }
                 },
                 Event::Message(page,message)=>if page==system_panel::Page::Storage&&ui.desinstalar.saindo&&ui.screen!=layout::Screen::SystemPanel{ui.desinstalar.recado=message;}else if ui.system.page==page{if std::mem::take(&mut retro_login){ui.retro_recado=message.clone();}ui.system.snapshot.message=message;ui.system.busy=false;},
+                // Pela barra: o Matrix fica onde está, e só se refaz se a tela DELE mudou de tamanho.
+                Event::TelaTrocada(kept,message)=>{
+                    display_modal=false;ui.status=message;
+                    if kept{PENDING.with(|p|p.borrow_mut().display_changed=true);}
+                }
                 Event::DisplayFinished(kept,message)=>{
                     display_modal=false;ui.system.busy=false;ui.system.snapshot.message=message;
                     if kept{restart_requested=true;running=false;}else{focus_dashboard(hwnd);}
@@ -8091,6 +8139,12 @@ unsafe fn run() -> windows::core::Result<()> {
                 dirty=true;
                 continue;
             }
+            /* O PAINEL DAS TELAS, igual. */
+            if telas_painel::aberto() && !matches!(event.kind,input::Kind::Guide|input::Kind::GuideHold|input::Kind::ControllerChanged(_)) {
+                if let Some(acao)=telas_painel::entrada(event.kind) { barra_acoes.push(acao); }
+                dirty=true;
+                continue;
+            }
             /* A BARRA DO CONSOLE EM FOCO fica com os botões (o Xbox/PS continua daqui). */
             if barra_console::focada() && !matches!(event.kind,input::Kind::Guide|input::Kind::GuideHold|input::Kind::ControllerChanged(_)) {
                 if let Some(acao)=barra_console::entrada(event.kind) { barra_acoes.push(acao); }
@@ -8537,6 +8591,10 @@ unsafe fn run() -> windows::core::Result<()> {
         if (pending.guide || pending.guide_hold) && iniciar::aberto() {
             // O toque só fecha o menu; segurado, a troca de aplicativo abre no lugar dele.
             iniciar::fechar();
+            if !pending.guide_hold {pending.guide=false;pending.guide_at=None;}
+            dirty=true;
+        } else if (pending.guide || pending.guide_hold) && telas_painel::aberto() {
+            telas_painel::fechar();
             if !pending.guide_hold {pending.guide=false;pending.guide_at=None;}
             dirty=true;
         } else if (pending.guide || pending.guide_hold) && barra_console::focada() {
@@ -11010,6 +11068,14 @@ unsafe fn run() -> windows::core::Result<()> {
                     }
                     /* TELA CHEIA SEMPRE. Desligar tira as marcas de escala que a
                      * Vitrine pôs; as resoluções corrigidas ficam (há a cópia .vitrine.bak). */
+                    (layout::SettingsSection::Tela, row) if row > settings_screen::screen_choices(&ui).len() + 5 => {
+                        ui.nascer_aqui = !ui.nascer_aqui;
+                        save_prefs(&ui);
+                    }
+                    (layout::SettingsSection::Tela, row) if row > settings_screen::screen_choices(&ui).len() + 4 => {
+                        ui.arranjos = !ui.arranjos;
+                        save_prefs(&ui);
+                    }
                     (layout::SettingsSection::Tela, row) if row > settings_screen::screen_choices(&ui).len() + 3 => {
                         ui.controle_total = !ui.controle_total;
                         encaixe::AGRESSIVO.store(ui.controle_total, std::sync::atomic::Ordering::Relaxed);
