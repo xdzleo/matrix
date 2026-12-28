@@ -60,15 +60,19 @@ extern "C" int vitrine_audio_open(unsigned pid,void** output){
     if(SUCCEEDED(hr))hr=audio->client->Start();
     if(FAILED(hr)){delete audio;return hr;}audio->started=true;*output=audio;return S_OK;
 }
-extern "C" int vitrine_audio_read(void* pointer,unsigned char* out,unsigned capacity,unsigned* bytes){
-    auto audio=static_cast<Audio*>(pointer);*bytes=0;UINT32 count=0;
+// when: a hora do primeiro som deste pedaço (QPC, em centenas de nanossegundos), ou 0.
+extern "C" int vitrine_audio_read_em(void* pointer,unsigned char* out,unsigned capacity,unsigned* bytes,UINT64* when){
+    auto audio=static_cast<Audio*>(pointer);*bytes=0;*when=0;UINT32 count=0;
     HRESULT hr=audio->capture->GetNextPacketSize(&count);if(FAILED(hr))return hr;
     if(!count){WaitForSingleObject(audio->ready,100);hr=audio->capture->GetNextPacketSize(&count);if(FAILED(hr)||!count)return hr;}
     BYTE* data=nullptr;DWORD flags=0;UINT64 position=0,qpc=0;
     hr=audio->capture->GetBuffer(&data,&count,&flags,&position,&qpc);if(FAILED(hr))return hr;
     if(count>capacity/4){audio->capture->ReleaseBuffer(count);return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);}
-    *bytes=count*4;
+    *bytes=count*4;if(!(flags&AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR))*when=qpc;
     if(flags&AUDCLNT_BUFFERFLAGS_SILENT)std::memset(out,0,*bytes);else std::memcpy(out,data,*bytes);
     return audio->capture->ReleaseBuffer(count);
+}
+extern "C" int vitrine_audio_read(void* pointer,unsigned char* out,unsigned capacity,unsigned* bytes){
+    UINT64 when=0;return vitrine_audio_read_em(pointer,out,capacity,bytes,&when);
 }
 extern "C" void vitrine_audio_close(void* pointer){delete static_cast<Audio*>(pointer);}
