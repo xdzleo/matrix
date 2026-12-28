@@ -1075,6 +1075,8 @@ fn fotos_dos_arquivos() {
                 j.repintar();
             });
             ate(pronta);
+            // O que está debaixo do cursor é o que já foi desenhado.
+            em_dia();
             com(|j| {
                 mexer(j);
                 j.repintar();

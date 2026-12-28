@@ -1808,7 +1808,8 @@ impl Janela {
         }
         (self.apertou, self.clicou_em, self.desceu) = (None, None, None);
         self.recado.clear();
-        self.arrasto = Some(Arrasto { itens: self.alvos(), deixa: arrasto::COPIAR | arrasto::MOVER, daqui: true, leva: Leva::Nos, ponto: Some(p), teclas: (false, false), sobre: None, para: None, conta: None, parado: Instant::now() });
+        // Sem ponto ainda: assim o primeiro passo é sempre novidade, e o que se leva aparece já.
+        self.arrasto = Some(Arrasto { itens: self.alvos(), deixa: arrasto::COPIAR | arrasto::MOVER, daqui: true, leva: Leva::Nos, ponto: None, teclas: (false, false), sobre: None, para: None, conta: None, parado: Instant::now() });
         // Já a caminho: quando o cursor sair da janela, ele tem de estar pronto.
         self.chamar_levador();
         self.arrastar(Some(p), (apertada(VK_CONTROL), apertada(VK_SHIFT)));
