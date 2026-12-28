@@ -356,7 +356,7 @@ fn encerrar() {
         unsafe {
             let _ = DestroyWindow(h);
             // O compositor só solta as folhas daqui a um instante, e a memória delas só pode voltar depois.
-            SetTimer(None, 0, DESCANSO_MS, Some(devolver));
+            SetTimer(None, 0, crate::smooth::vidro::SEGUROU_MS + DESCANSO_MS, Some(devolver));
         }
     }
 }

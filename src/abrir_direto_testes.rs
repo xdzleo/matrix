@@ -172,7 +172,7 @@ fn abre_igual_ao_explorer() {
     std::fs::write(&vbs, ROTEIRO).unwrap();
     let sub = d.0.join("trabalho");
     std::fs::create_dir(&sub).unwrap();
-    let (mut velho, mut novo, mut iguais) = (Vec::new(), Vec::new(), true);
+    let (mut velho, mut novo, mut iguais, mut traduzidas) = (Vec::new(), Vec::new(), true, true);
     for (nome, pasta) in [("com pasta", sub.to_string_lossy().into_owned()), ("sem pasta", String::new())] {
         let l = d.0.join(format!("{nome}.lnk"));
         unsafe { atalho(&l, BLOCO, &format!("//B //Nologo \"{}\" um \"dois três\" %SystemRoot%", vbs.display()), &pasta, SW_SHOWNORMAL, 0) };
@@ -194,7 +194,8 @@ fn abre_igual_ao_explorer() {
                 novo.push(tb);
             }
             if n == 20 {
-                let fixas = |s: &str| s.lines().filter(|l| !l.starts_with("var ")).map(str::to_string).collect::<Vec<_>>();
+                // A pasta, sem olhar a caixa: `C:\WINDOWS\system32` e `C:\Windows\System32` são a mesma.
+                let fixas = |s: &str| s.lines().filter(|l| !l.starts_with("var ")).map(|l| if l.starts_with("pasta ") { l.to_lowercase() } else { l.to_string() }).collect::<Vec<_>>();
                 let vars = |s: &str| s.lines().filter_map(|l| l.strip_prefix("var ")?.split_once('=').map(|(a, b)| (a.to_lowercase(), b.to_string()))).collect::<std::collections::BTreeMap<_, _>>();
                 println!("{nome}: argumentos e pasta iguais: {}", fixas(&a) == fixas(&b));
                 if fixas(&a) != fixas(&b) {
@@ -203,6 +204,12 @@ fn abre_igual_ao_explorer() {
                 }
                 // Só os nomes: os valores são da pessoa.
                 let (a, b) = (vars(&a), vars(&b));
+                for k in ["path", "psmodulepath"] {
+                    let partes = |v: &std::collections::BTreeMap<String, String>| v.get(k).map_or(Vec::new(), |v| v.split(';').filter(|p| !p.is_empty()).map(|p| p.trim_end_matches('\\').to_lowercase()).collect::<Vec<_>>());
+                    let (x, y) = (partes(&a), partes(&b));
+                    traduzidas &= x == y;
+                    println!("  {k}: mesma ordem {}; só no Explorer {:?}; só no direto {:?}", x == y, x.iter().filter(|p| !y.contains(p)).collect::<Vec<_>>(), y.iter().filter(|p| !x.contains(p)).collect::<Vec<_>>());
+                }
                 println!("  variáveis: {} e {}; só no Explorer {:?}; só no direto {:?}; diferentes {:?}", a.len(), b.len(),
                     a.keys().filter(|k| !b.contains_key(*k)).collect::<Vec<_>>(), b.keys().filter(|k| !a.contains_key(*k)).collect::<Vec<_>>(),
                     a.iter().filter(|(k, v)| b.get(*k).is_some_and(|w| w != *v)).map(|(k, _)| k).collect::<Vec<_>>());
@@ -211,6 +218,7 @@ fn abre_igual_ao_explorer() {
     }
     let (v, n) = (mediana("pelo Explorer", &mut velho), mediana("direto", &mut novo));
     assert!(iguais);
+    assert!(traduzidas, "sobrou %NOME% numa variável");
     assert!(n < v, "não ficou mais rápido");
 }
 
@@ -237,6 +245,15 @@ fn o_pronto_acompanha_o_atalho_que_muda() {
         std::fs::remove_file(&l).unwrap();
         assert!(pronta(&c).is_none(), "o atalho sumiu");
     }
+}
+
+#[test]
+fn a_variavel_que_cita_outra_chega_traduzida() {
+    let l = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+    let v: Vec<Vec<u16>> = ["=C:=C:\\x", "A=%ProgramFiles%\\M;%ProgramFiles%", "B=100% de %NADA% e %a", "C=%%programfiles%", "ProgramFiles=C:\\P"].map(l).into();
+    let r: Vec<&[u16]> = v.iter().map(Vec::as_slice).collect();
+    let feito: Vec<String> = r.iter().map(|x| String::from_utf16_lossy(&traduzir(x, &r))).collect();
+    assert_eq!(feito, ["=C:=C:\\x", "A=C:\\P\\M;C:\\P", "B=100% de %NADA% e %a", "C=%C:\\P", "ProgramFiles=C:\\P"]);
 }
 
 fn micros(nome: &str, v: &mut [f64]) {

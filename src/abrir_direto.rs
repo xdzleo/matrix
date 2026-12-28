@@ -258,29 +258,68 @@ fn soma_ao_path(exe: &Path) -> Option<String> {
     })
 }
 
+/// O Windows monta o bloco em ordem, e uma variável que cita outra ainda não lida fica com o `%NOME%` escrito
+/// (o `PSModulePath` cita `%ProgramFiles%`). Aqui todas já são conhecidas. A que não existe fica como está.
+fn traduzir<'a>(linha: &'a [u16], todas: &[&[u16]]) -> std::borrow::Cow<'a, [u16]> {
+    const POR_CENTO: u16 = b'%' as u16;
+    if !linha.contains(&POR_CENTO) {
+        return linha.into();
+    }
+    let valor = |nome: &[u16]| {
+        let nome = String::from_utf16_lossy(nome).to_lowercase();
+        // As do Windows, como `=C:`, começam com o igual.
+        todas.iter().find_map(|l| {
+            let i = l.iter().skip(1).position(|c| *c == b'=' as u16)? + 1;
+            (String::from_utf16_lossy(&l[..i]).to_lowercase() == nome).then(|| &l[i + 1..])
+        })
+    };
+    let (mut saida, mut resto) = (Vec::with_capacity(linha.len() + 64), linha);
+    while let Some(a) = resto.iter().position(|c| *c == POR_CENTO) {
+        saida.extend_from_slice(&resto[..a]);
+        resto = &resto[a..];
+        let achado = resto[1..].iter().position(|c| *c == POR_CENTO).and_then(|n| Some((n, valor(&resto[1..=n])?)));
+        match achado {
+            Some((n, v)) => {
+                saida.extend_from_slice(v);
+                resto = &resto[n + 2..];
+            }
+            None => {
+                saida.push(POR_CENTO);
+                resto = &resto[1..];
+            }
+        }
+    }
+    saida.extend_from_slice(resto);
+    saida.into()
+}
+
 /// As variáveis da pessoa, lidas agora (e não as deste processo, que podem ser de horas atrás).
 unsafe fn ambiente(token: HANDLE, soma: Option<String>) -> Option<Vec<u16>> {
     use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
     let mut p = std::ptr::null_mut();
     CreateEnvironmentBlock(&mut p, token, false).ok()?;
     let mut de = p as *const u16;
-    let mut saida = Vec::with_capacity(8192);
+    let mut linhas = Vec::with_capacity(64);
     while *de != 0 {
         let mut n = 0;
         while *de.add(n) != 0 {
             n += 1;
         }
-        let linha = std::slice::from_raw_parts(de, n);
+        linhas.push(std::slice::from_raw_parts(de, n));
+        de = de.add(n + 1);
+    }
+    let mut saida = Vec::with_capacity(8192);
+    for linha in &linhas {
+        let linha = traduzir(linha, &linhas);
         match &soma {
-            Some(s) if String::from_utf16_lossy(&linha[..n.min(5)]).eq_ignore_ascii_case("path=") => {
+            Some(s) if String::from_utf16_lossy(&linha[..linha.len().min(5)]).eq_ignore_ascii_case("path=") => {
                 saida.extend_from_slice(&linha[..5]);
                 saida.extend(s.trim_end_matches(';').encode_utf16().chain([b';' as u16]));
                 saida.extend_from_slice(&linha[5..]);
             }
-            _ => saida.extend_from_slice(linha),
+            _ => saida.extend_from_slice(&linha),
         }
         saida.push(0);
-        de = de.add(n + 1);
     }
     saida.push(0);
     let _ = DestroyEnvironmentBlock(p);

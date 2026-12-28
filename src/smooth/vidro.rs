@@ -482,6 +482,46 @@ pub fn put(o: &impl Interface, name: &HSTRING, v: f32) -> Result<()> {
     o.StartAnimation(name, &a)
 }
 
+/* A MOLA QUE DERRUBAVA O COMPOSITOR DO WINDOWS (28/12/2026). Sem valor inicial, quem o lê é o dwm.exe, no quadro
+ * seguinte, e ele não confere se o dono do número ainda existe (`SampleInitialValueAndFinalValueIfNecessary`,
+ * em dwmcore.dll): uma janela fechada logo depois de começar uma mola derrubava a tela inteira por um instante.
+ * O dono fica vivo aqui até bem depois desse quadro. */
+const SEGURAR: Duration = Duration::from_millis(500);
+/// Em quanto tempo, com certeza, nada mais está seguro aqui.
+pub const SEGUROU_MS: u32 = 2 * SEGURAR.as_millis() as u32 + 50;
+thread_local! {
+    // Sem soltar no fim da thread: ali o COM dela já pode ter acabado.
+    static SEGUROS: RefCell<std::mem::ManuallyDrop<Vec<(Instant, CompositionObject)>>> = const { RefCell::new(std::mem::ManuallyDrop::new(Vec::new())) };
+}
+pub fn segurar(o: &CompositionObject) {
+    use windows::Win32::UI::WindowsAndMessaging::SetTimer;
+    SEGUROS.with(|s| {
+        let mut s = s.borrow_mut();
+        let agora = Instant::now();
+        if let Some(u) = s.last_mut().filter(|u| u.1 == *o) {
+            u.0 = agora;
+            return;
+        }
+        if s.is_empty() {
+            unsafe { SetTimer(None, 0, SEGURAR.as_millis() as u32, Some(soltar_seguros)) };
+        }
+        s.push((agora, o.clone()));
+    });
+}
+unsafe extern "system" fn soltar_seguros(_: windows::Win32::Foundation::HWND, _: u32, relogio: usize, _: u32) {
+    let velhos: Vec<_> = SEGUROS.with(|s| {
+        let mut s = s.borrow_mut();
+        let n = s.iter().take_while(|x| x.0.elapsed() >= SEGURAR).count();
+        let v = s.drain(..n).collect();
+        if s.is_empty() {
+            s.shrink_to_fit();
+            let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(None, relogio);
+        }
+        v
+    });
+    drop(velhos);
+}
+
 /// Send one number of something to a value: on a spring that starts from where it is, as fast as it
 /// moves, or from `from`; without a spring at once. It sets out `after` a while.
 pub fn go(o: &impl Interface, name: &HSTRING, from: Option<f32>, to: f32, on: Option<Spring>, after: Duration) -> Result<()> {
@@ -495,8 +535,9 @@ pub fn go(o: &impl Interface, name: &HSTRING, from: Option<f32>, to: f32, on: Op
     a.SetDampingRatio(s.zeta)?;
     a.SetPeriod(span(s.period()))?;
     a.SetFinalValue(&single(to)?)?;
-    if let Some(f) = from {
-        a.SetInitialValue(&single(f)?)?;
+    match from {
+        Some(f) => a.SetInitialValue(&single(f)?)?,
+        None => segurar(&o),
     }
     if !after.is_zero() {
         a.SetDelayTime(span(after))?;
@@ -511,4 +552,40 @@ pub fn scale(v: &impl Interface, from: Option<f32>, to: f32, on: Option<Spring>,
 /// Quick start, long soft landing.
 pub fn ease(c: &Compositor) -> Result<CubicBezierEasingFunction> {
     c.CreateCubicBezierEasingFunction(Vector2 { X: 0.16, Y: 1.0 }, Vector2 { X: 0.3, Y: 1.0 })
+}
+
+#[cfg(test)]
+mod testes_da_mola {
+    use super::*;
+
+    /// O dono de uma mola sem valor inicial sobrevive a quem o largou, e só por um instante.
+    #[test]
+    fn o_dono_da_mola_fica_ate_o_quadro_seguinte() {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let g = crate::barra_vidro::compositor().expect("o compositor");
+        let v = g.compositor.CreateContainerVisual().unwrap();
+        // Quantos o seguram: o Windows só diz ao somar mais um.
+        let donos = |v: &ContainerVisual| unsafe {
+            let u: &IUnknown = v.into();
+            (u.vtable().AddRef)(u.as_raw());
+            (u.vtable().Release)(u.as_raw())
+        };
+        let antes = donos(&v);
+        go(&v, h!("Offset.X"), None, 50., Some(Spring::new(20., 1.)), Duration::ZERO).unwrap();
+        go(&v, h!("Offset.Y"), None, 50., Some(Spring::new(20., 1.)), Duration::ZERO).unwrap();
+        assert_eq!(SEGUROS.with(|s| s.borrow().len()), 1, "as duas molas são do mesmo dono");
+        assert_eq!(donos(&v), antes + 1, "seguro");
+        let ate = Instant::now() + Duration::from_millis(SEGUROU_MS as u64 + 100);
+        while Instant::now() < ate {
+            let mut m = MSG::default();
+            unsafe {
+                while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&m);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(donos(&v), antes, "e depois se solta");
+        assert_eq!(SEGUROS.with(|s| s.borrow().len()), 0);
+    }
 }

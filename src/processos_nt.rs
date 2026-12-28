@@ -196,6 +196,16 @@ mod tests {
     #[test]
     fn as_duas_perguntas_acham_este_processo() {
         let eu = std::process::id();
+        // O Windows cobra o processador em fatias de uns 15 ms: um processo recém-nascido ainda pode ter zero.
+        let gasto = || unsafe {
+            let mut t = [FILETIME::default(); 4];
+            let [c, x, k, u] = &mut t;
+            GetProcessTimes(windows::Win32::System::Threading::GetCurrentProcess(), c, x, k, u).unwrap();
+            tempo(t[2]) + tempo(t[3])
+        };
+        while gasto() == 0 {
+            std::hint::spin_loop();
+        }
         for mut l in [Leitor::default(), Leitor::simples()] {
             let v = l.ler();
             let p = v.iter().find(|p| p.quem.pid == eu).expect("este processo está na lista");
