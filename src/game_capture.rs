@@ -56,6 +56,12 @@ fn binary() -> Result<PathBuf, String> {
 }
 /// A pasta das capturas de imagem, exista ou não.
 pub fn pasta_das_fotos() -> Option<PathBuf> { pasta(Kind::Screenshot).ok() }
+/// Guarda uma imagem PNG pronta na pasta das capturas (o recorte de tela).
+pub fn guardar_foto(png: &[u8]) -> Result<PathBuf, String> {
+    let destino = path(Kind::Screenshot)?;
+    std::fs::write(&destino, png).map_err(|e| format!("A imagem não pôde ser gravada: {e}"))?;
+    Ok(destino)
+}
 fn pasta(kind: Kind) -> Result<PathBuf, String> {
     Ok(if let Some(test) = std::env::var_os("VITRINE_CAPTURE_TEST_DIR") {
         PathBuf::from(test)

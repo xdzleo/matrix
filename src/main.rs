@@ -81,6 +81,9 @@ mod capa_ps5;
 mod cartao_360;
 mod teclado_flutuante;
 mod tecla_windows;
+mod recorte;
+mod recorte_imagem;
+mod recorte_modelo;
 mod wake;
 mod fan_nct;
 mod launchbox_fichas;
@@ -611,6 +614,7 @@ fn save_prefs(ui: &layout::UiState) {
         arranjos: ui.arranjos,
         nascer_aqui: ui.nascer_aqui,
         arquivos_win_e: ui.arquivos_win_e,
+        recorte: ui.recorte,
         achar_arquivos: ui.achar_arquivos,
         zona_morta: ui.zona_morta,
         teclado_opacidade: ui.teclado_opacidade,
@@ -3987,6 +3991,7 @@ unsafe fn run() -> windows::core::Result<()> {
     ui.arranjos = preferences.arranjos;
     ui.nascer_aqui = preferences.nascer_aqui;
     ui.arquivos_win_e = preferences.arquivos_win_e;
+    ui.recorte = preferences.recorte;
     ui.achar_arquivos = preferences.achar_arquivos;
     ui.zona_morta = preferences.zona_morta;
     ui.teclado_opacidade = preferences.teclado_opacidade;
@@ -5616,6 +5621,7 @@ unsafe fn run() -> windows::core::Result<()> {
             arquivos::vigiar();
             tecla_windows::WIN_E.store(ui.arquivos_win_e, std::sync::atomic::Ordering::Relaxed);
             arquivos::controle_e(ui.controller);
+            recorte::armar(ui.recorte && !background_test && !console_test);
             tarefas_painel::vigiar();
             // Com a opção desligada ou sem jogo, é uma comparação e mais nada.
             modo_jogo::acertar((ui.modo_jogo && active_game.is_some() && !background_test && !console_test).then(|| {
@@ -6116,7 +6122,7 @@ unsafe fn run() -> windows::core::Result<()> {
             if ui.screen==layout::Screen::SystemPanel{ui.system.snapshot.message=ui.console.message.clone();}
         }
 
-        while let Some(snapshot)=capture.poll(){
+        while let Some(snapshot)=capture.poll().or_else(||recorte::recado().map(|message|game_capture::Snapshot{message,..ui.capture.clone()})){
             if snapshot.message.starts_with("Captura salva")&&snapshot.message!=ui.capture.message {
                 let nome=snapshot.message.rsplit(['\\','/']).next().unwrap_or_default().to_string();
                 ps5_guia::avisar(&mut ui,ps5_icones::CAPTURA,"Captura salva",&nome);
@@ -11174,6 +11180,10 @@ unsafe fn run() -> windows::core::Result<()> {
                     }
                     /* TELA CHEIA SEMPRE. Desligar tira as marcas de escala que a
                      * Vitrine pôs; as resoluções corrigidas ficam (há a cópia .vitrine.bak). */
+                    (layout::SettingsSection::Tela, row) if row > settings_screen::screen_choices(&ui).len() + 7 => {
+                        ui.recorte = !ui.recorte;
+                        save_prefs(&ui);
+                    }
                     (layout::SettingsSection::Tela, row) if row > settings_screen::screen_choices(&ui).len() + 6 => {
                         ui.arquivos_win_e = !ui.arquivos_win_e;
                         save_prefs(&ui);

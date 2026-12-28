@@ -1635,6 +1635,12 @@ pub fn entrada(kind: crate::input::Kind) -> Option<Acao> {
             soltar(true);
             return None;
         }
+        // O recorte de tela: a barra sai da frente antes da foto.
+        Kind::R3 => {
+            soltar(true);
+            crate::recorte::pedir();
+            return None;
+        }
         Kind::TabPrev => unsafe {
             outra_barra(-1);
             return None;
