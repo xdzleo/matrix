@@ -4,6 +4,13 @@ use super::*;
 /// Quem viria para a frente, e quantos milissegundos depois do aperto.
 pub static TROCAS: Mutex<Vec<(usize, f64)>> = Mutex::new(Vec::new());
 
+/// Como o Win+Tab.
+pub fn fixar() {
+    FIXA.store(true, Ordering::Release);
+    ATIVA.store(true, Ordering::Release);
+    assert!(recado(COMECA, 1, 1));
+}
+
 const TODAS: u8 = ALT_TAB | WIN_V | WIN_R;
 const NADA: Presas = Presas { alt: false, ctrl: false, shift: false, win: false };
 const ALT: Presas = Presas { alt: true, ..NADA };
@@ -21,8 +28,9 @@ fn so_os_atalhos_ligados_sao_nossos() {
     assert_eq!(d(TODAS, VK_R, WIN), Faz::Abre(WIN_R));
     // Desligado, cada um volta a ser do Windows.
     assert_eq!((d(WIN_V | WIN_R, VK_TAB, ALT), d(ALT_TAB | WIN_R, VK_V, WIN), d(ALT_TAB | WIN_V, VK_R, WIN)), (Faz::Passa, Faz::Passa, Faz::Passa));
-    // Ctrl+Alt+Tab, Win+Tab, Win+Shift+V, Win+Ctrl+R, Ctrl+V e as letras sozinhas.
-    for (k, p) in [(VK_TAB, Presas { ctrl: true, ..ALT }), (VK_TAB, WIN), (VK_TAB, NADA), (VK_V, Presas { shift: true, ..WIN }), (VK_R, Presas { ctrl: true, ..WIN }), (VK_V, Presas { ctrl: true, ..NADA }), (VK_R, NADA)] {
+    assert_eq!((d(TODAS, VK_TAB, WIN), d(WIN_V, VK_TAB, WIN)), (Faz::Fixa, Faz::Passa));
+    // Ctrl+Alt+Tab, Win+Ctrl+Tab, Win+Shift+V, Win+Ctrl+R, Ctrl+V e as letras sozinhas.
+    for (k, p) in [(VK_TAB, Presas { ctrl: true, ..ALT }), (VK_TAB, Presas { ctrl: true, ..WIN }), (VK_TAB, NADA), (VK_V, Presas { shift: true, ..WIN }), (VK_R, Presas { ctrl: true, ..WIN }), (VK_V, Presas { ctrl: true, ..NADA }), (VK_R, NADA)] {
         assert_eq!(d(TODAS, k, p), Faz::Passa, "{k:?} {p:?}");
     }
 }
@@ -31,8 +39,11 @@ fn so_os_atalhos_ligados_sao_nossos() {
 fn as_setas_so_com_a_tecla_windows_sozinha() {
     let d = |o, k, p| decide(false, o, vk(k), true, false, p);
     assert_eq!([VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN].map(|k| d(WIN_SETAS, k, WIN)), [Direction::Left, Direction::Right, Direction::Up, Direction::Down].map(Faz::Seta));
-    // Win+Shift+seta e Win+Ctrl+seta (as áreas virtuais) são do Windows, e a seta sozinha é do jogo.
-    for (o, p) in [(TODAS, WIN), (WIN_SETAS, NADA), (WIN_SETAS, Presas { shift: true, ..WIN }), (WIN_SETAS, Presas { ctrl: true, ..WIN }), (WIN_SETAS, ALT)] {
+    let shift = Presas { shift: true, ..WIN };
+    assert_eq!([d(WIN_SETAS, VK_LEFT, shift), d(WIN_SETAS, VK_M, shift), d(WIN_SETAS, VK_D, WIN), d(WIN_SETAS, VK_HOME, WIN)], [Faz::Janela(Atalho::Tela(-1)), Faz::Janela(Atalho::DevolverTudo), Faz::Janela(Atalho::AreaDeTrabalho), Faz::Janela(Atalho::SoEsta)]);
+    assert_eq!([d(WIN_SETAS, VK_1, WIN), d(WIN_SETAS, VK_0, WIN), d(WIN_SETAS, VK_1, NADA), d(TODAS, VK_D, WIN), d(WIN_SETAS, VK_D, shift)], [Faz::Numero(1), Faz::Numero(10), Faz::Passa, Faz::Passa, Faz::Passa]);
+    // Win+Ctrl+seta (as áreas virtuais) são do Windows, e a seta sozinha é do jogo.
+    for (o, p) in [(TODAS, WIN), (WIN_SETAS, NADA), (WIN_SETAS, Presas { ctrl: true, ..WIN }), (WIN_SETAS, ALT)] {
         assert_eq!(d(o, VK_LEFT, p), Faz::Passa, "{o} {p:?}");
     }
     assert_eq!(decide(false, WIN_SETAS, vk(VK_LEFT), true, true, WIN), Faz::Engole, "segurada, um passo só");

@@ -886,6 +886,11 @@ pub fn tecla_do_rapido() -> bool {
     tecla(2)
 }
 
+/// Win+número: o app daquele lugar da barra (1 é o primeiro depois dos botões e dos jogos).
+pub fn tecla_do_numero(n: u8) -> bool {
+    tecla(100 + n as usize)
+}
+
 fn tecla(qual: usize) -> bool {
     JANELAS.iter().map(|j| HWND(j.load(std::sync::atomic::Ordering::Acquire) as *mut _)).any(|h| unsafe {
         !h.is_invalid() && IsWindowVisible(h).as_bool() && !IsHungAppWindow(h).as_bool() && PostMessageW(h, TECLA_WINDOWS, WPARAM(qual), LPARAM(0)).is_ok()
@@ -2166,6 +2171,18 @@ unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
                 let vistas = || b.iter().filter(|b| b.passiva || b.focada);
                 vistas().find(|b| b.tela == aqui).or_else(|| vistas().find(|b| b.principal)).or_else(|| vistas().next()).map(|b| b.tela)
             });
+            if let (Some(t), Some(n)) = (tela, wp.0.checked_sub(101)) {
+                let a = BARRAS.with(|b| {
+                    let b = b.try_borrow().ok()?;
+                    let b = b.iter().find(|b| b.tela == t)?;
+                    let i = b.itens.iter().filter(|i| !i.botao() && i.jogo.is_none()).nth(n)?;
+                    acao_de(i, b.frente, t)
+                });
+                if let Some(a) = a {
+                    pedir_acao(a);
+                }
+                return LRESULT(0);
+            }
             if let Some(t) = tela {
                 pedir_acao(match wp.0 {
                     1 => Acao::Arquivos(t),

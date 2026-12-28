@@ -92,6 +92,26 @@ pub fn seta_em(de: Lugar, para: Direction) -> Seta {
     }
 }
 
+/// Os outros atalhos de janela.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Atalho {
+    /// Win+D: some tudo, e de novo, volta tudo.
+    AreaDeTrabalho,
+    MinimizarTudo,
+    DevolverTudo,
+    /// Win+Home: as outras somem, e voltam.
+    SoEsta,
+    /// Win+Z: o arranjo seguinte com as janelas desta tela.
+    Arranjar,
+    /// Win+Shift+seta.
+    Tela(i32),
+}
+impl Atalho {
+    pub fn numa_so(self) -> bool {
+        matches!(self, Atalho::SoEsta | Atalho::Arranjar | Atalho::Tela(_))
+    }
+}
+
 /// O arranjo de que este lugar é um pedaço, e qual. Pela área: numa tela em pé as metades do arranjo são em cima
 /// e embaixo, e a da esquerda não é nenhuma delas.
 pub fn arranjo_do_lugar(livre: RECT, lugar: Lugar) -> Option<(crate::arranjo::Arranjo, usize)> {
@@ -203,6 +223,7 @@ enum Pedido {
     Andar(Direction),
     /// Win+seta: esta janela, um passo.
     Seta { janela: isize, para: Direction },
+    Atalho { janela: isize, qual: Atalho },
     /// A tecla Windows subiu depois das setas: os outros pedaços perguntam quem vai para eles.
     Perguntar,
     /// A próxima tela (+1) ou a anterior (-1), dando a volta.
@@ -250,6 +271,9 @@ pub fn andar(d: Direction) {
 }
 pub fn seta(janela: usize, para: Direction) {
     pedir(Pedido::Seta { janela: janela as isize, para });
+}
+pub fn atalho(janela: usize, qual: Atalho) {
+    pedir(Pedido::Atalho { janela: janela as isize, qual });
 }
 pub fn perguntar() {
     pedir(Pedido::Perguntar);
@@ -714,6 +738,54 @@ struct DasSetas {
     /// Cada uma como estava solta. Encaixar muda o que o Windows guarda como o tamanho normal dela, e sair do
     /// máximo a devolveria para o pedaço, e não para como a pessoa a deixou.
     soltas: Vec<(isize, RECT)>,
+    /// As que o Win+D (ou o M, ou o Home) escondeu, da de baixo para a de cima, e como estavam.
+    escondidas: Vec<(HWND, WINDOWPLACEMENT)>,
+    /// A janela do Win+Z e o arranjo dela.
+    arranjo: Option<Arrumando>,
+}
+
+unsafe fn atalho_de_janela(d: &mut DasSetas, h: HWND, qual: Atalho) {
+    match qual {
+        Atalho::Tela(n) => {
+            let telas = telas();
+            let de = onde(&telas, h);
+            if telas.len() > 1 && responde(h) {
+                levar(h, telas[(de as i32 + n).rem_euclid(telas.len() as i32) as usize].alca);
+            }
+        }
+        Atalho::Arranjar => {
+            if !d.arranjo.as_ref().is_some_and(|a| a.h == h) {
+                d.arranjo = como_esta(h).map(|p| Arrumando::nova(h, p));
+            }
+            if let Some(a) = d.arranjo.as_mut().filter(|a| responde(a.h)) {
+                arranjar_a_tela(a);
+            }
+        }
+        _ => {
+            let menos = if qual == Atalho::SoEsta { h } else { HWND::default() };
+            let a_vista: Vec<HWND> = crate::alternar::listar(HWND::default()).iter().map(|j| HWND(j.hwnd as *mut _)).filter(|j| *j != menos && responde(*j) && !IsIconic(*j).as_bool()).collect();
+            d.escondidas.retain(|(j, _)| IsIconic(*j).as_bool());
+            let devolve = match qual {
+                Atalho::DevolverTudo => true,
+                Atalho::MinimizarTudo => false,
+                // Abriu outra depois: some ela também, em vez de voltarem todas.
+                _ => a_vista.is_empty() && !d.escondidas.is_empty(),
+            };
+            if devolve {
+                for (j, antes) in d.escondidas.drain(..) {
+                    voltar_para(j, antes);
+                }
+            } else {
+                // Da de baixo para a de cima: voltando nessa ordem, a pilha fica como era.
+                for j in a_vista.into_iter().rev() {
+                    if let Some(antes) = como_esta(j) {
+                        d.escondidas.push((j, antes));
+                        let _ = ShowWindowAsync(j, SW_SHOWMINNOACTIVE);
+                    }
+                }
+            }
+        }
+    }
 }
 
 unsafe fn andar_pela_seta(d: &mut DasSetas, h: HWND, para: Direction) {
@@ -809,6 +881,7 @@ unsafe fn trabalhar(rx: mpsc::Receiver<Pedido>) {
             }
             Pedido::Seta { janela, para } => andar_pela_seta(&mut das_setas, HWND(janela as *mut _), para),
             Pedido::Perguntar => perguntar_pelos_outros(&das_setas),
+            Pedido::Atalho { janela, qual } => atalho_de_janela(&mut das_setas, HWND(janela as *mut _), qual),
             Pedido::Tela(n) => {
                 if let Some(a) = agora.as_mut().filter(|a| responde(a.h)) {
                     let telas = telas();
@@ -1181,6 +1254,33 @@ mod tests {
             seta(h.0 as usize, Direction::Down);
             bombear(400);
             assert!(IsIconic(h).as_bool(), "de solta, minimiza");
+            // Win+D: somem as duas, e voltam como estavam (a maximizada, maximizada).
+            let _ = ShowWindow(h, SW_SHOWMAXIMIZED);
+            let g = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("outra"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 300, 300, 600, 400, None, None, None, None).unwrap();
+            bombear(200);
+            let solta = molduras(g).unwrap().1;
+            let some = || (IsIconic(h).as_bool(), IsIconic(g).as_bool());
+            for (qual, quer) in [(Atalho::AreaDeTrabalho, (true, true)), (Atalho::AreaDeTrabalho, (false, false)), (Atalho::SoEsta, (true, false)), (Atalho::SoEsta, (false, false)), (Atalho::MinimizarTudo, (true, true)), (Atalho::DevolverTudo, (false, false))] {
+                atalho(g.0 as usize, qual);
+                let t = std::time::Instant::now();
+                while some() != quer {
+                    assert!(t.elapsed().as_secs() < 3, "{qual:?}: {:?}", some());
+                    bombear(2);
+                }
+                bombear(120);
+                assert!(some() == quer && (quer.0 || IsZoomed(h).as_bool()) && (quer.1 || molduras(g).unwrap().1 == solta), "{qual:?}");
+            }
+            // Win+Z: as duas lado a lado.
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            bombear(150);
+            atalho(g.0 as usize, Atalho::Arranjar);
+            let t = std::time::Instant::now();
+            let lado = |j: HWND| { let t = telas(); medir(j, &t[onde(&t, j)]) };
+            while (lado(g), lado(h)) != (Lugar::Esquerda, Lugar::Direita) {
+                assert!(t.elapsed().as_secs() < 3, "{:?} {:?}", lado(g), lado(h));
+                bombear(2);
+            }
+            let _ = DestroyWindow(g);
             let _ = DestroyWindow(h);
         }
     }

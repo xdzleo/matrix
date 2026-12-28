@@ -655,6 +655,7 @@ fn save_prefs(ui: &layout::UiState) {
         copiados: ui.copiados,
         executar: ui.executar,
         win_setas: ui.win_setas,
+        atalhos_sempre: ui.atalhos_sempre,
         icones_relogio: ui.icones_relogio,
         avisos_de_fora: ui.avisos_de_fora,
         achar_arquivos: ui.achar_arquivos,
@@ -4066,6 +4067,7 @@ unsafe fn run() -> windows::core::Result<()> {
     ui.copiados = preferences.copiados;
     ui.executar = preferences.executar;
     ui.win_setas = preferences.win_setas;
+    ui.atalhos_sempre = preferences.atalhos_sempre;
     ui.icones_relogio = preferences.icones_relogio;
     ui.avisos_de_fora = preferences.avisos_de_fora;
     ui.achar_arquivos = preferences.achar_arquivos;
@@ -5780,6 +5782,7 @@ unsafe fn run() -> windows::core::Result<()> {
             barra_console::atualizar(tela_console, ui.esconder_barra && livre && !background_test && !console_test, outras);
             copiados_vidro::vigiar();
             executar_vidro::vigiar();
+            teclas::SEMPRE.store(ui.atalhos_sempre, std::sync::atomic::Ordering::Release);
             teclas::acertar(if background_test || console_test { 0 } else { teclas::opcoes(&ui) }, hwnd, &game_roots);
             tecla_windows::armar(!background_test && !console_test && (teclas::quer_gancho() || !barra_console::telas_a_vista().is_empty()));
             arrasto::acertar(ui.arranjos && !background_test && !console_test, ui.nascer_aqui && !background_test && !console_test);
@@ -11376,6 +11379,10 @@ unsafe fn run() -> windows::core::Result<()> {
                     }
                     /* TELA CHEIA SEMPRE. Desligar tira as marcas de escala que a
                      * Vitrine pôs; as resoluções corrigidas ficam (há a cópia .vitrine.bak). */
+                    (layout::SettingsSection::Tela, row) if row > settings_screen::screen_choices(&ui).len() + 16 => {
+                        ui.atalhos_sempre = !ui.atalhos_sempre;
+                        save_prefs(&ui);
+                    }
                     (layout::SettingsSection::Tela, row) if row > settings_screen::screen_choices(&ui).len() + 15 => {
                         ui.win_setas = !ui.win_setas;
                         save_prefs(&ui);

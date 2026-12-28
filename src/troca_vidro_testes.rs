@@ -178,6 +178,16 @@ fn a_troca_de_verdade() {
         assert!(!toca(VK_LMENU, false, false) && toca(VK_TAB, false, false));
         bombear_ate("a troca", || trocas() == 102);
 
+        // A do Win+Tab fica aberta sem tecla nenhuma, e o Enter escolhe. Aqui ninguém segura a tecla Windows: vai pelo recado.
+        teclas::testes::fixar();
+        bombear_ate("a do Win+Tab abrir", aberto);
+        bombear(900);
+        assert!(aberto() && !toca(VK_LMENU, false, false), "soltar não escolhe");
+        bombear(300);
+        let n = trocas();
+        assert!(aberto() && toca(VK_RIGHT, true, false) && toca(VK_RIGHT, false, false) && toca(VK_RETURN, true, false) && toca(VK_RETURN, false, false));
+        bombear_ate("o Enter trocar", || trocas() == n + 1 && !aberto());
+
         // Desligado: nada sobra.
         teclas::destruir();
         assert!(!teclas::quer_gancho() && !toca(VK_TAB, true, true));

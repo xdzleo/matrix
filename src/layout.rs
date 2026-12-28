@@ -2070,6 +2070,7 @@ pub struct UiState {
     pub copiados: bool,
     pub executar: bool,
     pub win_setas: bool,
+    pub atalhos_sempre: bool,
     /// Os ícones de perto do relógio e os avisos dos outros programas (ver `bandeja` e `avisos_de_fora`).
     pub icones_relogio: bool,
     pub avisos_de_fora: bool,
@@ -2316,6 +2317,7 @@ impl Default for UiState {
             copiados: false,
             executar: false,
             win_setas: false,
+            atalhos_sempre: false,
             icones_relogio: false,
             avisos_de_fora: false,
             achar_arquivos: true,

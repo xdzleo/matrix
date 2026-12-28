@@ -1,5 +1,5 @@
 //! OS ATALHOS DO WINDOWS QUE SÃO DO MATRIX: Alt+Tab (`troca_vidro`), Win+V (`copiados`), Win+R (`executar`)
-//! e Win+setas (`encaixe`), cada um com a sua opção. Desligado, a tecla passa e o do Windows responde. O gancho é o de `tecla_windows`:
+//! e Win+setas com os outros de janela (`encaixe`), cada um com a sua opção. Desligado, a tecla passa e o do Windows responde. O gancho é o de `tecla_windows`:
 //! um só para todos, e ele sai quando o Matrix sai (ou cai), e as teclas voltam a ser do Windows.
 //!
 //! O GANCHO SÓ ANOTA. O teclado do PC inteiro espera por ele: aqui se decide com o que já está na memória e se
@@ -12,8 +12,11 @@
 //! que se estava segue na frente até a troca, e Esc não tem nada a desfazer. Por isso a `saida_da_pessoa` e a
 //! guarda da frente veem só uma troca de janela, com o gesto anotado antes, como a do Alt+Tab do Windows.
 //!
+//! O WIN+TAB é a mesma escolha, que fica aberta sem ninguém segurar tecla: setas, Tab, Enter, Esc e o mouse.
+//!
 //! QUANDO É DO WINDOWS: jogo em tela cheia exclusiva ou com anti-cheat na frente (nesse, nem o gancho por estes
 //! atalhos existe), e toda vez que o vidro não abrir: a tecla segurada é devolvida, e o Alt+Tab dele abre no lugar.
+use crate::encaixe::Atalho;
 use crate::input::Direction;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -52,6 +55,11 @@ static ENGOLIDAS: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
 static ENGOLIU_EM: AtomicU32 = AtomicU32::new(0);
 /// Uma seta arrumou a janela, e a tecla Windows continua apertada: solta, os outros pedaços perguntam.
 static ARRUMOU: AtomicBool = AtomicBool::new(false);
+/// A escolha de agora fica aberta sozinha: é a do Win+Tab.
+static FIXA: AtomicBool = AtomicBool::new(false);
+/// A pessoa quer os atalhos também em jogo com anti-cheat (Configurações > Tela). O gancho só ouve o teclado e não
+/// toca no jogo, mas quem decide o que é trapaça é o anti-cheat: por isso é uma escolha dela, desligada de fábrica.
+pub static SEMPRE: AtomicBool = AtomicBool::new(false);
 /// O jogo da frente tem anti-cheat.
 static PROTEGIDO: AtomicBool = AtomicBool::new(false);
 /// Quando o Alt+Tab de agora foi apertado (relógio de alta precisão).
@@ -86,6 +94,11 @@ enum Faz {
     Solta,
     Abre(u8),
     Seta(Direction),
+    /// Win+Tab: a escolha que fica aberta.
+    Fixa,
+    Janela(Atalho),
+    /// Win+número: o app daquele lugar da barra.
+    Numero(u8),
 }
 
 fn e_alt(vk: u32) -> bool {
@@ -94,6 +107,23 @@ fn e_alt(vk: u32) -> bool {
 
 fn seta(vk: u32) -> Option<Direction> {
     [(VK_LEFT, Direction::Left), (VK_RIGHT, Direction::Right), (VK_UP, Direction::Up), (VK_DOWN, Direction::Down)].into_iter().find(|(k, _)| k.0 as u32 == vk).map(|(_, d)| d)
+}
+
+/// Win+letra (ou Home, ou número), e com o Shift.
+fn de_janela(vk: u32, shift: bool) -> Option<Faz> {
+    let k = VIRTUAL_KEY(vk as u16);
+    Some(match (k, shift) {
+        (VK_D, false) => Faz::Janela(Atalho::AreaDeTrabalho),
+        (VK_M, false) => Faz::Janela(Atalho::MinimizarTudo),
+        (VK_M, true) => Faz::Janela(Atalho::DevolverTudo),
+        (VK_HOME, false) => Faz::Janela(Atalho::SoEsta),
+        (VK_Z, false) => Faz::Janela(Atalho::Arranjar),
+        (VK_LEFT, true) => Faz::Janela(Atalho::Tela(-1)),
+        (VK_RIGHT, true) => Faz::Janela(Atalho::Tela(1)),
+        // O zero é o décimo.
+        (k, false) if (VK_0.0..=VK_9.0).contains(&k.0) => Faz::Numero(if k == VK_0 { 10 } else { (k.0 - VK_0.0) as u8 }),
+        _ => return None,
+    })
 }
 
 fn modificadora(vk: u32) -> bool {
@@ -128,11 +158,15 @@ fn decide(ativa: bool, opcoes: u8, vk: u32, desce: bool, engolida: bool, p: Pres
     if e(VK_TAB) && opcoes & ALT_TAB != 0 && p.alt && !p.ctrl && !p.win {
         return Faz::Comeca(lado);
     }
+    if e(VK_TAB) && opcoes & ALT_TAB != 0 && p.win && !p.alt && !p.ctrl && !p.shift {
+        return Faz::Fixa;
+    }
     let so_win = p.win && !p.alt && !p.ctrl && !p.shift;
     match () {
         _ if e(VK_V) && so_win && opcoes & WIN_V != 0 => Faz::Abre(WIN_V),
         _ if e(VK_R) && so_win && opcoes & WIN_R != 0 => Faz::Abre(WIN_R),
-        _ => seta(vk).filter(|_| so_win && opcoes & WIN_SETAS != 0).map_or(Faz::Passa, Faz::Seta),
+        _ if opcoes & WIN_SETAS == 0 || !p.win || p.alt || p.ctrl => Faz::Passa,
+        _ => seta(vk).filter(|_| so_win).map(Faz::Seta).or_else(|| de_janela(vk, p.shift)).unwrap_or(Faz::Passa),
     }
 }
 
@@ -158,7 +192,7 @@ pub unsafe fn gancho(k: &KBDLLHOOKSTRUCT, desce: bool) -> bool {
     }
     let alt = e_alt(vk);
     // Quase toda tecla sai aqui, sem perguntar nada ao Windows.
-    if !ativa && !engolida && !alt && ![VK_TAB, VK_V, VK_R].iter().any(|t| t.0 as u32 == vk) && !(seta(vk).is_some() && OPCOES.load(Ordering::Relaxed) & WIN_SETAS != 0) {
+    if !ativa && !engolida && !alt && ![VK_TAB, VK_V, VK_R].iter().any(|t| t.0 as u32 == vk) && !(OPCOES.load(Ordering::Relaxed) & WIN_SETAS != 0 && (seta(vk).is_some() || de_janela(vk, false).is_some())) {
         if !desce && [VK_LWIN, VK_RWIN].iter().any(|t| t.0 as u32 == vk) && ARRUMOU.swap(false, Ordering::AcqRel) {
             crate::encaixe::perguntar();
         }
@@ -172,8 +206,21 @@ pub unsafe fn gancho(k: &KBDLLHOOKSTRUCT, desce: bool) -> bool {
     if !ativa && !engolida && (alt || !desce || opcoes == 0) {
         return false;
     }
+    // As letras e os números são de quem digita: sem a tecla Windows, acabou aqui.
+    if !ativa && !engolida && desce && de_janela(vk, false).is_some() && !baixa(VK_LWIN) && !baixa(VK_RWIN) {
+        return false;
+    }
     let p = if desce { Presas { alt: k.flags.0 & LLKHF_ALTDOWN.0 != 0, ctrl: baixa(VK_CONTROL), shift: baixa(VK_SHIFT), win: baixa(VK_LWIN) || baixa(VK_RWIN) } } else { Presas::default() };
+    let fixa = ativa && FIXA.load(Ordering::Relaxed);
     let foi = match decide(ativa, opcoes, vk, desce, engolida, p) {
+        // Na do Win+Tab ninguém segura tecla: soltar não escolhe, e outro Win+Tab a fecha.
+        Faz::Solta if fixa => return false,
+        Faz::Engole if fixa && desce && [VK_LWIN, VK_RWIN].iter().any(|t| t.0 as u32 == vk) => return false,
+        Faz::Passo(_) if fixa && p.win && !engolida => {
+            ATIVA.store(false, Ordering::Release);
+            sem_funcao();
+            recado(DESISTIU, 0, 0)
+        }
         Faz::Passa => return false,
         Faz::Engole => true,
         Faz::Solta => {
@@ -187,6 +234,7 @@ pub unsafe fn gancho(k: &KBDLLHOOKSTRUCT, desce: bool) -> bool {
                 return false;
             }
             APERTOU.store(crate::input::qpc(), Ordering::Relaxed);
+            FIXA.store(false, Ordering::Release);
             ATIVA.store(true, Ordering::Release);
             let foi = recado(COMECA, lado, 0);
             if foi {
@@ -213,6 +261,36 @@ pub unsafe fn gancho(k: &KBDLLHOOKSTRUCT, desce: bool) -> bool {
             let foi = !crate::guarda_tv::armada() && pedir(qual);
             if foi {
                 sem_funcao();
+            }
+            foi
+        }
+        Faz::Fixa => {
+            APERTOU.store(crate::input::qpc(), Ordering::Relaxed);
+            FIXA.store(true, Ordering::Release);
+            ATIVA.store(true, Ordering::Release);
+            let foi = !crate::guarda_tv::armada() && recado(COMECA, 1, 1);
+            if foi {
+                sem_funcao();
+            } else {
+                ATIVA.store(false, Ordering::Release);
+            }
+            foi
+        }
+        Faz::Numero(n) => {
+            let foi = !crate::guarda_tv::armada() && crate::barra_console::tecla_do_numero(n);
+            if foi {
+                sem_funcao();
+            }
+            foi
+        }
+        Faz::Janela(a) => {
+            // As que mexem numa janela só precisam dela; as que mexem em todas, não.
+            let h = que_se_arruma();
+            let foi = !crate::guarda_tv::armada() && (h.is_some() || !a.numa_so());
+            if foi {
+                sem_funcao();
+                crate::saida_da_pessoa::arrumou(h.map_or(0, |h| h.0 as usize));
+                crate::encaixe::atalho(h.map_or(0, |h| h.0 as usize), a);
             }
             foi
         }
@@ -391,6 +469,9 @@ struct Troca {
     pedido: Option<Instant>,
     /// O Alt já estava solto na ronda passada.
     solto: bool,
+    fixa: bool,
+    /// A pessoa mandou fechar uma: a frente muda por isso, e não porque ela foi a outro lugar.
+    fechou: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -414,10 +495,11 @@ unsafe fn da_frente() -> HWND {
 }
 
 impl Trabalho {
-    unsafe fn comecar(&mut self, lado: i32) {
+    unsafe fn comecar(&mut self, lado: i32, fixa: bool) {
         self.largar();
         if PROTEGIDO.load(Ordering::Relaxed) || exclusiva() {
-            return devolver(lado);
+            // Em cima de uma tela exclusiva nenhum vidro aparece, e o Win+Tab não tem troca rápida para fazer.
+            return if fixa { ATIVA.store(false, Ordering::Release) } else { devolver(lado) };
         }
         let frente = da_frente().0 as usize;
         let topo = |h: usize| GetWindowLongW(HWND(h as *mut _), GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
@@ -427,7 +509,10 @@ impl Trabalho {
             return;
         }
         self.vez = self.vez.wrapping_add(1);
-        self.troca = Some(Troca { vez: self.vez, i: primeira(&lista, frente, lado), lista, pedido: None, solto: false });
+        self.troca = Some(Troca { vez: self.vez, i: primeira(&lista, frente, lado), lista, pedido: None, solto: false, fixa, fechou: None });
+        if fixa {
+            return self.mostrar();
+        }
         self.espera = SetTimer(None, 0, ESPERA, None);
     }
 
@@ -459,12 +544,13 @@ impl Trabalho {
     unsafe fn rondar(&mut self) {
         let Some(t) = &mut self.troca else { return };
         if ABRIU.load(Ordering::Acquire) != t.vez && t.pedido.is_some_and(|p| p.elapsed() > DESISTE) {
-            eprintln!("teclas: o vidro não abriu; o Alt+Tab é do Windows");
+            eprintln!("teclas: o vidro não abriu");
+            let fixa = t.fixa;
             self.largar();
-            return devolver(1);
+            return if fixa { ATIVA.store(false, Ordering::Release) } else { devolver(1) };
         }
         // Solto noutra área de trabalho (a do Ctrl+Alt+Del): ninguém escolheu nada.
-        let solto = !cfg!(test) && GetAsyncKeyState(VK_MENU.0 as i32) >= 0;
+        let solto = !cfg!(test) && !t.fixa && GetAsyncKeyState(VK_MENU.0 as i32) >= 0;
         if solto && t.solto {
             ATIVA.store(false, Ordering::Release);
             return self.largar();
@@ -513,8 +599,11 @@ impl Trabalho {
         }
     }
 
-    unsafe fn fechar(&self, qual: i32) {
-        if let Some(h) = self.troca.as_ref().and_then(|t| t.lista.get(if qual < 0 { t.i } else { qual as usize })) {
+    unsafe fn fechar(&mut self, qual: i32) {
+        if let Some(h) = self.troca.as_mut().and_then(|t| {
+            t.fechou = Some(Instant::now());
+            t.lista.get(if qual < 0 { t.i } else { qual as usize })
+        }) {
             crate::alternar::fechar(*h);
         }
     }
@@ -561,7 +650,12 @@ impl Trabalho {
     unsafe fn na_frente(&mut self, h: HWND) {
         let dona = GetAncestor(h, GA_ROOTOWNER);
         usou(&mut self.usadas, dona.0 as usize);
-        let sim = self.com_anti_cheat(dona);
+        // Com a do Win+Tab aberta, a pessoa clicou noutro lugar: acabou.
+        if self.troca.as_ref().is_some_and(|t| t.fixa && t.pedido.is_some_and(|p| p.elapsed() > Duration::from_millis(300)) && t.fechou.is_none_or(|f| f.elapsed() > Duration::from_secs(2))) {
+            ATIVA.store(false, Ordering::Release);
+            self.largar();
+        }
+        let sim = !SEMPRE.load(Ordering::Acquire) && self.com_anti_cheat(dona);
         if PROTEGIDO.swap(sim, Ordering::AcqRel) != sim {
             // O laço põe ou tira o gancho.
             crate::wake::notify();
@@ -685,7 +779,7 @@ unsafe fn trabalhar(pronta: std::sync::mpsc::Sender<u32>) {
     while GetMessageW(&mut m, None, 0, 0).0 > 0 {
         let (w, l) = (m.wParam.0 as i32, m.lParam.0 as i32);
         match m.message {
-            COMECA => com(&mut |t| t.comecar(w)),
+            COMECA => com(&mut |t| t.comecar(w, l != 0)),
             PASSO => com(&mut |t| t.passo(w, l != 0)),
             ANDA if l == 0 => com(&mut |t| t.passo(w, false)),
             // Quem sabe o que está em cima e embaixo é o desenho.
@@ -701,9 +795,9 @@ unsafe fn trabalhar(pronta: std::sync::mpsc::Sender<u32>) {
             }
             DESISTIU => com(&mut |t| t.largar()),
             FALHOU => com(&mut |t| {
-                if t.troca.as_ref().is_some_and(|t| t.vez == w as u32) {
+                if let Some(fixa) = t.troca.as_ref().filter(|t| t.vez == w as u32).map(|t| t.fixa) {
                     t.largar();
-                    devolver(1);
+                    if fixa { ATIVA.store(false, Ordering::Release) } else { devolver(1) }
                 }
             }),
             WM_TIMER if m.hwnd.0.is_null() => com(&mut |t| t.relogio(m.wParam.0)),

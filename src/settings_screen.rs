@@ -669,9 +669,15 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
                 ),
             }
         }
+        (Section::Tela, i) if i > screen_choices(ui).len() + 16 => (
+            "Atalhos do Matrix em jogo com anti-cheat",
+            "O Matrix só ouve o teclado e não toca no jogo, mas quem decide é o anti-cheat: o risco é seu. Desligado, nesses jogos os atalhos são do Windows.",
+            icon::APPS,
+            End::Toggle(ui.atalhos_sempre),
+        ),
         (Section::Tela, i) if i > screen_choices(ui).len() + 15 => (
-            "Win+setas do Matrix",
-            "Encaixa a janela em metades e quartos, passa de um monitor para o outro e, ao soltar, mostra as outras janelas para encher o resto da tela.",
+            "Win+setas e os atalhos de janela do Matrix",
+            "Encaixar, Win+D, Win+M, Win+Home, Win+Z, Win+Shift+setas e Win+números. Ao soltar as setas, as outras janelas enchem o resto da tela.",
             icon::APPS,
             End::Toggle(ui.win_setas),
         ),
@@ -700,7 +706,7 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
             End::Toggle(ui.copiados),
         ),
         (Section::Tela, i) if i > screen_choices(ui).len() + 10 => (
-            "Alt+Tab do Matrix",
+            "Alt+Tab e Win+Tab do Matrix",
             "A troca de janela do teclado em vidro, com a imagem ao vivo de cada uma. Em jogo com tela exclusiva ou anti-cheat, responde a do Windows.",
             icon::APPS,
             End::Toggle(ui.alt_tab),
@@ -944,7 +950,7 @@ pub fn action_count(section: Section, ui: &UiState) -> usize {
     match section {
         Section::Fontes => FONTES_ACTIONS + ui.sources.len(),
         Section::Xbox => XBOX_ACTIONS + ui.loja_contas.len() + ui.xbox_contas.len(),
-        Section::Tela => screen_choices(ui).len() + 17,
+        Section::Tela => screen_choices(ui).len() + 18,
         Section::Bloqueio => ui.tranca.bloqueio.len(),
         Section::Energia => ui.tranca.energia.len(),
         Section::Controle => section.actions() + ui.aparelhos.len() + crate::baterias::sem_linha(&ui.aparelhos, &ui.baterias).count(),
