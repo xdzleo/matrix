@@ -9,7 +9,7 @@
 //! NASCENDO: com mais de uma tela, o app vem para a tela em que a pessoa estava (`nasce_aqui`).
 //!
 //! NUMA THREAD PRÓPRIA, que dorme. Os avisos são do `SetWinEventHook`; o cursor só é olhado enquanto há uma
-//! janela na mão, e o gancho das janelas que nascem só existe com duas telas ou mais. Nada aqui segura o
+//! janela na mão, e o gancho das janelas que nascem só existe com "o app nasce na tela em que você está" ligado. Nada aqui segura o
 //! arrasto: quem move a janela é o Windows, e a gente só olha.
 use crate::arranjo::{self, Alvo, Paleta};
 use crate::nasce_aqui::{self, Nova, Rastro};
@@ -302,7 +302,12 @@ impl Estado {
     /// Os ganchos de acordo com o que está ligado.
     unsafe fn ligar(&mut self) {
         let fora = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
-        let quer = [ARRANJOS.load(Ordering::Acquire), NASCER.load(Ordering::Acquire) && TELAS.load(Ordering::Acquire) > 1];
+        // Com uma tela só também: a janela que nasce vai para onde a pessoa deixou a última (`lugar_dos_apps`).
+        let quer = [ARRANJOS.load(Ordering::Acquire), NASCER.load(Ordering::Acquire)];
+        let varias = TELAS.load(Ordering::Acquire) > 1;
+        if self.passo_em.is_some() != (quer[1] && varias) {
+            self.passo_em = (quer[1] && varias).then(Instant::now);
+        }
         let quais = [(EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND), (EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW)];
         for i in 0..2 {
             let tem = !self.ganchos[i].is_invalid();
@@ -312,7 +317,6 @@ impl Estado {
                     // As que já estavam abertas não são novas.
                     self.vistas = crate::alternar::listar(HWND::default()).iter().map(|j| (j.hwnd, crate::bridge_win::dono(HWND(j.hwnd as *mut _)))).collect();
                     self.rastro = Rastro::default();
-                    self.passo_em = Some(Instant::now());
                 }
             } else if !quer[i] && tem {
                 let _ = UnhookWinEvent(std::mem::take(&mut self.ganchos[i]));
@@ -320,7 +324,6 @@ impl Estado {
                     (self.mao, self.tela) = (None, None);
                     crate::arranjo_completar::fechar();
                 } else {
-                    self.passo_em = None;
                     self.esperando.clear();
                     self.vistas.clear();
                 }
@@ -494,7 +497,7 @@ impl Estado {
     }
 
     unsafe fn nasceu(&mut self, h: HWND) {
-        if self.passo_em.is_none() || !GetWindow(h, GW_OWNER).unwrap_or_default().0.is_null() {
+        if self.ganchos[1].is_invalid() || !GetWindow(h, GW_OWNER).unwrap_or_default().0.is_null() {
             return;
         }
         let pid = crate::bridge_win::dono(h);
@@ -544,8 +547,12 @@ impl Estado {
             if crate::game_session::pid_pode_ser_jogo(pid) {
                 return false;
             }
-            let Some(nasceu) = crate::bridge_win::nascido(pid) else { return false };
-            let Some(para) = nasce_aqui::destino(Nova { tela, agora: hora(), nasceu, do_mesmo: e.do_mesmo }, rastro) else { return false };
+            let para = crate::bridge_win::nascido(pid).and_then(|nasceu| nasce_aqui::destino(Nova { tela, agora: hora(), nasceu, do_mesmo: e.do_mesmo }, rastro));
+            // A que o programa abriu de dentro dele, ele mesmo põe no lugar.
+            if !e.do_mesmo {
+                crate::encaixe::renascer(e.h.0 as usize, para.unwrap_or(tela));
+            }
+            let Some(para) = para else { return false };
             crate::encaixe::levar_para(e.h.0 as usize, para);
             (e.levada, e.olhar_em) = (Some(para), agora + Duration::from_millis(400));
             true

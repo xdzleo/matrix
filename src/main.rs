@@ -103,6 +103,7 @@ mod troca_viva;
 mod smooth;
 mod encaixe;
 mod memoria_telas;
+mod lugar_dos_apps;
 #[cfg(test)]
 mod teste_duas_telas;
 mod capa_ps5;
@@ -657,6 +658,7 @@ fn save_prefs(ui: &layout::UiState) {
         executar: ui.executar,
         win_setas: ui.win_setas,
         atalhos_sempre: ui.atalhos_sempre,
+        sem_exclusiva: ui.sem_exclusiva,
         icones_relogio: ui.icones_relogio,
         avisos_de_fora: ui.avisos_de_fora,
         achar_arquivos: ui.achar_arquivos,
@@ -4069,6 +4071,8 @@ unsafe fn run() -> windows::core::Result<()> {
     ui.executar = preferences.executar;
     ui.win_setas = preferences.win_setas;
     ui.atalhos_sempre = preferences.atalhos_sempre;
+    ui.sem_exclusiva = preferences.sem_exclusiva;
+    tela_cheia::sem_exclusiva(ui.sem_exclusiva);
     ui.icones_relogio = preferences.icones_relogio;
     ui.avisos_de_fora = preferences.avisos_de_fora;
     ui.achar_arquivos = preferences.achar_arquivos;
@@ -11380,6 +11384,11 @@ unsafe fn run() -> windows::core::Result<()> {
                     }
                     /* TELA CHEIA SEMPRE. Desligar tira as marcas de escala que a
                      * Vitrine pôs; as resoluções corrigidas ficam (há a cópia .vitrine.bak). */
+                    (layout::SettingsSection::Tela, row) if row > settings_screen::screen_choices(&ui).len() + 17 => {
+                        ui.sem_exclusiva = !ui.sem_exclusiva;
+                        tela_cheia::sem_exclusiva(ui.sem_exclusiva);
+                        save_prefs(&ui);
+                    }
                     (layout::SettingsSection::Tela, row) if row > settings_screen::screen_choices(&ui).len() + 16 => {
                         ui.atalhos_sempre = !ui.atalhos_sempre;
                         save_prefs(&ui);

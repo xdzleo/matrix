@@ -40,6 +40,13 @@ pub fn ligada() -> bool {
     LIGADA.load(Ordering::Acquire)
 }
 
+/// "Tela cheia sem borda no lugar da exclusiva". Na exclusiva o jogo é dono do monitor, e nada do Matrix aparece por
+/// cima. Muda só a opção que o próprio jogo guarda (Unreal 4/5 e Unity), com a cópia de sempre ao lado.
+static SEM_EXCLUSIVA: AtomicBool = AtomicBool::new(false);
+pub fn sem_exclusiva(sim: bool) {
+    SEM_EXCLUSIVA.store(sim, Ordering::Release);
+}
+
 fn pasta() -> PathBuf {
     std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("Vitrine")
 }
@@ -309,11 +316,11 @@ fn regra_ue3(w: u32, h: u32) -> impl Fn(&str, &str) -> Option<String> {
 }
 
 /// Unreal 4/5: GameUserSettings. Modo 2 (janela) vira 1 (tela cheia sem bordas).
-fn regra_ue4(w: u32, h: u32) -> impl Fn(&str, &str) -> Option<String> {
+fn regra_ue4(w: u32, h: u32, sem_exclusiva: bool) -> impl Fn(&str, &str) -> Option<String> {
     move |k, v| match k.to_ascii_lowercase().as_str() {
         "resolutionsizex" | "lastuserconfirmedresolutionsizex" | "desiredscreenwidth" => Some(w.to_string()),
         "resolutionsizey" | "lastuserconfirmedresolutionsizey" | "desiredscreenheight" => Some(h.to_string()),
-        "fullscreenmode" | "lastconfirmedfullscreenmode" | "preferredfullscreenmode" if v == "2" => Some("1".into()),
+        "fullscreenmode" | "lastconfirmedfullscreenmode" | "preferredfullscreenmode" if v == "2" || sem_exclusiva && v == "0" => Some("1".into()),
         _ => None,
     }
 }
@@ -403,7 +410,7 @@ fn unreal4(raiz: &Path, exes: &[PathBuf], w: u32, h: u32, feito: &mut Vec<String
             for plataforma in ["Windows", "WindowsNoEditor", "WinGDK"] {
                 let p = base.join(&projeto).join("Saved").join("Config").join(plataforma).join("GameUserSettings.ini");
                 if p.is_file() {
-                    aplicar_ini(&p, "", regra_ue4(w, h), feito);
+                    aplicar_ini(&p, "", regra_ue4(w, h, SEM_EXCLUSIVA.load(Ordering::Acquire)), feito);
                 }
             }
         }
@@ -460,7 +467,7 @@ fn unity(raiz: &Path, exes: &[PathBuf], w: u32, h: u32, feito: &mut Vec<String>)
                     Some(w)
                 } else if baixo.starts_with("screenmanager resolution height") {
                     Some(h)
-                } else if baixo.starts_with("screenmanager fullscreen mode") && valor == 3 {
+                } else if baixo.starts_with("screenmanager fullscreen mode") && (valor == 3 || valor == 0 && SEM_EXCLUSIVA.load(Ordering::Acquire)) {
                     Some(1) // janela → tela cheia em janela, a que ocupa o monitor
                 } else if baixo.starts_with("screenmanager is fullscreen mode") && valor == 0 {
                     Some(1)
@@ -677,8 +684,10 @@ mod tests {
     #[test]
     fn unreal4_leva_a_janela_para_tela_cheia_e_mantem_a_exclusiva() {
         let ini = "[/Script/Engine.GameUserSettings]\nResolutionSizeX=1280\nResolutionSizeY=720\nFullscreenMode=2\nLastConfirmedFullscreenMode=0\nbUseVSync=False\n";
-        let novo = editar_ini(ini, "", regra_ue4(3840, 2160)).unwrap();
+        let novo = editar_ini(ini, "", regra_ue4(3840, 2160, false)).unwrap();
         assert!(novo.contains("ResolutionSizeX=3840\nResolutionSizeY=2160\nFullscreenMode=1\nLastConfirmedFullscreenMode=0\nbUseVSync=False"));
+        // Só com a opção ligada a exclusiva vira a sem borda.
+        assert!(editar_ini(ini, "", regra_ue4(3840, 2160, true)).unwrap().contains("LastConfirmedFullscreenMode=1"));
     }
 
     #[test]

@@ -226,6 +226,8 @@ enum Pedido {
     /// Win+seta: esta janela, um passo.
     Seta { janela: isize, para: Direction },
     Atalho { janela: isize, qual: Atalho },
+    /// Acabou de nascer: para onde a pessoa deixou a última deste programa, nesta tela.
+    Renascer { janela: isize, tela: isize },
     /// Solta na beira desta tela.
     Por { janela: isize, tela: isize, lugar: Lugar },
     /// A tecla Windows subiu depois das setas: os outros pedaços perguntam quem vai para eles.
@@ -278,6 +280,9 @@ pub fn seta(janela: usize, para: Direction) {
 }
 pub fn atalho(janela: usize, qual: Atalho) {
     pedir(Pedido::Atalho { janela: janela as isize, qual });
+}
+pub fn renascer(janela: usize, tela: isize) {
+    pedir(Pedido::Renascer { janela: janela as isize, tela });
 }
 pub fn por_no_lugar(janela: usize, tela: isize, lugar: Lugar) {
     pedir(Pedido::Por { janela: janela as isize, tela, lugar });
@@ -974,11 +979,12 @@ unsafe fn trabalhar(rx: mpsc::Receiver<Pedido>) {
     let mut juntadas: Vec<(HWND, isize, WINDOWPLACEMENT)> = Vec::new();
     let mut memoria = crate::memoria_telas::Memoria::default();
     let mut nomes: Nomes = (Vec::new(), Default::default());
+    let mut lugares = if cfg!(test) { Default::default() } else { crate::lugar_dos_apps::Lugares::abrir(crate::session_store::directory().join("lugares-dos-apps.txt")) };
     while let Ok(p) = rx.recv() {
         match p {
             Pedido::Lembrar => {
                 LEMBRANDO.store(false, std::sync::atomic::Ordering::Release);
-                lembrar_agora(&mut memoria, &mut nomes);
+                lembrar_agora(&mut memoria, &mut nomes, &mut lugares);
                 continue; // nada mudou para a tela: não acorda o laço
             }
             Pedido::Comecar(h) => {
@@ -1001,6 +1007,7 @@ unsafe fn trabalhar(rx: mpsc::Receiver<Pedido>) {
             }
             Pedido::Seta { janela, para } => andar_pela_seta(&mut das_setas, HWND(janela as *mut _), para),
             Pedido::Perguntar => perguntar_pelos_outros(&das_setas),
+            Pedido::Renascer { janela, tela } => renascer_agora(&mut lugares, HWND(janela as *mut _), tela),
             Pedido::Por { janela, tela, lugar } => {
                 let h = HWND(janela as *mut _);
                 let telas = telas();
@@ -1141,7 +1148,47 @@ unsafe fn trabalhar(rx: mpsc::Receiver<Pedido>) {
 /// só é lido de novo quando o arranjo muda.
 type Nomes = (Vec<(isize, RECT)>, std::collections::HashMap<isize, String>);
 
-unsafe fn lembrar_agora(memoria: &mut crate::memoria_telas::Memoria, nomes: &mut Nomes) {
+/// O programa e o tipo da janela: a de configurações de um programa não toma o lugar da principal dele.
+unsafe fn chave_do_app(h: HWND, icone: &str) -> Option<String> {
+    let exe = icone.strip_prefix("app-icone:").filter(|e| !e.is_empty())?;
+    let mut c = [0u16; 128];
+    let n = GetClassNameW(h, &mut c) as usize;
+    // Há classe com um número novo a cada vez que o programa abre.
+    let classe: String = String::from_utf16_lossy(&c[..n]).chars().filter(|c| !c.is_ascii_digit()).collect();
+    Some(format!("{}|{classe}", exe.to_lowercase()))
+}
+/// O lugar solto dela na tela em que está. `None`: minimizada, em tela cheia ou de tamanho fixo.
+unsafe fn lugar_do_app(h: HWND, t: &Tela) -> Option<crate::lugar_dos_apps::Lugar> {
+    if IsIconic(h).as_bool() || tela_cheia(h, t) || em_tela_cheia_nossa(h) || GetWindowLongW(h, GWL_STYLE) as u32 & WS_THICKFRAME.0 == 0 {
+        return None;
+    }
+    let maxima = IsZoomed(h).as_bool();
+    // O retângulo solto de uma maximizada vem contado da área livre da tela principal: serve pelo tamanho e pela
+    // distância até o canto da tela dela.
+    let r = if maxima { como_esta(h)?.rcNormalPosition } else { molduras(h)?.1 };
+    Some(crate::lugar_dos_apps::Lugar { r: [r.left - t.livre.left, r.top - t.livre.top, r.right - r.left, r.bottom - r.top], maxima, escala: escala(t) })
+}
+unsafe fn renascer_agora(lugares: &mut crate::lugar_dos_apps::Lugares, h: HWND, tela: isize) {
+    let telas = telas();
+    let i = onde(&telas, h);
+    let (Some(de), Some(t)) = (telas.get(i), telas.iter().find(|t| t.alca == tela)) else { return };
+    if !responde(h) {
+        return;
+    }
+    let (Some(agora), Some(chave)) = (lugar_do_app(h, de), chave_do_app(h, &crate::alternar::detalhes(h).icone)) else { return };
+    let Some(l) = lugares.de_quem_nasce(h.0 as usize, &chave) else { return };
+    let [x, y, w, a] = crate::lugar_dos_apps::cabe(l, (t.livre.right - t.livre.left, t.livre.bottom - t.livre.top), escala(t));
+    let alvo = RECT { left: t.livre.left + x, top: t.livre.top + y, right: t.livre.left + x + w, bottom: t.livre.top + y + a };
+    if agora.maxima != l.maxima || !l.maxima && molduras(h).map(|m| m.1) != Some(alvo) || de.alca != t.alca {
+        soltar_do_maximo(h);
+        por(h, alvo);
+        if l.maxima {
+            colocar(&mut Arrumando::nova(h, WINDOWPLACEMENT::default()), t, Lugar::Cheia);
+        }
+    }
+}
+
+unsafe fn lembrar_agora(memoria: &mut crate::memoria_telas::Memoria, nomes: &mut Nomes, lugares: &mut crate::lugar_dos_apps::Lugares) {
     let telas = telas();
     let arranjo: Vec<_> = telas.iter().map(|t| (t.alca, t.tudo)).collect();
     if arranjo != nomes.0 {
@@ -1154,7 +1201,14 @@ unsafe fn lembrar_agora(memoria: &mut crate::memoria_telas::Memoria, nomes: &mut
         }
         *nomes = (arranjo, achadas);
     }
-    let janelas: Vec<crate::memoria_telas::Janela> = crate::alternar::listar(HWND::default())
+    let abertas = crate::alternar::listar(HWND::default());
+    let v = abertas.iter().filter_map(|j| {
+        let h = HWND(j.hwnd as *mut _);
+        Some((j.hwnd, chave_do_app(h, &j.icone)?, lugar_do_app(h, telas.get(onde(&telas, h))?)?))
+    }).collect();
+    lugares.olhar(v, |h| IsWindow(HWND(h as *mut _)).as_bool());
+    lugares.guardar();
+    let janelas: Vec<crate::memoria_telas::Janela> = abertas
         .iter()
         .filter_map(|j| {
             let h = HWND(j.hwnd as *mut _);

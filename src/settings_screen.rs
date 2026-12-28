@@ -669,6 +669,12 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
                 ),
             }
         }
+        (Section::Tela, i) if i > screen_choices(ui).len() + 17 => (
+            "Tela cheia sem borda no lugar da exclusiva",
+            "Nos jogos Unreal e Unity abertos pelo Matrix. A imagem é a mesma, e o menu, os avisos e o Alt+Tab do Matrix aparecem por cima do jogo.",
+            icon::MONITOR,
+            End::Toggle(ui.sem_exclusiva),
+        ),
         (Section::Tela, i) if i > screen_choices(ui).len() + 16 => (
             "Atalhos do Matrix em jogo com anti-cheat",
             "O Matrix só ouve o teclado e não toca no jogo, mas quem decide é o anti-cheat: o risco é seu. Desligado, nesses jogos os atalhos são do Windows.",
@@ -950,7 +956,7 @@ pub fn action_count(section: Section, ui: &UiState) -> usize {
     match section {
         Section::Fontes => FONTES_ACTIONS + ui.sources.len(),
         Section::Xbox => XBOX_ACTIONS + ui.loja_contas.len() + ui.xbox_contas.len(),
-        Section::Tela => screen_choices(ui).len() + 18,
+        Section::Tela => screen_choices(ui).len() + 19,
         Section::Bloqueio => ui.tranca.bloqueio.len(),
         Section::Energia => ui.tranca.energia.len(),
         Section::Controle => section.actions() + ui.aparelhos.len() + crate::baterias::sem_linha(&ui.aparelhos, &ui.baterias).count(),
