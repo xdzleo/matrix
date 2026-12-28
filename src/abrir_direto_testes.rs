@@ -179,7 +179,7 @@ fn abre_igual_ao_explorer() {
         let l = l.to_string_lossy().into_owned();
         for n in 0..21 {
             let t = Instant::now();
-            assert!(crate::launch::abrir_pela_area_de_trabalho(&l, ""));
+            assert!(crate::launch::pelo_explorer(&l, "", ""));
             let a = esperar(&saiu);
             let ta = t.elapsed().as_secs_f64() * 1e3;
             std::thread::sleep(Duration::from_millis(40));

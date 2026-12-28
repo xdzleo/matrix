@@ -343,6 +343,28 @@ fn lugar(livre: RECT, vez: u32) -> RECT {
     RECT { left, top, right: left + w * 3 / 4, bottom: top + h * 3 / 4 }
 }
 
+/// O próprio Matrix noutro processo, sem o administrador, com as variáveis de agora da pessoa e sem janela
+/// (ver `abrir_comum`). Já com licença de passar a frente ao que ele abrir.
+pub fn ajudante(eu: &Path, args: &[std::ffi::OsString]) -> Option<crate::elevacao::Fecha> {
+    unsafe {
+        let token = crate::elevacao::token_comum()?;
+        let mut linha = crate::elevacao::linha_de_comando(eu, args);
+        let mut area: Vec<u16> = "winsta0\\Default".encode_utf16().chain([0]).collect();
+        let i = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, lpDesktop: PWSTR(area.as_mut_ptr()), dwFlags: STARTF_FORCEOFFFEEDBACK, ..Default::default() };
+        let ambiente = ambiente(token.0, None)?;
+        // A pasta da pessoa, e não a do Matrix: o programa aberto a herda, e a do Matrix ficaria presa numa atualização.
+        let pasta = std::env::var_os("USERPROFILE").map(PathBuf::from).filter(|p| p.is_dir()).or_else(|| eu.parent().map(Path::to_path_buf))?;
+        let mut feito = PROCESS_INFORMATION::default();
+        // Parado até ter a licença: ele é rápido, e abriria a janela atrás.
+        CreateProcessWithTokenW(token.0, CREATE_PROCESS_LOGON_FLAGS(0), &HSTRING::from(eu), PWSTR(linha.as_mut_ptr()), CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | CREATE_SUSPENDED,
+            Some(ambiente.as_ptr().cast()), &HSTRING::from(pasta.as_os_str()), &i, &mut feito).inspect_err(|e| eprintln!("abrir comum: {e}")).ok()?;
+        let _ = AllowSetForegroundWindow(feito.dwProcessId);
+        ResumeThread(feito.hThread);
+        let _ = CloseHandle(feito.hThread);
+        Some(crate::elevacao::Fecha(feito.hProcess))
+    }
+}
+
 unsafe fn criar(r: &Receita, token: &crate::elevacao::Fecha, lugar: Option<RECT>) -> windows::core::Result<PROCESS_INFORMATION> {
     // Sem espaço sobrando no fim: há programa que o conta como mais um argumento.
     let linha = if r.args.is_empty() { format!("\"{}\"", r.exe.display()) } else { format!("\"{}\" {}", r.exe.display(), r.args) };

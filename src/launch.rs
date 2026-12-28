@@ -144,7 +144,7 @@ pub fn abrir_sem_admin(caminho: &str) { abrir_na_tela(caminho, 0) }
 pub fn abrir_na_tela(caminho: &str, tela: isize) {
     if crate::area_da_pessoa::barrado(caminho) { return; }
     crate::foco_trava::liberar();
-    if crate::update_store::elevated() && (crate::abrir_direto::abrir(caminho, tela) || abrir_pela_area_de_trabalho(caminho, "")) {
+    if crate::update_store::elevated() && (crate::abrir_direto::abrir(caminho, tela) || sem_administrador(caminho, "", "", tela)) {
         return;
     }
     unsafe {
@@ -162,7 +162,7 @@ pub fn abrir_arquivo(caminho: &std::path::Path, tela: isize) {
     let texto = curto.unwrap_or(texto);
     let pasta = std::path::Path::new(&texto).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
     crate::foco_trava::liberar();
-    if crate::update_store::elevated() && (crate::abrir_direto::abrir(&texto, tela) || abrir_pela_area_de_trabalho_em(&texto, "", &pasta)) {
+    if crate::update_store::elevated() && (crate::abrir_direto::abrir(&texto, tela) || sem_administrador(&texto, "", &pasta, tela)) {
         return;
     }
     unsafe {
@@ -199,9 +199,14 @@ pub fn e_endereco(uri: &str) -> bool {
  * técnica que a própria Microsoft descreve (Raymond Chen, "How can I launch an
  * unelevated process from my elevated process"). */
 pub(crate) fn abrir_pela_area_de_trabalho(uri: &str, parametros: &str) -> bool {
-    abrir_pela_area_de_trabalho_em(uri, parametros, "")
+    sem_administrador(uri, parametros, "", 0)
 }
-fn abrir_pela_area_de_trabalho_em(uri: &str, parametros: &str, pasta_de_trabalho: &str) -> bool {
+/// Primeiro por um processo nosso sem o administrador (`abrir_comum`); o Explorer é a volta.
+fn sem_administrador(uri: &str, parametros: &str, pasta: &str, tela: isize) -> bool {
+    let p = crate::abrir_comum::Pedido { o_que: uri.into(), parametros: parametros.into(), pasta: pasta.into(), tela };
+    crate::abrir_comum::pedir(p, |p| { pelo_explorer(&p.o_que, &p.parametros, &p.pasta); }) || pelo_explorer(uri, parametros, pasta)
+}
+pub(crate) fn pelo_explorer(uri: &str, parametros: &str, pasta_de_trabalho: &str) -> bool {
     use windows::core::{Interface, BSTR, VARIANT};
     use windows::Win32::System::Com::*;
     use windows::Win32::UI::Shell::*;

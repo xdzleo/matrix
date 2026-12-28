@@ -136,6 +136,7 @@ mod torrent;
 mod dstorage;
 mod launch;
 mod abrir_direto;
+mod abrir_comum;
 mod game_session;
 mod process_exit;
 mod console_guard;
@@ -2507,6 +2508,10 @@ fn main() -> windows::core::Result<()> {
     // Copiar, mover e mandar para a Lixeira, sem administrador: ver `arquivos_acoes`.
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(arquivos_acoes::ARG)) {
         std::process::exit(std::env::args_os().nth(2).map_or(2, |p| arquivos_acoes::processo(std::path::Path::new(&p))));
+    }
+    // Abrir documento, link e app da Loja, sem administrador: ver `abrir_comum`.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(abrir_comum::ARG)) {
+        std::process::exit(abrir_comum::processo(&std::env::args_os().skip(2).collect::<Vec<_>>()));
     }
     if let Some(link) = std::env::args().skip_while(|a| a != "--nxm").nth(1) {
         nexus::recolher_link(&link);

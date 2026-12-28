@@ -99,7 +99,7 @@ unsafe fn mesma_pessoa(a: windows::Win32::Foundation::HANDLE, b: windows::Win32:
 }
 
 /// Uma linha de comando que o programa lê de volta como estes argumentos.
-fn linha_de_comando(exe: &Path, args: &[std::ffi::OsString]) -> Vec<u16> {
+pub(crate) fn linha_de_comando(exe: &Path, args: &[std::ffi::OsString]) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     let (aspa, barra) = (b'"' as u16, b'\\' as u16);
     let mut out = Vec::new();
