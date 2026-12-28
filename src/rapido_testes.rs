@@ -2,7 +2,7 @@
 //! que os anota. O painel só abre na área separada.
 use super::*;
 use crate::brilho::Telas;
-use crate::painel_prova::{bombear, bombear_ate, foto, gasto, medida, memoria, threads};
+use crate::painel_prova::{bombear, bombear_ate, foto, gasto, medida, memoria, por_thread, threads};
 use crate::rapido_pc::{Dente, Feito, SemFio, Som};
 use crate::system_network::Radio;
 use std::sync::Arc;
@@ -344,6 +344,7 @@ fn o_painel_de_verdade() {
         entrada(Kind::Accept);
         bombear(200);
         fotografar("r3-wifi.bmp");
+        assert!(!com(|p| p.pintada.as_ref().unwrap().pe.contains("volume")).unwrap(), "a dica é de quem está em foco");
         // Uma rede com senha: a senha errada de tamanho não sai daqui.
         ate(Que::Rede(b"Visitas".to_vec()));
         entrada(Kind::Accept);
@@ -450,8 +451,11 @@ fn quanto_custa() {
         let id = tela.0 as isize;
         let ancora = || barra::ancora_do_rapido(id).unwrap();
         let parado = |quando: &str| {
-            let (g, t) = (gasto(), Instant::now());
+            let (de, g, t) = (por_thread(), gasto(), Instant::now());
             bombear(6000);
+            let mut quem: Vec<_> = por_thread().into_iter().map(|(id, (nome, c))| (c - de.get(&id).map_or(0, |d| d.1).min(c), id, nome)).collect();
+            quem.sort_by(|a, b| b.cmp(a));
+            eprintln!("  quem gastou, em mil ciclos: {:?}", quem.iter().take(6).map(|q| (q.0 / 1000, q.1, &q.2)).collect::<Vec<_>>());
             eprintln!("{quando}: {:.2} ms de processador por segundo, {:.1} MB, {} threads", (gasto() - g) / t.elapsed().as_secs_f64(), memoria(), threads());
         };
         parado("antes de abrir");
@@ -476,6 +480,8 @@ fn quanto_custa() {
         super::fechar();
         bombear(2500);
         parado("fechado");
+        bombear(8000);
+        parado("fechado há 17 s");
         let maos = || { let mut n = 0; let _ = windows::Win32::System::Threading::GetProcessHandleCount(windows::Win32::System::Threading::GetCurrentProcess(), &mut n); n };
         let antes = (memoria(), maos());
         medida("abrir de novo", (0..20).map(|i| { let t = Instant::now(); assert!(super::abrir(ancora(), true)); let v = t.elapsed().as_secs_f64() * 1e3; bombear(if i % 2 == 0 { 30 } else { 350 }); super::fechar(); bombear(if i % 3 == 0 { 20 } else { 350 }); v }).collect());

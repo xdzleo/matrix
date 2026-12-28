@@ -592,6 +592,17 @@ pub fn destruir() {
     encerrar();
 }
 
+/// O que os botões do controle fazem em quem está em foco.
+fn dica(pagina: Pagina, foco: Option<&Que>) -> &'static str {
+    match (pagina, foco) {
+        (_, Some(Que::Volume | Que::Programa(_))) => "Lados: volume   A: mudo   B: voltar",
+        (_, Some(Que::Brilho(_))) => "Lados: brilho   B: voltar",
+        (_, Some(Que::Abrir(Pagina::Rede | Pagina::Bluetooth))) => "A: abrir   X: ligar ou desligar   B: voltar",
+        (Pagina::Senha, _) => "A: escrever ou conectar   B: voltar",
+        _ => "A: escolher   B: voltar",
+    }
+}
+
 impl Painel {
     unsafe fn novo(ancora: Ancora) -> Result<Painel> {
         let volta = ancora.volta;
@@ -653,22 +664,11 @@ impl Painel {
             bateria: self.e.bateria,
             altura: pecas.last().map_or(TOPO, |p| p.r.bottom()) + RODAPE,
             pe: match self.recado.as_str() {
-                "" if self.controle => self.dica().into(),
+                "" if self.controle => dica(self.e.pagina, self.em_foco(&v).and_then(|i| v[i].que.as_ref())).into(),
                 r => r.into(),
             },
             mais: mais || self.topo > 0,
             pecas,
-        }
-    }
-
-    /// O que os botões fazem em quem está em foco.
-    fn dica(&self) -> &'static str {
-        match (self.e.pagina, &self.foco) {
-            (_, None | Some(Que::Volume | Que::Programa(_))) => "Lados: volume   A: mudo   B: voltar",
-            (_, Some(Que::Brilho(_))) => "Lados: brilho   B: voltar",
-            (_, Some(Que::Abrir(Pagina::Rede | Pagina::Bluetooth))) => "A: abrir   X: ligar ou desligar   B: voltar",
-            (Pagina::Senha, _) => "A: escrever ou conectar   B: voltar",
-            _ => "A: escolher   B: voltar",
         }
     }
 

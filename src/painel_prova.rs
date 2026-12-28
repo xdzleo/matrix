@@ -124,3 +124,29 @@ pub fn threads() -> usize {
         n
     }
 }
+
+/// Os ciclos de cada thread deste processo, com o nome dela, para saber QUEM gasta.
+pub fn por_thread() -> std::collections::HashMap<u32, (String, u64)> {
+    use windows::Win32::System::Diagnostics::ToolHelp::*;
+    use windows::Win32::System::Threading::*;
+    let mut v = std::collections::HashMap::new();
+    unsafe {
+        let foto = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0).unwrap();
+        let mut e = THREADENTRY32 { dwSize: size_of::<THREADENTRY32>() as u32, ..Default::default() };
+        let mut ha = Thread32First(foto, &mut e).is_ok();
+        while ha {
+            if e.th32OwnerProcessID == GetCurrentProcessId() {
+                if let Ok(t) = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, e.th32ThreadID) {
+                    let mut c = 0;
+                    let _ = windows::Win32::System::WindowsProgramming::QueryThreadCycleTime(t, &mut c);
+                    let nome = GetThreadDescription(t).map(|n| { let s = n.to_string().unwrap_or_default(); LocalFree(HLOCAL(n.0 as _)); s }).unwrap_or_default();
+                    v.insert(e.th32ThreadID, (nome, c));
+                    let _ = CloseHandle(t);
+                }
+            }
+            ha = Thread32Next(foto, &mut e).is_ok();
+        }
+        let _ = CloseHandle(foto);
+    }
+    v
+}
