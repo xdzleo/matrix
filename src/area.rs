@@ -58,6 +58,7 @@ const RELOGIO_LIXEIRA: usize = 3;
 /// A pasta não abriu, ou deixou de avisar: outra tentativa.
 const RELOGIO_DE_NOVO: usize = 4;
 const RELOGIO_TELAS: usize = 5;
+const RELOGIO_PROGRAMAS: usize = 6;
 
 static MESTRA: AtomicUsize = AtomicUsize::new(0);
 static ICONES_NOVOS: AtomicBool = AtomicBool::new(false);
@@ -84,6 +85,10 @@ enum Volta {
     /// `None` na pintura: a que está lá serve.
     Papel(Vec<RECT>, Vec<(Papel, Option<Option<Pintura>>)>),
     Fez(Fim),
+    /// O que veio de outro programa, que espera saber que acabou.
+    Soltou(u32, Fim),
+    /// As opções dos outros programas (`area_soltar`).
+    Programas(u32, Option<crate::arquivos_ajudante::Recado>),
 }
 
 fn entregar(v: Volta) {

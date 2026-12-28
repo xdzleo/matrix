@@ -98,7 +98,7 @@ fn formato(nome: PCWSTR) -> FORMATETC {
 }
 
 /// Os arquivos que vêm no arrasto.
-unsafe fn arquivos(d: &IDataObject) -> Vec<PathBuf> {
+pub(crate) unsafe fn arquivos(d: &IDataObject) -> Vec<PathBuf> {
     let f = FORMATETC { cfFormat: CF_HDROP.0, ..formato(w!("Shell IDList Array")) };
     let Ok(mut m) = d.GetData(&f) else { return Vec::new() };
     let v = crate::arquivos_acoes::do_hdrop(HDROP(m.u.hGlobal.0));
@@ -107,13 +107,13 @@ unsafe fn arquivos(d: &IDataObject) -> Vec<PathBuf> {
 }
 
 /// Há arquivos que ainda não existem no disco (de dentro de um zip aberto, de uma página)?
-unsafe fn por_nascer(d: &IDataObject) -> bool {
+pub(crate) unsafe fn por_nascer(d: &IDataObject) -> bool {
     let f = FORMATETC { tymed: (TYMED_HGLOBAL.0 | TYMED_ISTREAM.0) as u32, ..formato(w!("FileGroupDescriptorW")) };
     d.QueryGetData(&f) == S_OK
 }
 
 /// Conta a quem arrastou que mover já foi resolvido aqui: sem isto alguns programas apagariam o original.
-unsafe fn dizer_que_moveu(d: &IDataObject) {
+pub(crate) unsafe fn dizer_que_moveu(d: &IDataObject) {
     for (nome, valor) in [(CFSTR_PERFORMEDDROPEFFECT, 0u32), (CFSTR_LOGICALPERFORMEDDROPEFFECT, MOVER)] {
         let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, 4) else { return };
         let p = GlobalLock(g) as *mut u32;
@@ -250,7 +250,7 @@ impl IDropTarget_Impl for Alvo_Impl {
 }
 
 /// Solta na pasta como o Explorer soltaria. Só copiar: tirar de lá é com a pessoa.
-unsafe fn entregar(d: &IDataObject, para: &Path, teclas: MODIFIERKEYS_FLAGS, p: &POINTL) -> Result<DROPEFFECT> {
+pub(crate) unsafe fn entregar(d: &IDataObject, para: &Path, teclas: MODIFIERKEYS_FLAGS, p: &POINTL) -> Result<DROPEFFECT> {
     let pasta: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(para.as_os_str()), None)?;
     let alvo: IDropTarget = pasta.BindToHandler(None, &BHID_SFUIObject)?;
     let mut e = DROPEFFECT_COPY;

@@ -505,3 +505,112 @@ fn a_area_de_verdade() {
         assert!(!IsWindow(h).as_bool());
     }
 }
+
+/// O que o Windows faz com um destino, com arquivos de verdade e sem mouse. Nada vai para a Lixeira.
+#[test]
+#[ignore = "só na área de trabalho separada"]
+fn soltar_na_area() {
+    use windows::Win32::System::Ole::*;
+    use windows::Win32::System::SystemServices::*;
+    assert!(std::env::var_os("MATRIX_AREA_SEPARADA").is_some(), "rode por scripts/area-separada.py");
+    let r = com_arquivos("soltar", &["a.txt", "b.txt"]);
+    let pessoa = r.0.join("pessoa");
+    let fora = r.0.join("fora");
+    std::fs::create_dir_all(pessoa.join("Pasta")).unwrap();
+    std::fs::create_dir_all(&fora).unwrap();
+    for n in ["um.txt", "dois.txt", "tres.txt"] {
+        std::fs::write(fora.join(n), n).unwrap();
+    }
+    unsafe {
+        let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        OleInitialize(None).unwrap();
+        montar(Area::nova(Some(r.pastas()), r.0.join("area.json"))).unwrap();
+        let ate = |o_que: &str, f: &dyn Fn(&Area) -> bool| {
+            let t = Instant::now();
+            while com(|a| f(a)) != Some(true) {
+                assert!(t.elapsed() < Duration::from_secs(20), "não aconteceu: {o_que}");
+                bombear(2);
+            }
+        };
+        let k = |n: &str| motor::chave_de(&pessoa.join(n));
+        ate("os ícones", &|a| a.a_vista && a.onde.contains_key(&k("Pasta")));
+        let (h, canto) = com(|a| (a.telas[0].hwnd, a.telas[0].r)).unwrap();
+        assert!(RegisterDragDrop(h, &janela::soltar::alvo(h)).is_err(), "a tela já recebe");
+        let alvo = janela::soltar::alvo(h);
+        let dados = |v: &[PathBuf]| -> IDataObject { crate::arquivos_menu::da_casca(v).unwrap().BindToHandler(None, &BHID_DataObject).unwrap() };
+        let ponto = |(x, y): (i32, i32)| POINTL { x: x + canto.left, y: y + canto.top };
+        let meio_de = |n: &str| com(|a| meio(a, &k(n)).1).unwrap();
+        let botao = MODIFIERKEYS_FLAGS(MK_LBUTTON.0);
+        let tudo = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+        // Entra, anda e solta; devolve o que se ofereceu em cima e o que se respondeu no fim.
+        let soltar = |v: &[PathBuf], p: POINTL, ctrl: bool| {
+            let (d, t) = (dados(v), MODIFIERKEYS_FLAGS(botao.0 | if ctrl { MK_CONTROL.0 } else { 0 }));
+            let (mut e, mut f) = (tudo, tudo);
+            alvo.DragEnter(&d, t, ponto((1, 1)), &mut e).unwrap();
+            e = tudo;
+            alvo.DragOver(t, p, &mut e).unwrap();
+            alvo.Drop(&d, MODIFIERKEYS_FLAGS(t.0 & !MK_LBUTTON.0), p, &mut f).unwrap();
+            (e, f)
+        };
+
+        // Numa casa livre: move, no mesmo disco, e nasce onde se soltou.
+        let casa = com(|a| motor::mais_perto(&a.grades, &a.onde.values().copied().collect(), Casa { tela: 0, c: a.grades[0].colunas - 2, l: 2 })).unwrap().unwrap();
+        let livre = com(|a| {
+            let g = &a.grades[0];
+            (0..canto.right - canto.left).step_by(9).flat_map(|x| (0..canto.bottom - canto.top).step_by(9).map(move |y| (x, y))).find(|(x, y)| g.casa_em(*x as f32, *y as f32) == (casa.c, casa.l) && a.em(0, (*x, *y)).is_none()).unwrap()
+        }).unwrap();
+        assert_eq!(soltar(&[fora.join("um.txt")], ponto(livre), false), (DROPEFFECT_MOVE, DROPEFFECT_NONE), "movido por nós: quem deu não apaga");
+        ate("o que se soltou", &|a| a.onde.contains_key(&k("um.txt")));
+        assert_eq!(com(|a| a.onde[&k("um.txt")]).unwrap(), casa);
+        assert!(!fora.join("um.txt").exists() && pessoa.join("um.txt").exists());
+
+        // Com o Ctrl copia; em cima de uma pasta, vai para dentro dela.
+        assert_eq!(soltar(&[fora.join("dois.txt")], ponto(meio_de("Pasta")), true), (DROPEFFECT_COPY, DROPEFFECT_COPY));
+        ate("a cópia", &|_| pessoa.join("Pasta").join("dois.txt").exists());
+        assert!(fora.join("dois.txt").exists());
+
+        // Só passar por cima acende a pasta, e sair a apaga. O que já está na área não se move para ela.
+        let d = dados(&[fora.join("tres.txt")]);
+        let mut e = tudo;
+        alvo.DragEnter(&d, botao, ponto(meio_de("Pasta")), &mut e).unwrap();
+        assert_eq!((e, com(|a| a.sobre.clone()).unwrap()), (DROPEFFECT_MOVE, Some(k("Pasta"))));
+        alvo.DragLeave().unwrap();
+        assert_eq!(com(|a| a.sobre.clone()).unwrap(), None);
+        assert_eq!(soltar(&[pessoa.join("a.txt")], ponto(livre), false).0, DROPEFFECT_NONE);
+        // Uma pasta não entra nela mesma.
+        assert_eq!(soltar(&[pessoa.join("Pasta")], ponto(meio_de("Pasta")), false).0, DROPEFFECT_NONE);
+
+        // O que sai daqui: solto numa casa só muda de lugar, e fora das telas os fantasmas somem.
+        let (de, era) = (meio_de("b.txt"), com(|a| a.onde[&k("b.txt")]).unwrap());
+        com(|a| {
+            a.desceu(0, de, false, false);
+            a.arrasto.as_mut().unwrap().andou = true;
+        });
+        janela::soltar::fingir_que_leva(true);
+        let d = dados(&[pessoa.join("b.txt")]);
+        let mut e = tudo;
+        alvo.DragEnter(&d, botao, ponto(de), &mut e).unwrap();
+        alvo.DragLeave().unwrap();
+        assert_eq!(com(|a| a.arrasto.as_ref().map(|x| x.ate.x)).unwrap(), Some(-32000));
+        let baixo = (livre.0, livre.1 + com(|a| a.grades[0].celula.1 as i32).unwrap());
+        alvo.DragEnter(&d, botao, ponto(baixo), &mut e).unwrap();
+        e = tudo;
+        alvo.Drop(&d, MODIFIERKEYS_FLAGS(0), ponto(baixo), &mut e).unwrap();
+        assert!(com(|a| a.onde[&k("b.txt")] != era && a.arrasto.is_none()).unwrap() && pessoa.join("b.txt").exists());
+        // E numa pasta, entra nela.
+        let de = meio_de("b.txt");
+        com(|a| {
+            a.desceu(0, de, false, false);
+            a.arrasto.as_mut().unwrap().andou = true;
+        });
+        e = tudo;
+        alvo.DragEnter(&d, botao, ponto(meio_de("Pasta")), &mut e).unwrap();
+        e = tudo;
+        alvo.Drop(&d, MODIFIERKEYS_FLAGS(0), ponto(meio_de("Pasta")), &mut e).unwrap();
+        janela::soltar::fingir_que_leva(false);
+        ate("entrar na pasta", &|a| !a.onde.contains_key(&k("b.txt")));
+        assert!(pessoa.join("Pasta").join("b.txt").exists());
+        bombear(100);
+        desmontar();
+    }
+}

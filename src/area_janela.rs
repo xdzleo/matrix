@@ -6,6 +6,9 @@ use super::*;
 
 /* ---------------- o processo ---------------- */
 
+#[path = "area_soltar.rs"]
+pub(super) mod soltar;
+
 /// `--area PID [PASTA]`: dura o que durar o Matrix `PID`. Com PASTA (teste), as pastas são as de lá.
 pub fn processo(pai: u32, teste: Option<PathBuf>) -> i32 {
     // Com poderes demais, não: daqui se abrem os programas da pessoa.
@@ -15,7 +18,8 @@ pub fn processo(pai: u32, teste: Option<PathBuf>) -> i32 {
     }
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        // O arrasto do Windows precisa do OLE inteiro.
+        let _ = windows::Win32::System::Ole::OleInitialize(None);
         if pai != 0 {
             let Ok(p) = OpenProcess(PROCESS_SYNCHRONIZE, false, pai) else {
                 eprintln!("area: o Matrix não está aberto");
@@ -75,6 +79,7 @@ pub(super) unsafe fn desmontar() {
     MESTRA.store(0, Ordering::Release);
     let telas = AREA.with(|a| a.borrow_mut().take()).map(|a| a.telas.iter().map(|t| t.hwnd).collect::<Vec<_>>());
     for h in telas.into_iter().flatten() {
+        soltar::nao_receber(h);
         let _ = DestroyWindow(h);
     }
 }
@@ -127,6 +132,7 @@ pub(super) unsafe fn acertar_telas() {
                 let Ok(j) = CreateWindowExW(ex, PCWSTR(nome.as_ptr()), w!(""), WS_POPUP | WS_CLIPCHILDREN, m.rect.left, m.rect.top, w, h, None, None, GetModuleHandleW(None).unwrap_or_default(), None) else { continue };
                 // Cobre a tela, mas não é um programa em tela cheia: a barra e as notificações seguem.
                 let _ = SetPropW(j, w!("NonRudeHWND"), HANDLE(1 as _));
+                soltar::receber(j);
                 let sim = BOOL(1);
                 for a in [DWMWA_EXCLUDED_FROM_PEEK, DWMWA_TRANSITIONS_FORCEDISABLED] {
                     let _ = DwmSetWindowAttribute(j, a, &sim as *const _ as *const _, 4);
@@ -150,6 +156,7 @@ pub(super) unsafe fn acertar_telas() {
         mudou && a.edicao.is_some()
     });
     for h in sobram {
+        soltar::nao_receber(h);
         let _ = DestroyWindow(h);
     }
     if edita == Some(true) {
@@ -398,6 +405,7 @@ unsafe extern "system" fn da_mestra(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
         SetTimer(h, qual, ms, None);
     };
     match m {
+        WM_TIMER if wp.0 == RELOGIO_PROGRAMAS => soltar::demorou(),
         CHEGOU => {
             for v in std::mem::take(&mut *VOLTAS.lock().unwrap_or_else(|e| e.into_inner())) {
                 match v {
@@ -407,6 +415,11 @@ unsafe extern "system" fn da_mestra(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
                     }
                     Volta::Papel(t, v) => drop(com(|a| a.chegou_papel(t, v))),
                     Volta::Fez(f) => feito(f),
+                    Volta::Soltou(n, f) => {
+                        soltar::acabou(n);
+                        feito(f);
+                    }
+                    Volta::Programas(n, r) => soltar::dos_programas(n, r),
                 }
             }
             aparecer();
@@ -661,19 +674,6 @@ impl Area {
     }
 }
 
-/* ---------------- os pontos de ligação ---------------- */
-
-/// ARRASTAR PARA OUTRO PROGRAMA: o arrasto do Windows (`DoDragDrop`) começa aqui, na hora em que o cursor anda
-/// com o botão apertado. `true`: ele cuidou de tudo, e o arrasto daqui não começa.
-fn arrastar_para_fora(_h: HWND, _itens: &[PathBuf]) -> bool {
-    false
-}
-
-/// O MENU DOS OUTROS PROGRAMAS entra no fim do nosso. `true`: foi pedido e apresentado.
-fn menu_dos_outros(_h: HWND, _itens: &[PathBuf], _onde: POINT) -> bool {
-    false
-}
-
 /* ---------------- o menu ---------------- */
 
 const M_ABRIR: u32 = 1;
@@ -694,12 +694,13 @@ const M_PAPEL: u32 = 15;
 const M_ESVAZIAR: u32 = 16;
 const M_ONDE: u32 = 17;
 const M_TODOS: u32 = 18;
+const M_MAIS: u32 = 19;
 
 /// O que o menu oferece agora: (comando, texto, vale). Texto vazio é a linha que separa.
 pub(super) fn opcoes(a: &Area, ha_para_colar: bool) -> Vec<(u32, &'static str, bool)> {
     let v = a.escolhidas();
     if v.is_empty() {
-        return vec![(M_PASTA, "Nova pasta\tCtrl+Shift+N", true), (M_COLAR, "Colar\tCtrl+V", ha_para_colar), (0, "", true), (M_POR_NOME, "Arrumar por nome", true), (M_POR_TIPO, "Arrumar por tipo", true), (M_POR_DATA, "Arrumar por data", true), (0, "", true), (M_TODOS, "Escolher tudo\tCtrl+A", true), (M_ATUALIZAR, "Atualizar\tF5", true), (0, "", true), (M_TELA, "Configurações de tela", true), (M_PAPEL, "Papel de parede", true)];
+        return vec![(M_PASTA, "Nova pasta\tCtrl+Shift+N", true), (M_COLAR, "Colar\tCtrl+V", ha_para_colar), (0, "", true), (M_POR_NOME, "Arrumar por nome", true), (M_POR_TIPO, "Arrumar por tipo", true), (M_POR_DATA, "Arrumar por data", true), (0, "", true), (M_TODOS, "Escolher tudo\tCtrl+A", true), (M_ATUALIZAR, "Atualizar\tF5", true), (0, "", true), (M_TELA, "Configurações de tela", true), (M_PAPEL, "Papel de parede", true), (M_MAIS, "Mais opções…", true)];
     }
     let um = v.len() == 1;
     let mut m = vec![(M_ABRIR, "Abrir\tEnter", true)];
@@ -715,7 +716,11 @@ pub(super) fn opcoes(a: &Area, ha_para_colar: bool) -> Vec<(u32, &'static str, b
     if v.iter().any(|c| c.especial.is_none()) {
         m.extend([(0, "", true), (M_RECORTAR, "Recortar\tCtrl+X", true), (M_COPIAR, "Copiar\tCtrl+C", true), (0, "", true), (M_NOME, "Mudar o nome\tF2", um), (M_LIXEIRA, "Mandar para a Lixeira\tDel", true)]);
     }
-    m.extend([(0, "", true), (M_PROPRIEDADES, "Propriedades\tAlt+Enter", v.len() <= 5)]);
+    m.push((0, "", true));
+    if v.iter().any(|c| c.especial.is_none()) {
+        m.push((M_MAIS, "Mais opções…", true));
+    }
+    m.extend([(M_PROPRIEDADES, "Propriedades\tAlt+Enter", v.len() <= 5)]);
     m
 }
 
@@ -738,9 +743,6 @@ unsafe fn menu(h: HWND, onde: POINT) {
     let ha = acoes::ha_na_area();
     let Some(v) = com(|a| opcoes(a, ha)) else { return };
     let itens = com(|a| a.arquivos_escolhidos()).unwrap_or_default();
-    if menu_dos_outros(h, &itens, onde) {
-        return;
-    }
     menu_escuro();
     let Ok(m) = CreatePopupMenu() else { return };
     for (id, texto, vale) in v {
@@ -791,6 +793,7 @@ unsafe fn menu(h: HWND, onde: POINT) {
             }
         }
         M_TODOS => todos(),
+        M_MAIS => soltar::mais_opcoes(h, itens, onde),
         _ => {}
     }
 }
@@ -1162,7 +1165,7 @@ unsafe extern "system" fn das_telas(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
                 Some(a.arquivos_escolhidos())
             });
             if let Some(Some(itens)) = sai {
-                if arrastar_para_fora(h, &itens) {
+                if !itens.is_empty() && soltar::levar(h, &itens) {
                     com(Area::largar);
                     let _ = ReleaseCapture();
                     return LRESULT(0);
@@ -1196,7 +1199,7 @@ unsafe extern "system" fn das_telas(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
             return LRESULT(0);
         }
         // Outro programa tomou o mouse no meio.
-        WM_CAPTURECHANGED => {
+        WM_CAPTURECHANGED if !soltar::levando() => {
             com(Area::largar);
         }
         WM_LBUTTONDBLCLK => {
