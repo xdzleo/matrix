@@ -519,25 +519,50 @@ fn o_que_sai_daqui() {
     let (diz, soube) = std::sync::mpsc::channel();
     let i = Instant::now();
     let d = Distante::novo("arrasto", move |r| drop(diz.send(r)));
-    let mut espera = |o_que: &str| loop {
-        let r = soube.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| panic!("faltou {o_que}")).expect("o ajudante caiu");
-        println!("{:.0} ms: {:?}", ms(i.elapsed()), r.iter().take(3).collect::<Vec<_>>());
-        if r[0] == o_que {
-            break r;
+    // `mexe`: o puxador, que recebe as mensagens do mouse que não há, com o botão apertado e depois solto.
+    let alvo = p.0.join("Destino");
+    let espera = |o_que: &str, mexe: Option<HWND>| {
+        let t = Instant::now();
+        let mut n = 0;
+        loop {
+            assert!(t.elapsed() < Duration::from_secs(10), "faltou {o_que}");
+            if let Some(h) = mexe {
+                unsafe {
+                    let id = GetWindowThreadProcessId(h, None);
+                    let mut g = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+                    if GetGUIThreadInfo(id, &mut g).is_ok() && !g.hwndCapture.0.is_null() {
+                        n += 1;
+                        let _ = PostMessageW(g.hwndCapture, WM_MOUSEMOVE, WPARAM((n < 40) as usize), LPARAM(n));
+                    }
+                }
+            }
+            let Ok(r) = soube.recv_timeout(Duration::from_millis(10)) else { continue };
+            let r: ajudante::Recado = r.expect("o ajudante caiu");
+            println!("{:.0} ms: {:?}", ms(i.elapsed()), r.iter().take(4).collect::<Vec<_>>());
+            if r[0] == "sobre" {
+                d.dizer(crate::recado!["pode", r[1].clone(), "1", alvo.clone()]);
+            }
+            if r[0] == "soltou" {
+                assert_eq!(ajudante::caminhos(&r, 2), itens);
+            }
+            if r[0] == o_que {
+                break r;
+            }
         }
     };
+    d.dizer(crate::recado!["alvo", "0", "0", "400", "400"]);
     d.dizer(crate::recado!["levar"].into_iter().chain(itens.iter().map(|i| i.clone().into())).collect());
-    let puxador = HWND(ajudante::dito(&espera("pegue"), 1).parse::<isize>().unwrap() as *mut _);
+    let puxador = HWND(ajudante::dito(&espera("pegue", None), 1).parse::<isize>().unwrap() as *mut _);
     assert!(ajudante::e_dele(puxador));
     unsafe { PostMessageW(puxador, WM_LBUTTONDOWN, WPARAM(1), LPARAM(0)).unwrap() };
-    assert_eq!(ajudante::dito(&espera("levado"), 1), "0");
+    espera("levado", Some(puxador));
     // O botão nunca chega: ele desiste sozinho. E o que não existe não se leva.
     d.dizer(crate::recado!["levar"].into_iter().chain(itens.iter().map(|i| i.clone().into())).collect());
-    espera("pegue");
-    espera("levado");
+    espera("pegue", None);
+    espera("levado", None);
     d.dizer(crate::recado!["levar", p.0.join("nao ha.txt")]);
-    espera("levado");
-    drop((espera, d));
+    espera("levado", None);
+    drop(d);
 
     // Pela janela, com a pessoa já sem o botão apertado: o arrasto se larga, e nada muda.
     abrir_em(&p.0, ancora(1920, 1080, 60), None, false);
