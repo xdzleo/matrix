@@ -52,6 +52,7 @@ mod loja_api;
 mod prioridade_rede;
 mod reserva_disco;
 mod instalado_onde;
+mod bandeja;
 mod bandeja_dados;
 mod barra_tarefas;
 mod foco_trava;

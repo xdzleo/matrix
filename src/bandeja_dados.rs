@@ -75,6 +75,22 @@ pub struct Pedido {
     guid: u128,
 }
 
+impl Pedido {
+    pub fn guid(&self) -> u128 {
+        self.guid
+    }
+    pub fn tem_balao(&self) -> bool {
+        self.fazer <= MUDAR && self.marcas & COM_BALAO != 0
+    }
+}
+
+/// O mesmo pedido, sem o balão.
+pub fn sem_balao(b: &mut [u8]) {
+    if let Some(m) = u32_em(b, 20) {
+        b[20..24].copy_from_slice(&(m & !COM_BALAO).to_le_bytes());
+    }
+}
+
 pub fn ler(b: &[u8]) -> Option<Pedido> {
     if b.len() < em::FIM || u32_em(b, 0)? != ASSINATURA {
         return None;

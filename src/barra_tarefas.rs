@@ -202,11 +202,14 @@ pub fn barras() -> Vec<(HWND, windows::Win32::Graphics::Gdi::HMONITOR)> {
         for classe in [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")] {
             let mut antes = HWND::default();
             while let Ok(h) = FindWindowExW(None, antes, classe, None) {
-                if h.0.is_null() || lista.contains(&h) {
+                if h.0.is_null() || h == antes || lista.contains(&h) {
                     break;
                 }
-                lista.push(h);
                 antes = h;
+                // A que recebe os ícones no lugar da barra (`bandeja`) não é barra nenhuma.
+                if !crate::bandeja::nossa(h) {
+                    lista.push(h);
+                }
             }
         }
         let telas = crate::encaixe::telas();
