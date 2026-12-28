@@ -201,8 +201,10 @@ pub fn e_endereco(uri: &str) -> bool {
 pub(crate) fn abrir_pela_area_de_trabalho(uri: &str, parametros: &str) -> bool {
     sem_administrador(uri, parametros, "", 0)
 }
-/// Primeiro por um processo nosso sem o administrador (`abrir_comum`); o Explorer é a volta.
+/// Direto pelo programa que atende o tipo; se o caso não é simples, por um processo nosso sem o administrador
+/// (`abrir_comum`). O Explorer é a volta.
 fn sem_administrador(uri: &str, parametros: &str, pasta: &str, tela: isize) -> bool {
+    if !cfg!(test) && parametros.is_empty() && crate::abrir_direto::pelo_registro(uri, pasta, tela) { return true; }
     let p = crate::abrir_comum::Pedido { o_que: uri.into(), parametros: parametros.into(), pasta: pasta.into(), tela };
     crate::abrir_comum::pedir(p, |p| { pelo_explorer(&p.o_que, &p.parametros, &p.pasta); }) || pelo_explorer(uri, parametros, pasta)
 }

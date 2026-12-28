@@ -63,24 +63,31 @@ fn abre_igual_ao_explorer() {
     let exe = PathBuf::from(std::env::var_os("MATRIX_EXE").unwrap());
     assert!(crate::elevacao::elevado());
     let d = pasta("igual");
-    let (vbs, saiu) = (d.0.join("anota ç.vbs"), d.0.join("saiu.txt"));
+    let nome = format!("matrix-teste-{}", std::process::id());
+    let (vbs, saiu) = (d.0.join(format!("anota ç.{nome}")), d.0.join("saiu.txt"));
     std::fs::write(d.0.join("anota.vbs"), "Set f=CreateObject(\"Scripting.FileSystemObject\"): Set s=CreateObject(\"WScript.Shell\")\r\nd=f.GetParentFolderName(WScript.ScriptFullName)\r\nSet o=f.CreateTextFile(d & \"\\t.tmp\",True,True)\r\no.WriteLine \"nome \" & WScript.ScriptName\r\nFor Each a In WScript.Arguments: o.WriteLine \"arg \" & a: Next\r\no.WriteLine \"pasta \" & LCase(s.CurrentDirectory)\r\nOn Error Resume Next\r\ns.RegRead \"HKEY_USERS\\S-1-5-19\\Environment\\TEMP\"\r\no.WriteLine \"administrador \" & (Err.Number=0)\r\nFor Each e In s.Environment(\"PROCESS\"): o.WriteLine \"var \" & e : Next\r\no.Close: f.MoveFile d & \"\\t.tmp\", d & \"\\saiu.txt\"\r\n").unwrap();
-    std::fs::copy(d.0.join("anota.vbs"), &vbs).unwrap();
+    std::fs::write(&vbs, "x").unwrap();
     // O protocolo de mentira.
     struct Limpa(HSTRING);
     impl Drop for Limpa { fn drop(&mut self) { unsafe { let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &self.0); } } }
-    let nome = format!("matrix-teste-{}", std::process::id());
     let chave = Limpa(HSTRING::from(format!("Software\\Classes\\{nome}")));
     let por = |sub: &str, valor: &str, texto: &str| unsafe {
         let t: Vec<u16> = texto.encode_utf16().chain([0]).collect();
         RegSetKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(format!("{}{sub}", chave.0)), &HSTRING::from(valor), REG_SZ.0, Some(t.as_ptr().cast()), (t.len() * 2) as u32).ok().unwrap();
     };
     por("", "", "Teste do Matrix");
+    // E o tipo de arquivo de mentira, atendido pelo mesmo.
+    let tipo = Limpa(HSTRING::from(format!("Software\\Classes\\.{nome}")));
+    unsafe {
+        let t: Vec<u16> = nome.encode_utf16().chain([0]).collect();
+        RegSetKeyValueW(HKEY_CURRENT_USER, &tipo.0, None, REG_SZ.0, Some(t.as_ptr().cast()), (t.len() * 2) as u32).ok().unwrap();
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+    }
     por("", "URL Protocol", "");
     por("\\shell\\open\\command", "", &format!("wscript.exe //B //Nologo \"{}\" \"%1\"", d.0.join("anota.vbs").display()));
     let trabalho = d.0.to_string_lossy().into_owned();
     for (qual, o_que, pasta) in [("documento", vbs.to_string_lossy().into_owned(), trabalho.as_str()), ("endereço", format!("{nome}://x/y?a=1&b=c%20d"), "")] {
-        let (mut velho, mut novo) = (Vec::new(), Vec::new());
+        let (mut velho, mut novo, mut direto) = (Vec::new(), Vec::new(), Vec::new());
         for n in 0..21 {
             let t = Instant::now();
             assert!(crate::launch::pelo_explorer(&o_que, "", pasta));
@@ -93,11 +100,18 @@ fn abre_igual_ao_explorer() {
             let b = esperar(&saiu);
             let tb = t.elapsed().as_secs_f64() * 1e3;
             std::thread::sleep(Duration::from_millis(60));
-            if n > 0 { velho.push(ta); novo.push((tb, voltou)); }
+            let t = Instant::now();
+            assert!(crate::abrir_direto::pelo_registro(&o_que, pasta, 0), "{qual}: não foi pelo registro");
+            let c = esperar(&saiu);
+            let tc = t.elapsed().as_secs_f64() * 1e3;
+            std::thread::sleep(Duration::from_millis(60));
+            if n > 0 { velho.push(ta); novo.push((tb, voltou)); direto.push(tc); }
+            assert!(c.contains("administrador Fals") || c.contains("administrador 0"), "nasceu administrador");
             assert!(b.contains("administrador Fals") || b.contains("administrador 0"), "nasceu administrador: {}", b.lines().take(4).collect::<Vec<_>>().join(" | "));
             if n == 20 {
                 let fixas = |s: &str| s.lines().filter(|l| !l.starts_with("var ") && !(pasta.is_empty() && l.starts_with("pasta "))).map(str::to_string).collect::<Vec<_>>();
                 assert_eq!(fixas(&a), fixas(&b), "{qual}");
+                assert_eq!(fixas(&a), fixas(&c), "{qual} pelo registro");
                 let vars = |s: &str| s.lines().filter_map(|l| l.strip_prefix("var ")?.split_once('=').map(|(a, b)| (a.to_lowercase(), b.trim_end_matches(';').to_string()))).collect::<std::collections::BTreeMap<_, _>>();
                 let (a, b) = (vars(&a), vars(&b));
                 // Só os nomes: os valores são da pessoa.
@@ -106,6 +120,8 @@ fn abre_igual_ao_explorer() {
             }
         }
         velho.sort_by(f64::total_cmp);
+        direto.sort_by(f64::total_cmp);
+        println!("{qual}: pelo registro mediana {:.0} ms, pior {:.0}", direto[10], direto[19]);
         novo.sort_by(|a, b| a.0.total_cmp(&b.0));
         println!("{qual}: pelo Explorer mediana {:.0} ms, pior {:.0}; pelo ajudante mediana {:.0} ms, pior {:.0}", velho[10], velho[19], novo[10].0, novo[19].0);
         novo.sort_by(|a, b| a.1.total_cmp(&b.1));

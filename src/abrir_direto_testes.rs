@@ -360,3 +360,31 @@ fn os_apps_deste_pc() {
         micros("saber o que abrir, no clique", &mut tempos);
     }
 }
+
+#[test]
+fn a_linha_registrada_recebe_o_nome_no_lugar() {
+    let exe = Path::new(r"C:\Program Files\P\p.exe");
+    let a = |l: &str| argumentos(l, exe, r"C:\a b\%1 ç.pdf");
+    let certo = Some(r#"-x "C:\a b\%1 ç.pdf""#.to_string());
+    for l in [r#""C:\Program Files\P\p.exe" -x "%1""#, r#"c:\program files\p\P.EXE -x "%L" %*"#, r#"p.exe -x "%1""#, r#"p -x "%l""#] { assert_eq!(a(l), certo, "{l}"); }
+    // Sem lugar para o nome, com outro programa, ou com o que só a casca troca.
+    for l in [r#""C:\Program Files\P\p.exe""#, r#"outro.exe "%1""#, r#"p.exe /idlist,%I "%1""#, r#"p.exe "%V""#, "p.exe %", ""] { assert_eq!(a(l), None, "{l}"); }
+}
+
+#[test]
+fn o_que_so_a_casca_sabe_nao_vai_pelo_registro() {
+    let d = std::env::temp_dir().join(format!("matrix-registro-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    for n in ["a.bat", "a.vbs", "a.lnk", "a.url", "a.msi", "a.extensao-sem-dono", "sem"] {
+        std::fs::write(d.join(n), "x").unwrap();
+        assert_eq!(unsafe { do_registro(d.join(n).to_str().unwrap(), "") }, None, "{n}");
+    }
+    let t = d.join("da internet.txt");
+    std::fs::write(&t, "x").unwrap();
+    std::fs::write(format!("{}:Zone.Identifier", t.display()), "[ZoneTransfer]\r\nZoneId=3\r\n").unwrap();
+    assert_eq!(unsafe { do_registro(t.to_str().unwrap(), "") }, None);
+    for o in ["https://x.com/\" --outra \"", "shell:RecycleBinFolder", "ms-settings:display", "protocolo-que-nao-ha:x", r"C:\nao\existe.txt", ""] {
+        assert_eq!(unsafe { do_registro(o, "") }, None, "{o}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
