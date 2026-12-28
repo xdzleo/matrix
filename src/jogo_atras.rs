@@ -711,10 +711,12 @@ impl Placa {
 /* A tela em HDR                                                      */
 /* ------------------------------------------------------------------ */
 
-unsafe fn nome_da_tela(janela: HWND) -> Option<[u16; 32]> {
+unsafe fn nome_da_tela(janela: HWND) -> Option<[u16; 32]> { nome_do_monitor(MonitorFromWindow(janela, MONITOR_DEFAULTTONEAREST)) }
+
+unsafe fn nome_do_monitor(monitor: HMONITOR) -> Option<[u16; 32]> {
     let mut m = MONITORINFOEXW::default();
     m.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-    GetMonitorInfoW(MonitorFromWindow(janela, MONITOR_DEFAULTTONEAREST), &mut m as *mut _ as *mut MONITORINFO).as_bool().then_some(m.szDevice)
+    GetMonitorInfoW(monitor, &mut m as *mut _ as *mut MONITORINFO).as_bool().then_some(m.szDevice)
 }
 
 /// De cada meio-flutuante (linear, 1 = 80 nits) para os 8 bits de uma janela comum do Windows.
@@ -746,8 +748,10 @@ unsafe fn tela_em_hdr(janela: HWND) -> bool {
 
 /// Por quanto multiplicar a cor de ponto flutuante para o branco do Windows dar 1: nela, 1 são
 /// 80 nits, e o branco do Windows é o que a pessoa escolheu em "Brilho do conteúdo SDR".
-unsafe fn branco_da_tela(janela: HWND) -> f32 {
-    let Some(nome) = nome_da_tela(janela) else { return 1.0 };
+unsafe fn branco_da_tela(janela: HWND) -> f32 { branco_do_monitor(MonitorFromWindow(janela, MONITOR_DEFAULTTONEAREST)) }
+
+pub unsafe fn branco_do_monitor(monitor: HMONITOR) -> f32 {
+    let Some(nome) = nome_do_monitor(monitor) else { return 1.0 };
     let (mut np, mut nm) = (0, 0);
     if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm).is_err() { return 1.0; }
     let mut caminhos = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];

@@ -489,7 +489,24 @@ pub static COBERTO: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock::new
 /// O instante (QPC) da última olhada, com a resposta no bit de baixo.
 static CALADO: AtomicU64 = AtomicU64::new(0);
 
+/// Uma tela do próprio Matrix que está por cima de tudo (o recorte) ficou com o controle: ninguém mais
+/// aqui dentro vê os botões, e ela os lê em `tomado`.
+static TOMADO: AtomicBool = AtomicBool::new(false);
+static DO_TOMADO: std::sync::Mutex<Bruto> = std::sync::Mutex::new(Bruto { botoes: 0, lx: 0., ly: 0., rx: 0., ry: 0., lt: 0., rt: 0., ligado: false });
+pub fn tomar(quer: bool) {
+    // Quem segurava um botão ou o analógico o solta aqui.
+    if quer {
+        let antes = std::mem::take(&mut *BRUTO.lock().unwrap_or_else(|e| e.into_inner()));
+        *DO_TOMADO.lock().unwrap_or_else(|e| e.into_inner()) = antes;
+    }
+    TOMADO.store(quer, Ordering::Release);
+}
+pub fn tomado() -> Bruto {
+    *DO_TOMADO.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn calado() -> bool {
+    if TOMADO.load(Ordering::Acquire) { return true; }
     let Some(coberto) = COBERTO.get() else { return false };
     let (agora, antes) = (qpc(), CALADO.load(Ordering::Acquire));
     // Dez vezes por segundo, e só com o controle falando: parado, ninguém pergunta nada.
@@ -514,6 +531,7 @@ fn passa_coberto(k: &Kind) -> bool {
 pub(crate) fn publicar(b: Bruto) {
     // O botão que abriu a tela de bloqueio pode chegar ainda apertado: só vale depois de solto.
     static SOLTAR: AtomicBool = AtomicBool::new(false);
+    if TOMADO.load(Ordering::Acquire) { *DO_TOMADO.lock().unwrap_or_else(|e| e.into_inner()) = b; }
     if calado() {
         SOLTAR.store(true, Ordering::Relaxed);
     } else if b.botoes == 0 {

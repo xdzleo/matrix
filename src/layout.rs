@@ -2063,6 +2063,8 @@ pub struct UiState {
     pub painel_win_a: bool,
     /// A área de trabalho do Matrix por cima da do Explorer (ver `area`). Desligada de fábrica.
     pub area_de_trabalho: bool,
+    /// Win+Shift+S é o recorte do Matrix (ver `recorte`).
+    pub recorte: bool,
     /// Os arquivos do PC na busca do menu Iniciar (ver `indice_arquivos`).
     pub achar_arquivos: bool,
     /// A zona morta do mouse do controle, em %.
@@ -2301,6 +2303,7 @@ impl Default for UiState {
             arquivos_win_e: false,
             painel_win_a: false,
             area_de_trabalho: false,
+            recorte: false,
             achar_arquivos: true,
             zona_morta: 0,
             teclado_opacidade: crate::teclado_flutuante::OPACIDADE_DE_FABRICA,

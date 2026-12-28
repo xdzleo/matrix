@@ -250,6 +250,26 @@ pub fn por_na_area(h: HWND, itens: &[PathBuf], mover: bool) -> bool {
     unsafe { EmptyClipboard().is_ok() && por(CF_HDROP, &b).is_ok() && por(efeito(), &(if mover { 2u32 } else { 5 }).to_le_bytes()).is_ok() }
 }
 
+/// Uma imagem na área de transferência (ver `recorte_imagem`): num formato próprio, já pronta, e no bitmap
+/// comum, que `montar` escreve direto na memória que o Windows guarda.
+pub fn por_imagem(h: HWND, formato: u32, pronta: &[u8], tamanho: usize, montar: impl FnOnce(&mut [u8])) -> Result<()> {
+    unsafe {
+        let g = GlobalAlloc(GMEM_MOVEABLE, tamanho)?;
+        let p = GlobalLock(g) as *mut u8;
+        if !p.is_null() {
+            montar(std::slice::from_raw_parts_mut(p, tamanho));
+            let _ = GlobalUnlock(g);
+            if let Some(_a) = AreaAberta::nova(h) {
+                if EmptyClipboard().is_ok() && por(formato, pronta).is_ok() && SetClipboardData(windows::Win32::System::Ole::CF_DIB.0 as u32, HANDLE(g.0)).is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+        let _ = GlobalFree(g);
+    }
+    Err(Error::from(E_FAIL))
+}
+
 pub fn ha_na_area() -> bool {
     unsafe { IsClipboardFormatAvailable(CF_HDROP) }.is_ok()
 }

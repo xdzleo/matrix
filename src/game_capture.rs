@@ -34,11 +34,15 @@ pub struct Service {
 }
 struct Recording {
     child: Process,
+    encoder: Encoder,
     target: Target,
     path: PathBuf,
     started: Instant,
     audio: Option<crate::capture_audio::Stream>,
 }
+/// O nosso gravador antes do ffmpeg. Ganhou em tudo o que a bancada mede; falta a prova com um jogo na tela, e até
+/// lá só com `MATRIX_GRAVADOR` no ambiente.
+const NATIVO: bool = false;
 pub const WM_UPDATE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 36;
 fn current(target: &Target) -> bool {
     unsafe { crate::bridge_win::check(target).is_ok() }
@@ -56,6 +60,12 @@ fn binary() -> Result<PathBuf, String> {
 }
 /// A pasta das capturas de imagem, exista ou não.
 pub fn pasta_das_fotos() -> Option<PathBuf> { pasta(Kind::Screenshot).ok() }
+/// Guarda uma imagem PNG pronta na pasta das capturas (o recorte de tela).
+pub fn guardar_foto(png: &[u8]) -> Result<PathBuf, String> {
+    let destino = path(Kind::Screenshot)?;
+    std::fs::write(&destino, png).map_err(|e| format!("A imagem não pôde ser gravada: {e}"))?;
+    Ok(destino)
+}
 fn pasta(kind: Kind) -> Result<PathBuf, String> {
     Ok(if let Some(test) = std::env::var_os("VITRINE_CAPTURE_TEST_DIR") {
         PathBuf::from(test)
@@ -100,6 +110,13 @@ fn start(
         return Err("A janela do jogo mudou ou está protegida.".into());
     }
     let path = path(kind)?;
+    if matches!((kind, encoder), (Kind::Record, Encoder::Nativo)) {
+        let log = std::fs::File::create(path.with_extension("capture.log")).map_err(|e| e.to_string())?;
+        let mut command = std::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+        command.arg(crate::gravador::ARG).arg(target.hwnd.to_string()).arg(target.pid.to_string()).arg(&path);
+        let child = Process::spawn(command.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(log))?;
+        return Ok((child, path, None));
+    }
     let mut command = std::process::Command::new(binary()?);
     let pipe = if matches!(kind, Kind::Record) {
         Some(crate::capture_pipe::Pipe::new()?)
@@ -224,6 +241,30 @@ fn stop_inner(recording: &mut Recording) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+/// Começa a gravar: pelo nosso, enquanto ele não falhou nesta placa; senão, pelo ffmpeg, com o codificador que
+/// a sondagem achar.
+fn gravar(target: Target, nativo: &mut bool, ffmpeg: &mut Option<Encoder>, desligar: &AtomicBool) -> (Option<Recording>, Snapshot) {
+    let recado = |message: String| Snapshot { message, ..Default::default() };
+    let selected = if *nativo {
+        Encoder::Nativo
+    } else {
+        if ffmpeg.is_none() {
+            *ffmpeg = Encoder::probe(desligar).ok();
+        }
+        match *ffmpeg {
+            Some(e) => e,
+            None => return (None, recado("Nenhum codificador pôde ser iniciado. Confira a instalação e o driver da GPU.".into())),
+        }
+    };
+    match start(&target, Kind::Record, selected) {
+        Ok((child, path, pipe)) => {
+            let audio = pipe.map(|pipe| crate::capture_audio::Stream::start(target.pid, child.id(), pipe));
+            let r = Recording { child, encoder: selected, target, path, started: Instant::now(), audio };
+            (Some(r), Snapshot { recording: true, ..recado(format!("Gravando jogo e áudio · até 60 FPS · {}", selected.label())) })
+        }
+        Err(e) => (None, recado(e)),
+    }
+}
 impl Service {
     pub fn start(window: windows::Win32::Foundation::HWND) -> Self {
         let hwnd = window.0 as usize;
@@ -241,6 +282,7 @@ impl Service {
             };
             let mut recording: Option<Recording> = None;
             let mut encoder: Option<Encoder> = None;
+            let mut nativo = NATIVO || std::env::var_os("MATRIX_GRAVADOR").is_some();
             loop {
                 if stop_flag.load(Ordering::Acquire) {
                     break;
@@ -318,50 +360,35 @@ impl Service {
                                 message: "Preparando a gravação…".into(),
                                 ..Default::default()
                             });
-                            if encoder.is_none() {
-                                encoder = Encoder::probe(&stop_flag).ok();
-                            }
-                            let Some(selected) = encoder else {
-                                publish(Snapshot{message:"Nenhum codificador pôde ser iniciado. Confira a instalação e o driver da GPU.".into(),..Default::default()});
-                                continue;
-                            };
-                            match start(&target, Kind::Record, selected) {
-                                Ok((child, path, pipe)) => {
-                                    let audio = pipe.map(|pipe| {
-                                        crate::capture_audio::Stream::start(
-                                            target.pid,
-                                            child.id(),
-                                            pipe,
-                                        )
-                                    });
-                                    recording = Some(Recording {
-                                        child,
-                                        target,
-                                        path,
-                                        started: Instant::now(),
-                                        audio,
-                                    });
-                                    publish(Snapshot {
-                                        recording: true,
-                                        message: format!(
-                                            "Gravando jogo e áudio · até 60 FPS · {}",
-                                            selected.label()
-                                        ),
-                                        ..Default::default()
-                                    });
-                                }
-                                Err(e) => publish(Snapshot {
-                                    message: e,
-                                    ..Default::default()
-                                }),
-                            }
+                            let (r, aviso) = gravar(target, &mut nativo, &mut encoder, &stop_flag);
+                            recording = r;
+                            publish(aviso);
                         }
                     }
                     None => {}
                 }
                 if let Some(r) = recording.as_mut() {
-                    if r.child.try_wait().ok().flatten().is_some() {
+                    if let Some(fim) = r.child.try_wait().ok().flatten() {
                         let mut r = recording.take().unwrap();
+                        if matches!(r.encoder, Encoder::Nativo) {
+                            sem_log_vazio(&r.path);
+                            // Com o jogo ainda aberto, a gravação segue pelo ffmpeg: desde o começo se a placa
+                            // nem começou, ou num segundo arquivo se parou no meio.
+                            if !fim.success() && current(&r.target) {
+                                eprintln!("gravador: saiu com {fim}; vai pelo ffmpeg");
+                                nativo = false;
+                                let (outra, mut aviso) = gravar(r.target, &mut nativo, &mut encoder, &stop_flag);
+                                if r.path.exists() && outra.is_some() {
+                                    aviso.message = "A gravação continua num segundo arquivo. O primeiro foi preservado.".into();
+                                }
+                                recording = outra;
+                                publish(aviso);
+                            } else {
+                                // Ele termina sozinho quando a janela do jogo fecha.
+                                publish(Snapshot { message: if fim.success() { format!("Vídeo salvo: {}", r.path.display()) } else { "A gravação parou antes da hora. O que já estava gravado foi preservado.".into() }, ..Default::default() });
+                            }
+                            continue;
+                        }
                         let audio_error = r.audio.as_mut().and_then(|a| a.join().err());
                         sem_log_vazio(&r.path);
                         publish(Snapshot{message:audio_error.unwrap_or("O codificador encerrou. Confira o suporte da GPU e o espaço no destino.".into()),..Default::default()});
@@ -501,6 +528,8 @@ impl Process {
 
 #[derive(Clone, Copy)]
 enum Encoder {
+    /// O nosso (`gravador`), pelo codificador da placa. Os outros são do ffmpeg.
+    Nativo,
     Nvenc,
     Amf,
     Qsv,
@@ -515,6 +544,7 @@ impl Encoder {
     }
     fn args(self) -> &'static [&'static str] {
         match self {
+            Self::Nativo => &[],
             // No future-frame queue: the combined audio/video scheduler can otherwise
             // stall before the first encoded frame. Covered by the capture smoke test.
             Self::Nvenc => &[

@@ -91,6 +91,9 @@ mod capa_ps5;
 mod cartao_360;
 mod teclado_flutuante;
 mod tecla_windows;
+mod recorte;
+mod recorte_imagem;
+mod recorte_modelo;
 mod wake;
 mod fan_nct;
 mod launchbox_fichas;
@@ -143,10 +146,13 @@ mod torrent;
 mod dstorage;
 mod launch;
 mod abrir_direto;
+mod abrir_comum;
 mod game_session;
 mod process_exit;
 mod console_guard;
 mod game_capture;
+mod gravador;
+mod gravador_mkv;
 mod capture_audio;
 mod capture_pipe;
 mod session_store;
@@ -627,6 +633,7 @@ fn save_prefs(ui: &layout::UiState) {
         arquivos_win_e: ui.arquivos_win_e,
         painel_win_a: ui.painel_win_a,
         area_de_trabalho: ui.area_de_trabalho,
+        recorte: ui.recorte,
         achar_arquivos: ui.achar_arquivos,
         zona_morta: ui.zona_morta,
         teclado_opacidade: ui.teclado_opacidade,
@@ -2533,6 +2540,14 @@ fn main() -> windows::core::Result<()> {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(arquivos_acoes::ARG)) {
         std::process::exit(std::env::args_os().nth(2).map_or(2, |p| arquivos_acoes::processo(std::path::Path::new(&p))));
     }
+    // A gravação do jogo, num processo à parte: ver `gravador`.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(gravador::ARG)) {
+        std::process::exit(gravador::processo(&std::env::args_os().skip(2).collect::<Vec<_>>()));
+    }
+    // Abrir documento, link e app da Loja, sem administrador: ver `abrir_comum`.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(abrir_comum::ARG)) {
+        std::process::exit(abrir_comum::processo(&std::env::args_os().skip(2).collect::<Vec<_>>()));
+    }
     if let Some(link) = std::env::args().skip_while(|a| a != "--nxm").nth(1) {
         nexus::recolher_link(&link);
         return Ok(());
@@ -4018,6 +4033,7 @@ unsafe fn run() -> windows::core::Result<()> {
     ui.arquivos_win_e = preferences.arquivos_win_e;
     ui.painel_win_a = preferences.painel_win_a;
     ui.area_de_trabalho = preferences.area_de_trabalho;
+    ui.recorte = preferences.recorte;
     ui.achar_arquivos = preferences.achar_arquivos;
     ui.zona_morta = preferences.zona_morta;
     ui.teclado_opacidade = preferences.teclado_opacidade;
@@ -5680,6 +5696,7 @@ unsafe fn run() -> windows::core::Result<()> {
             tecla_windows::WIN_E.store(ui.arquivos_win_e, std::sync::atomic::Ordering::Relaxed);
             tecla_windows::WIN_A.store(ui.painel_win_a, std::sync::atomic::Ordering::Relaxed);
             arquivos::controle_e(ui.controller);
+            recorte::armar(ui.recorte && !background_test && !console_test);
             tarefas_painel::vigiar();
             rapido::vigiar();
             calendario::vigiar();
@@ -6184,7 +6201,7 @@ unsafe fn run() -> windows::core::Result<()> {
             if ui.screen==layout::Screen::SystemPanel{ui.system.snapshot.message=ui.console.message.clone();}
         }
 
-        while let Some(snapshot)=capture.poll(){
+        while let Some(snapshot)=capture.poll().or_else(||recorte::recado().map(|message|game_capture::Snapshot{message,..ui.capture.clone()})){
             if snapshot.message.starts_with("Captura salva")&&snapshot.message!=ui.capture.message {
                 let nome=snapshot.message.rsplit(['\\','/']).next().unwrap_or_default().to_string();
                 ps5_guia::avisar(&mut ui,ps5_icones::CAPTURA,"Captura salva",&nome);
@@ -11271,6 +11288,10 @@ unsafe fn run() -> windows::core::Result<()> {
                     }
                     /* TELA CHEIA SEMPRE. Desligar tira as marcas de escala que a
                      * Vitrine pôs; as resoluções corrigidas ficam (há a cópia .vitrine.bak). */
+                    (layout::SettingsSection::Tela, row) if row > settings_screen::screen_choices(&ui).len() + 9 => {
+                        ui.recorte = !ui.recorte;
+                        save_prefs(&ui);
+                    }
                     (layout::SettingsSection::Tela, row) if row > settings_screen::screen_choices(&ui).len() + 8 => {
                         ui.area_de_trabalho = !ui.area_de_trabalho;
                         save_prefs(&ui);

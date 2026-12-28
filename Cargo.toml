@@ -186,6 +186,8 @@ features = [
   "System",
   "Win32_Graphics_Direct2D",
   "Win32_Graphics_Direct2D_Common",
+  # As letras do recorte de tela (`recorte.rs`).
+  "Win32_Graphics_DirectWrite",
   "Win32_System_WinRT_Composition",
   "Win32_System_WinRT_Graphics_Direct2D",
   # O jogo ao vivo atrás do menu rápido (ver `src/jogo_atras.rs`).

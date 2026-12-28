@@ -669,6 +669,12 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
                 ),
             }
         }
+        (Section::Tela, i) if i > screen_choices(ui).len() + 9 => (
+            "Win+Shift+S recorta pelo Matrix",
+            "A tela congela na hora e você escolhe um pedaço, uma janela ou a tela, com mouse, teclado ou controle. Na barra, é o clique do analógico direito.",
+            icon::CAMERA,
+            End::Toggle(ui.recorte),
+        ),
         (Section::Tela, i) if i > screen_choices(ui).len() + 8 => (
             "Área de trabalho do Matrix",
             "O papel de parede e os ícones no fundo de cada tela, com a posição guardada aqui. A do Windows continua embaixo, e volta se o Matrix fechar.",
@@ -902,7 +908,7 @@ pub fn action_count(section: Section, ui: &UiState) -> usize {
     match section {
         Section::Fontes => FONTES_ACTIONS + ui.sources.len(),
         Section::Xbox => XBOX_ACTIONS + ui.loja_contas.len() + ui.xbox_contas.len(),
-        Section::Tela => screen_choices(ui).len() + 10,
+        Section::Tela => screen_choices(ui).len() + 11,
         Section::Bloqueio => ui.tranca.bloqueio.len(),
         Section::Energia => ui.tranca.energia.len(),
         Section::Controle => section.actions() + ui.aparelhos.len() + crate::baterias::sem_linha(&ui.aparelhos, &ui.baterias).count(),

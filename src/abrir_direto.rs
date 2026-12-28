@@ -343,6 +343,102 @@ fn lugar(livre: RECT, vez: u32) -> RECT {
     RECT { left, top, right: left + w * 3 / 4, bottom: top + h * 3 / 4 }
 }
 
+/// Documento ou link, direto pelo programa que atende o tipo dele: o Windows diz a linha de comando registrada, e
+/// o processo nasce aqui, sem carregar a casca noutro processo. `false`: é com `abrir_comum`.
+pub fn pelo_registro(o_que: &str, pasta: &str, tela: isize) -> bool {
+    unsafe {
+        let Some(r) = do_registro(o_que, pasta) else { return false };
+        let Some(token) = crate::elevacao::token_comum() else { return false };
+        let Ok(p) = criar(&r, &token, lugar_na(tela)).inspect_err(|e| eprintln!("abrir pelo registro: {e}")) else { return false };
+        let _ = AllowSetForegroundWindow(p.dwProcessId);
+        let _ = CloseHandle(p.hThread);
+        let _ = CloseHandle(p.hProcess);
+        true
+    }
+}
+
+/// Só o caso simples, em que a linha registrada é tudo: um programa comum e o lugar do nome. App da Loja, quem
+/// atende por código próprio (COM, DDE), arquivo que é programa, da internet ou da rede ficam com a casca.
+unsafe fn do_registro(o_que: &str, pasta: &str) -> Option<Receita> {
+    let p = Path::new(o_que);
+    // Uma aspa no nome sairia do lugar dela na linha de comando e viraria outro argumento.
+    if o_que.contains(['"', '\0', '\r', '\n']) { return None; }
+    let (tipo, marcas) = if p.is_absolute() {
+        let e = format!(".{}", p.extension()?.to_str()?);
+        if !p.is_file() || de_fora(p) || AssocIsDangerous(&HSTRING::from(&e)).as_bool() { return None; }
+        (e, ASSOCF_NOTRUNCATE | ASSOCF_INIT_IGNOREUNKNOWN)
+    } else if crate::launch::e_endereco(o_que) {
+        (o_que.split_once(':')?.0.to_string(), ASSOCF_NOTRUNCATE | ASSOCF_IS_PROTOCOL)
+    } else {
+        return None;
+    };
+    let tipo = HSTRING::from(tipo);
+    let diz = |qual: ASSOCSTR| {
+        let mut b = vec![0u16; 2048];
+        let mut n = b.len() as u32;
+        AssocQueryStringW(marcas, qual, &tipo, None, PWSTR(b.as_mut_ptr()), &mut n).is_ok().then(|| texto(&b)).filter(|s| !s.is_empty())
+    };
+    if [ASSOCSTR_DELEGATEEXECUTE, ASSOCSTR_DROPTARGET, ASSOCSTR_DDECOMMAND].into_iter().any(|q| diz(q).is_some()) { return None; }
+    let exe = PathBuf::from(diz(ASSOCSTR_EXECUTABLE)?);
+    let args = argumentos(&expandir(&diz(ASSOCSTR_COMMAND)?), &exe, o_que)?;
+    do_programa(exe, args, Some(PathBuf::from(pasta)).filter(|p| p.is_absolute()), SW_SHOWNORMAL, None)
+}
+
+/// Os argumentos da linha registrada, com o nome no lugar. `None`: há nela algo que só a casca sabe trocar, ou
+/// não diz onde o nome vai.
+fn argumentos(linha: &str, exe: &Path, o_que: &str) -> Option<String> {
+    let linha = linha.trim();
+    let resto = if let Some(l) = linha.strip_prefix('"') {
+        l.split_once('"')?.1
+    } else {
+        // Sem aspas, o caminho pode ter espaços; ou é só o nome do programa.
+        let inteiro = exe.to_str()?;
+        match linha.get(..inteiro.len()) {
+            Some(c) if c.eq_ignore_ascii_case(inteiro) => &linha[inteiro.len()..],
+            _ => {
+                let (c, r) = linha.split_once(' ')?;
+                let nome = |p: &Path| p.file_stem().map(|n| n.to_string_lossy().to_lowercase());
+                if nome(Path::new(c)) != nome(exe) { return None; }
+                r
+            }
+        }
+    };
+    let (mut saida, mut resto, mut posto) = (String::new(), resto.trim(), false);
+    while let Some(i) = resto.find('%') {
+        saida.push_str(&resto[..i]);
+        match resto[i + 1..].chars().next()? {
+            '1' | 'l' | 'L' => { saida.push_str(o_que); posto = true; }
+            '*' => {}
+            _ => return None,
+        }
+        resto = &resto[i + 2..];
+    }
+    saida.push_str(resto);
+    posto.then(|| saida.trim_end().to_string())
+}
+
+/// O próprio Matrix noutro processo, sem o administrador, com as variáveis de agora da pessoa e sem janela
+/// (ver `abrir_comum`). Já com licença de passar a frente ao que ele abrir.
+pub fn ajudante(eu: &Path, args: &[std::ffi::OsString]) -> Option<crate::elevacao::Fecha> {
+    unsafe {
+        let token = crate::elevacao::token_comum()?;
+        let mut linha = crate::elevacao::linha_de_comando(eu, args);
+        let mut area: Vec<u16> = "winsta0\\Default".encode_utf16().chain([0]).collect();
+        let i = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, lpDesktop: PWSTR(area.as_mut_ptr()), dwFlags: STARTF_FORCEOFFFEEDBACK, ..Default::default() };
+        let ambiente = ambiente(token.0, None)?;
+        // A pasta da pessoa, e não a do Matrix: o programa aberto a herda, e a do Matrix ficaria presa numa atualização.
+        let pasta = std::env::var_os("USERPROFILE").map(PathBuf::from).filter(|p| p.is_dir()).or_else(|| eu.parent().map(Path::to_path_buf))?;
+        let mut feito = PROCESS_INFORMATION::default();
+        // Parado até ter a licença: ele é rápido, e abriria a janela atrás.
+        CreateProcessWithTokenW(token.0, CREATE_PROCESS_LOGON_FLAGS(0), &HSTRING::from(eu), PWSTR(linha.as_mut_ptr()), CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | CREATE_SUSPENDED,
+            Some(ambiente.as_ptr().cast()), &HSTRING::from(pasta.as_os_str()), &i, &mut feito).inspect_err(|e| eprintln!("abrir comum: {e}")).ok()?;
+        let _ = AllowSetForegroundWindow(feito.dwProcessId);
+        ResumeThread(feito.hThread);
+        let _ = CloseHandle(feito.hThread);
+        Some(crate::elevacao::Fecha(feito.hProcess))
+    }
+}
+
 unsafe fn criar(r: &Receita, token: &crate::elevacao::Fecha, lugar: Option<RECT>) -> windows::core::Result<PROCESS_INFORMATION> {
     // Sem espaço sobrando no fim: há programa que o conta como mais um argumento.
     let linha = if r.args.is_empty() { format!("\"{}\"", r.exe.display()) } else { format!("\"{}\" {}", r.exe.display(), r.args) };
