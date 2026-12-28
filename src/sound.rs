@@ -395,6 +395,14 @@ impl Sound {
         self.proprios.iter().any(Option::is_some)
     }
 
+    /// O atraso e as falhas que o motor conta (ver `som_medida.rs`).
+    #[cfg(test)]
+    pub(crate) fn desempenho(&self) -> XAUDIO2_PERFORMANCE_DATA {
+        let mut d = XAUDIO2_PERFORMANCE_DATA::default();
+        unsafe { self.engine.GetPerformanceData(&mut d) };
+        d
+    }
+
     pub fn enabled(&self) -> bool {
         self.enabled
     }

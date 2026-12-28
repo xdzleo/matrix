@@ -2264,15 +2264,20 @@ fn instalar_imagem(iso: &Path, destino: &Path, progresso: &Arc<Progresso>, nivel
         progresso.fase.store(2, Ordering::Release);
         Resultado { motivo, ..Default::default() }
     };
-    let Some((raiz, montei)) = montar(iso) else {
-        return falha("o Windows não montou a imagem de disco".into());
+    // A marca da internet passaria para cada arquivo de dentro.
+    crate::piloto::tirar_marca_da_internet(iso);
+    // Montada até o fim desta função: soltar é desmontar (ver `imagem_disco`).
+    let montada = match crate::imagem_disco::montar(iso) {
+        Ok(m) => m,
+        Err(e) => return falha(e),
     };
+    let raiz = montada.raiz();
     crate::piloto::anotar(&format!("[{}] montada em {}", iso.display(), raiz.display()));
     // O autorun por último: costuma ser um menu desenhado, e não o instalador.
-    let de_dentro = achar(&raiz).or_else(|| instalador_pelo_nome(&raiz)).or_else(|| do_autorun(&raiz));
-    let r = match de_dentro {
+    let de_dentro = achar(raiz).or_else(|| instalador_pelo_nome(raiz)).or_else(|| do_autorun(raiz));
+    match de_dentro {
         Some(setup) => instalar_aqui(&setup, destino, &novo_log(), false, progresso, nivel + 1),
-        None if executavel(&raiz).is_some() => match copiar_pasta(&raiz, destino, progresso) {
+        None if executavel(raiz).is_some() => match copiar_pasta(raiz, destino, progresso) {
             Ok(()) => {
                 progresso.fase.store(1, Ordering::Release);
                 Resultado { ok: true, codigo: Some(0), pasta: Some(destino.to_path_buf()), ..Default::default() }
@@ -2280,51 +2285,7 @@ fn instalar_imagem(iso: &Path, destino: &Path, progresso: &Arc<Progresso>, nivel
             Err(e) => falha(format!("não consegui copiar o jogo do disco: {e}")),
         },
         None => falha("a imagem de disco não tem instalador nem jogo".into()),
-    };
-    if montei {
-        desmontar(iso);
     }
-    r
-}
-
-fn powershell(comando: &str) -> Option<String> {
-    use std::os::windows::process::CommandExt;
-    let saida = std::process::Command::new("powershell.exe")
-        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", comando])
-        .creation_flags(0x0800_0000)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    Some(String::from_utf8_lossy(&saida.stdout).trim().to_string())
-}
-
-/// Monta a imagem, ou acha onde ela já está montada: (a raiz, se fui eu que montei).
-fn montar(iso: &Path) -> Option<(PathBuf, bool)> {
-    // A marca da internet passaria para cada arquivo de dentro.
-    crate::piloto::tirar_marca_da_internet(iso);
-    let p = iso.display().to_string().replace('\'', "''");
-    let saida = powershell(&format!(
-        "$m = $false; if (-not (Get-DiskImage -ImagePath '{p}').Attached) {{ Mount-DiskImage -ImagePath '{p}' | Out-Null; $m = $true }}; \
-         $l = $null; for ($i = 0; $i -lt 40 -and -not $l; $i++) {{ $l = (Get-DiskImage -ImagePath '{p}' | Get-Volume).DriveLetter; \
-         if (-not $l) {{ Start-Sleep -Milliseconds 250 }} }}; \"$l|$m\""
-    ))?;
-    let (letra, montei) = saida.lines().last()?.split_once('|')?;
-    let montei = montei.trim().eq_ignore_ascii_case("true");
-    match letra.trim().chars().next().filter(|c| c.is_ascii_alphabetic()) {
-        Some(letra) => Some((PathBuf::from(format!("{letra}:\\")), montei)),
-        None => {
-            if montei {
-                desmontar(iso);
-            }
-            None
-        }
-    }
-}
-
-fn desmontar(iso: &Path) {
-    let p = iso.display().to_string().replace('\'', "''");
-    let _ = powershell(&format!("Dismount-DiskImage -ImagePath '{p}' | Out-Null"));
 }
 
 /// O `open=` do `autorun.inf` de um disco: o programa que o Windows rodaria ao inserir.
@@ -2686,6 +2647,28 @@ pub fn principal(mut instaladores: Vec<PathBuf>) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// O jogo pronto dentro de uma imagem: monta, copia e desmonta. A que não presta diz por quê.
+    #[test]
+    #[ignore = "monta um disco de verdade (uma imagem de 400 KB, por instantes)"]
+    fn o_jogo_da_imagem_e_copiado_e_ela_sai() {
+        use crate::imagem_disco::tests::{imagem, Pasta, SEM_AVISO};
+        let d = Pasta::nova("instala");
+        let iso = d.gravar("Jogo do João.iso", &imagem(&[("JOGO.EXE", b"o jogo"), SEM_AVISO]));
+        let destino = d.0.join("instalado");
+        let discos = || unsafe { windows::Win32::Storage::FileSystem::GetLogicalDrives() };
+        let antes = discos();
+        let r = instalar_imagem(&iso, &destino, &Arc::new(Progresso::default()), 0);
+        assert!(r.ok, "{}", r.motivo);
+        assert_eq!(std::fs::read(destino.join("JOGO.EXE")).unwrap(), b"o jogo");
+        // A letra some um instante depois da desmontagem.
+        let t = std::time::Instant::now();
+        while discos() != antes && t.elapsed().as_secs() < 5 { std::thread::sleep(std::time::Duration::from_millis(5)); }
+        assert_eq!(discos(), antes);
+        let ruim = d.gravar("ruim.iso", &[0x55; 100_000]);
+        let r = instalar_imagem(&ruim, &destino, &Arc::new(Progresso::default()), 0);
+        assert!(!r.ok && r.motivo.contains("corrompida"), "{}", r.motivo);
+    }
 
     /// O jogo, e não a expansão nem a correção, seja qual for a ordem da pasta.
     #[test]

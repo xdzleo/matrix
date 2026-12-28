@@ -444,6 +444,9 @@ fn cumprir(ordem: Comando, r: &Compartilhado) {
     }
 }
 
+/// O endereço que abre o diálogo de instalar da própria Steam.
+fn instalar_pelo_dialogo(appid: u32) -> String { format!("steam://install/{appid}") }
+
 /// Pede a instalação ao cliente Steam e acompanha até ficar jogável.
 fn baixar(appid: u32, r: &Compartilhado) {
     let mudar = |muda: &dyn Fn(&mut Andamento)| publicar(r, |x| muda(x.downloads.entry(appid).or_default()));
@@ -458,8 +461,7 @@ fn baixar(appid: u32, r: &Compartilhado) {
     let sem_dialogo = aux.as_ref().is_some_and(|aux| mandar(aux, &steam, appid, "install").is_ok());
     // 2. Senão, o diálogo da própria Steam.
     if !sem_dialogo && !crate::area_da_pessoa::barrado("instalar pela Steam") {
-        let _ = std::process::Command::new("cmd").args(["/C", "start", "", &format!("steam://install/{appid}")])
-            .creation_flags(CREATE_NO_WINDOW).status();
+        crate::launch::pelo_endereco(&instalar_pelo_dialogo(appid));
         mudar(&|a| a.etapa = "confirme a instalação na janela da Steam".into());
     }
     acompanhar(appid, &steam, aux.as_deref(), r, Origem::Pedido { dialogo: !sem_dialogo });
@@ -1282,6 +1284,13 @@ async fn login_cdp(silencioso: bool) -> Result<i32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn o_dialogo_da_steam_e_um_endereco() {
+        // `e_endereco` é o que manda o pedido pelo Explorer, sem o administrador do Matrix.
+        assert_eq!(instalar_pelo_dialogo(1_091_500), "steam://install/1091500");
+        assert!(crate::launch::e_endereco(&instalar_pelo_dialogo(10)));
+    }
 
     #[test]
     fn guarda_os_cookies_do_jeito_que_o_navegador_aceita() {

@@ -135,6 +135,10 @@ features = [
   "Win32_NetworkManagement_WindowsFirewall",
   "Win32_System_EventLog",
   "Win32_Networking_WinHttp",
+  # A imagem de disco (`imagem_disco.rs`) e a leitura do VBS (`seguranca.rs`), sem PowerShell.
+  "Win32_Storage_Vhd",
+  "Win32_System_Wmi",
+  "Win32_System_Rpc",
   "Management_Deployment",
   "Win32_Networking_WinSock",
   "Win32_Foundation",

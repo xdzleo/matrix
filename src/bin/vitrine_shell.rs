@@ -30,6 +30,8 @@ mod display_prompt;
 #[path = "../console_model.rs"] mod console_model;
 #[path = "../bloqueio/so_energia.rs"] mod bloqueio;
 #[path = "../console_power.rs"] mod console_power;
+#[path = "../agendador.rs"]
+mod agendador;
 #[path = "../elevacao.rs"] mod elevacao;
 #[allow(dead_code)] #[path = "../do_login.rs"] mod do_login;
 

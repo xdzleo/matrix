@@ -239,7 +239,8 @@ fn run_and_get_process(uri: &str) -> Option<u32> {
 fn run_and_get_handle(uri: &str) -> Option<HANDLE> {
     executar(uri, crate::sem_launcher::parametros(uri).unwrap_or_default())
 }
-/// O jogo da Steam pelo endereço dela, sem ninguém para acompanhar: a sessão o acha pela pasta.
+/// Um pedido à Steam pelo endereço dela, sem ninguém para acompanhar: o jogo que a sessão acha pela
+/// pasta, o diálogo de instalar.
 pub(crate) fn pelo_endereco(uri: &str) {
     if let Some(h) = run_and_get_handle(uri).filter(|h| !h.is_invalid()) { unsafe { let _ = CloseHandle(h); } }
 }
@@ -262,6 +263,9 @@ fn executar(uri: &str, parametros: &str) -> Option<HANDLE> {
     if e_endereco(uri) && crate::update_store::elevated() && abrir_pela_area_de_trabalho(uri, "") {
         return Some(HANDLE::default());
     }
+    executar_direto(uri, parametros)
+}
+fn executar_direto(uri: &str, parametros: &str) -> Option<HANDLE> {
     unsafe {
         let verb = HSTRING::from("open");
         let file = HSTRING::from(uri);
@@ -349,6 +353,58 @@ mod tests {
             return windows::Win32::Foundation::LRESULT(0);
         }
         DefWindowProcW(hwnd, msg, w, l)
+    }
+
+    /// O pedido chega inteiro a quem atende o endereço, como chegava pelo `cmd /C start`, e quanto
+    /// cada um leva. O protocolo é de mentira, só deste teste: a Steam não é chamada.
+    #[test]
+    #[ignore = "mede: registra e apaga um protocolo de teste; roda só fora da tela (pelo ssh)"]
+    fn o_endereco_chega_igual_ao_do_cmd() {
+        use std::os::windows::process::CommandExt;
+        use std::time::{Duration, Instant};
+        use windows::Win32::System::Registry::*;
+        let mut sessao = 1;
+        unsafe { windows::Win32::System::RemoteDesktop::ProcessIdToSessionId(std::process::id(), &mut sessao).unwrap(); }
+        assert_eq!(sessao, 0, "na tela de alguém, quem atende piscaria uma janela");
+        let nome = format!("matrix-teste-{}", std::process::id());
+        let chave = HSTRING::from(format!("Software\\Classes\\{nome}"));
+        struct Limpa(HSTRING, std::path::PathBuf);
+        impl Drop for Limpa { fn drop(&mut self) { unsafe { let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &self.0); } let _ = std::fs::remove_file(&self.1); } }
+        let saida = std::env::temp_dir().join(format!("{nome}.txt"));
+        let _limpa = Limpa(chave.clone(), saida.clone());
+        let por = |sub: &str, valor: Option<&str>, texto: &str| unsafe {
+            let texto: Vec<u16> = texto.encode_utf16().chain([0]).collect();
+            let valor = HSTRING::from(valor.unwrap_or_default());
+            RegSetKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(format!("{chave}{sub}")), &valor, REG_SZ.0, Some(texto.as_ptr().cast()), (texto.len() * 2) as u32).ok().unwrap();
+        };
+        por("", None, "Teste do Matrix");
+        por("", Some("URL Protocol"), "");
+        por("\\shell\\open\\command", None, &format!("cmd.exe /d /c echo %1>\"{}\"", saida.display()));
+        let endereco = format!("{nome}://install/1091500");
+        let chegou = |abrir: &dyn Fn()| {
+            let _ = std::fs::remove_file(&saida);
+            let t = Instant::now();
+            abrir();
+            let volta = t.elapsed();
+            let texto = loop {
+                if let Some(s) = std::fs::read_to_string(&saida).ok().filter(|s| !s.is_empty()) { break s; }
+                assert!(t.elapsed() < Duration::from_secs(20), "o pedido não chegou");
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            std::thread::sleep(Duration::from_millis(50));
+            (texto.trim().to_string(), volta.as_secs_f64() * 1e3)
+        };
+        let (mut velho, mut novo) = (Vec::new(), Vec::new());
+        for _ in 0..15 {
+            let (a, ta) = chegou(&|| { std::process::Command::new("cmd").args(["/C", "start", "", &endereco]).creation_flags(0x0800_0000).status().unwrap(); });
+            let (b, tb) = chegou(&|| { let h = executar_direto(&endereco, "").expect("abriu"); if !h.is_invalid() { unsafe { let _ = CloseHandle(h); } } });
+            assert_eq!((a.trim_end_matches('/'), b.trim_end_matches('/')), (endereco.as_str(), endereco.as_str()));
+            velho.push(ta); novo.push(tb);
+        }
+        for (n, v) in [("cmd /C start", &mut velho), ("ShellExecuteExW", &mut novo)] {
+            v.sort_by(f64::total_cmp);
+            println!("{n}: mediana {:.1} ms, pior {:.1} ms ({} rodadas)", v[v.len() / 2], v[v.len() - 1], v.len());
+        }
     }
 
     /// O CAMINHO INTEIRO, e não as partes: abre um processo de verdade, espera
