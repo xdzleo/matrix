@@ -4163,3 +4163,7 @@ fn a_marca_do_catalogo_muda_so_com_o_disco() {
     assert_eq!(com_fonte, catalogue.marca());
     let _ = std::fs::remove_dir_all(&raiz);
 }
+
+#[cfg(test)]
+#[path = "medida_fichas.rs"]
+mod medida;

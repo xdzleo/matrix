@@ -9,29 +9,42 @@ use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// (trocas de contexto, ciclos) deste processo até agora. Cada volta de uma thread que dormia
+/// (trocas de contexto, ciclos) deste processo até agora, fora a thread do teste. Cada volta de uma thread que dormia
 /// conta como uma troca.
 fn gasto() -> (u64, u64) {
     #[link(name = "ntdll")]
     extern "system" { fn NtQuerySystemInformation(classe: u32, em: *mut u8, tam: u32, usado: *mut u32) -> i32; }
     #[link(name = "kernel32")]
-    extern "system" { fn QueryProcessCycleTime(processo: isize, ciclos: *mut u64) -> i32; }
+    extern "system" { fn QueryProcessCycleTime(processo: isize, ciclos: *mut u64) -> i32; fn QueryThreadCycleTime(thread: isize, ciclos: *mut u64) -> i32; fn GetCurrentThreadId() -> u32; }
     let mut b = vec![0u64; 1 << 19];
     let p = b.as_mut_ptr().cast::<u8>();
-    let (mut trocas, mut ciclos, mut usado) = (0, 0, 0);
+    let (mut trocas, mut ciclos, mut meus, mut usado) = (0, 0u64, 0u64, 0);
     unsafe {
+        QueryThreadCycleTime(-2, &mut meus);
         QueryProcessCycleTime(-1, &mut ciclos);
+        ciclos = ciclos.saturating_sub(meus);
         assert_eq!(NtQuerySystemInformation(5, p, (b.len() * 8) as u32, &mut usado), 0);
         let mut em = 0usize;
         loop {
             let q = p.add(em);
             if *q.add(0x50).cast::<usize>() == std::process::id() as usize {
-                for t in 0..*q.add(4).cast::<u32>() as usize { trocas += *q.add(0x100 + t * 0x50 + 64).cast::<u32>() as u64; }
+                for t in 0..*q.add(4).cast::<u32>() as usize {
+                    let th = q.add(0x100 + t * 0x50);
+                    if *th.add(48).cast::<usize>() != GetCurrentThreadId() as usize { trocas += *th.add(64).cast::<u32>() as u64; }
+                }
             }
             match *q.cast::<u32>() as usize { 0 => break, n => em += n }
         }
     }
     (trocas, ciclos)
+}
+
+/// Quanto o resto do processo gasta em 20 s.
+pub(crate) fn parado(nome: &str) {
+    let (t, a) = (Instant::now(), gasto());
+    std::thread::sleep(Duration::from_secs(20));
+    let (s, b) = (t.elapsed().as_secs_f64(), gasto());
+    println!("PARADO {nome:18} {:6.2} acordadas/s {:7.3} Mciclos/s", (b.0 - a.0) as f64 / s, (b.1 - a.1) as f64 / 1e6 / s);
 }
 
 fn tropusr(ganhos: u32) -> Vec<u8> {
@@ -152,6 +165,19 @@ fn atraso_do_aviso() {
     // A linha de base de antes lia arquivo por arquivo, 120 ms cada.
     std::thread::sleep(Duration::from_millis(6000));
     assert!(vigia.poll().is_none(), "o que já estava lá não é aviso");
+    // Sem repetições: só o gasto parado, e com o jogo regravando o arquivo, sem conquista, dez vezes por segundo.
+    if reps == 0 {
+        parado(formato);
+        let (t, a) = (Instant::now(), gasto());
+        while t.elapsed() < Duration::from_secs(10) {
+            if formato == "log" { std::fs::File::options().append(true).open(&arquivo).unwrap().write_all(b"outra linha\n").unwrap(); }
+            else { std::fs::write(&arquivo, conteudo(formato, 0)).unwrap(); }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let (s, b) = (t.elapsed().as_secs_f64(), gasto());
+        println!("REGRAVANDO {formato:14} {:6.2} acordadas/s {:7.3} Mciclos/s", (b.0 - a.0) as f64 / s, (b.1 - a.1) as f64 / 1e6 / s);
+        return;
+    }
     let (t0, g0) = (Instant::now(), gasto());
     std::thread::sleep(Duration::from_secs(9));
     let (t1, g1) = (t0.elapsed().as_secs_f64(), gasto());

@@ -1531,3 +1531,7 @@ mod barra_ao_vivo {
         ate("e não volta", 1, &|a| a.is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "medida_steam.rs"]
+mod medida;

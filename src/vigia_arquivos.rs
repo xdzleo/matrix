@@ -419,12 +419,12 @@ impl Ritmo {
     }
 
     /// Dorme até haver o que ler. `falta`: algum arquivo não pôde ser lido, e tenta-se de novo
-    /// cada vez mais espaçado (15 ms até 1,5 s). `maximo`: volta neste tempo de qualquer jeito.
+    /// cada vez mais espaçado (2 ms até 1,5 s). `maximo`: volta neste tempo de qualquer jeito.
     pub fn esperar(&mut self, arquivos: &[PathBuf], falta: bool, maximo: Option<Duration>) -> Volta {
         self.vigia.esquecer();
         let agora = Instant::now();
         if !falta { self.tentou = 0; self.de_novo = None; }
-        else if self.de_novo.is_none() { self.de_novo = Some(agora + Duration::from_millis(15 << self.tentou.min(7)).min(RELOGIO)); }
+        else if self.de_novo.is_none() { self.de_novo = Some(agora + Duration::from_millis(2 << self.tentou.min(10)).min(RELOGIO)); }
         let de_novo = self.de_novo;
         let maximo = maximo.map(|m| agora + m);
         loop {
@@ -773,14 +773,12 @@ mod tests {
     #[test]
     fn o_que_nao_deu_para_ler_e_tentado_cada_vez_mais_espacado() {
         let mut r = Ritmo::novo(Parar::novo());
-        let mut antes = Duration::ZERO;
-        for _ in 0..4 {
+        for n in 0..6 {
             let t = Instant::now();
             assert_eq!(r.esperar(&[], true, None), Volta::Prazo);
-            assert!(t.elapsed() >= antes, "{:?} depois de {antes:?}", t.elapsed());
-            antes = t.elapsed().mul_f32(0.9);
+            assert!(t.elapsed() >= Duration::from_millis(2 << n), "{:?} na tentativa {n}", t.elapsed());
         }
-        assert!((3..=6).contains(&r.tentou));
+        assert_eq!(r.tentou, 6);
         r.esperar(&[], false, Some(Duration::from_millis(1)));
         assert_eq!(r.tentou, 0);
     }

@@ -605,3 +605,7 @@ mod testes {
         println!("{p:#?}\n{:?}", Olhar::default().volta(p.clone(), &exe, None, || conhecidos(&exe)));
     }
 }
+
+#[cfg(test)]
+#[path = "medida_emulador.rs"]
+mod medida;
