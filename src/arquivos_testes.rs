@@ -466,6 +466,22 @@ fn medir_a_janela() {
         ate(pronta);
         bombear(1000);
         eprintln!("{w}x{h}: memória privada aberta {:.1} MB", privada());
+        // O que cresce com o uso, e se para de crescer.
+        let janela = com(|j| j.hwnd).unwrap();
+        for volta in 1..=4 {
+            for i in 0..100 {
+                unsafe { SendMessageW(janela, WM_MOUSEWHEEL, WPARAM((if i % 50 < 25 { -120i16 } else { 120 } as u16 as usize) << 16), LPARAM(0)) };
+                bombear(3);
+            }
+            let rolou = privada();
+            for c in ["f", "o", "\u{8}", "\u{8}"].repeat(5) {
+                escrever(c);
+                bombear(3);
+            }
+            let buscou = privada();
+            bombear(1500);
+            eprintln!("{w}x{h}: volta {volta}: rolou {rolou:.1} MB, buscou {buscou:.1} MB, parada {:.1} MB", privada());
+        }
         encerrar();
         bombear(1000);
     }
@@ -604,6 +620,7 @@ fn de_mentira() -> Vec<Lugar> {
 #[ignore = "fotografa, na área de trabalho separada"]
 fn fotos_dos_arquivos() {
     separada();
+    motor::testes::sem_copia_de_seguranca();
     let destino = PathBuf::from(std::env::var("MATRIX_FOTOS").unwrap());
     std::fs::create_dir_all(&destino).unwrap();
     let r = std::env::temp_dir().join(format!("Fotos do Matrix {}", std::process::id()));
