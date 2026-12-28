@@ -183,11 +183,6 @@ impl Leitor {
         v
     }
 
-    /// A leitura de agora é a do disco de verdade?
-    pub fn disco_de_verdade(&self) -> bool {
-        !self.so_o_comum
-    }
-
     /// Sem o disco de verdade, que custa ao Windows montar a lista das threads: para quem não o mostra.
     pub fn simples() -> Leitor {
         Leitor { so_o_comum: true, ..Default::default() }
