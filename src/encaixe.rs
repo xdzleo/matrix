@@ -782,6 +782,8 @@ impl Cheia {
         Some(Cheia { h: h as isize, pid: pid as u32, estilo: estilo as i32, maxima: maxima != 0, r: [a, b, c, d].map(|n| n as i32) })
     }
 }
+/// NUNCA PRESA ENQUANTO SE MEXE NUMA JANELA: o gancho do teclado também a lê, e um programa lento pararia o teclado
+/// do PC inteiro.
 fn cheias() -> std::sync::MutexGuard<'static, Vec<Cheia>> {
     CHEIAS.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -811,9 +813,14 @@ unsafe fn com_moldura(c: &Cheia) {
     }
 }
 unsafe fn tela_cheia_nossa(h: HWND) {
-    let mut v = cheias();
-    if let Some(i) = v.iter().position(|c| c.h == h.0 as isize) {
-        com_moldura(&v.remove(i));
+    let era = cheias().iter().find(|c| c.h == h.0 as isize).copied();
+    if let Some(c) = era {
+        com_moldura(&c);
+        let v = {
+            let mut v = cheias();
+            v.retain(|x| x.h != c.h);
+            v.clone()
+        };
         return anotar_cheias(&v);
     }
     let telas = telas();
@@ -827,7 +834,12 @@ unsafe fn tela_cheia_nossa(h: HWND) {
     let _ = GetWindowRect(h, &mut r);
     let mut pid = 0u32;
     GetWindowThreadProcessId(h, Some(&mut pid));
-    v.push(Cheia { h: h.0 as isize, pid, estilo, maxima, r: [r.left, r.top, r.right, r.bottom] });
+    let v = {
+        let mut v = cheias();
+        v.retain(|c| IsWindow(HWND(c.h as *mut _)).as_bool());
+        v.push(Cheia { h: h.0 as isize, pid, estilo, maxima, r: [r.left, r.top, r.right, r.bottom] });
+        v.clone()
+    };
     // Primeiro anota: se o Matrix cair no meio, a moldura volta do mesmo jeito.
     anotar_cheias(&v);
     SetWindowLongW(h, GWL_STYLE, estilo & !((WS_CAPTION.0 | WS_THICKFRAME.0 | WS_MAXIMIZE.0) as i32));
