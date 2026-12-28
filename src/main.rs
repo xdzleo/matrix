@@ -33,6 +33,7 @@ mod firewall;
 mod registro;
 mod janela_nova;
 mod arranjo;
+mod arranjo_completar;
 mod telas_painel;
 mod arranjo_vidro;
 mod arrasto;

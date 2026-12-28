@@ -3,6 +3,7 @@
 //!
 //! Aqui só a conta, sem chamar o Windows: é o que dá para provar sem mexer em janela nenhuma. Quem
 //! ouve o arrasto é `arrasto`, quem desenha é `arranjo_vidro` e quem move as janelas é `encaixe`.
+use crate::smooth::{rect, Rect};
 use windows::Win32::Foundation::{POINT, RECT};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,6 +138,67 @@ pub fn alvo_em(p: &Paleta, c: POINT) -> Option<Alvo> {
     }
     let longe = |r: &RECT| (r.left - c.x).max(c.x - r.right + 1).max(0).max((r.top - c.y).max(c.y - r.bottom + 1).max(0));
     p.alvos.iter().min_by_key(|a| longe(&a.r)).filter(|a| longe(&a.r) <= (p.tudo.bottom - p.tudo.top) / 12).copied()
+}
+
+/* ---------------- os pedaços que sobraram ---------------- */
+
+/// Os pedaços do arranjo que ainda não têm janela: nem a `usada`, nem os que uma já encaixada cobre.
+pub fn vazias(livre: RECT, a: Arranjo, usada: usize, ocupadas: &[RECT]) -> Vec<RECT> {
+    let area = |r: &RECT| (r.right - r.left).max(0) as i64 * (r.bottom - r.top).max(0) as i64;
+    let comum = |a: &RECT, b: &RECT| {
+        let r = RECT { left: a.left.max(b.left), top: a.top.max(b.top), right: a.right.min(b.right), bottom: a.bottom.min(b.bottom) };
+        if r.right > r.left { area(&r) } else { 0 }
+    };
+    zonas(livre, a).into_iter().enumerate().filter(|(i, z)| *i != usada && !ocupadas.iter().any(|o| comum(z, o) * 2 > area(z))).map(|(_, z)| z).collect()
+}
+
+/// A altura do nome embaixo da miniatura.
+pub const NOME: f32 = 26.;
+
+/// `n` cartões em `area`: o número de colunas que os deixa maiores, no meio dela. Se nem assim dá para ver
+/// alguma coisa, vêm menos que os pedidos.
+pub fn cartoes(area: Rect, n: usize, k: f32) -> Vec<Rect> {
+    let vao = (10. * k).round();
+    for n in (1..=n).rev() {
+        let cabe = |c: usize| {
+            let l = n.div_ceil(c);
+            let (w, h) = ((area.w - vao * (c - 1) as f32) / c as f32, (area.h - vao * (l - 1) as f32) / l as f32);
+            // A miniatura tem a forma de uma tela, e o nome fica embaixo.
+            w.min((h - NOME * k) * 1.6).min(360. * k)
+        };
+        let (c, w) = (1..=n).map(|c| (c, cabe(c))).max_by(|a, b| a.1.total_cmp(&b.1)).unwrap_or((1, 0.));
+        if w < 96. * k && n > 1 {
+            continue;
+        }
+        if w < 40. * k {
+            break;
+        }
+        let (w, h, l) = (w.floor(), (w / 1.6 + NOME * k).floor(), n.div_ceil(c));
+        let y0 = area.y + ((area.h - h * l as f32 - vao * (l - 1) as f32) / 2.).floor();
+        return (0..n)
+            .map(|i| {
+                // A última fileira pode ter menos: também no meio.
+                let nesta = if i / c == l - 1 { n - c * (l - 1) } else { c };
+                let x0 = area.x + ((area.w - w * nesta as f32 - vao * (nesta - 1) as f32) / 2.).floor();
+                rect(x0 + (w + vao) * (i % c) as f32, y0 + (h + vao) * (i / c) as f32, w, h)
+            })
+            .collect();
+    }
+    Vec::new()
+}
+
+/// O cartão mais perto nesta direção; sem nenhum, continua no de agora. Sem foco, o primeiro.
+pub fn cartao_ao_lado(v: &[Rect], de: Option<usize>, para: (i32, i32)) -> Option<usize> {
+    let Some((i, a)) = de.and_then(|i| v.get(i).map(|a| (i, a))) else { return (!v.is_empty()).then_some(0) };
+    let mut melhor = (f32::MAX, i);
+    for (j, b) in v.iter().enumerate() {
+        let (dx, dy) = (b.cx() - a.cx(), b.cy() - a.cy());
+        let (frente, lado) = if para.0 != 0 { (dx * para.0 as f32, dy.abs()) } else { (dy * para.1 as f32, dx.abs()) };
+        if frente > 1. && frente + lado * 3. < melhor.0 {
+            melhor = (frente + lado * 3., j);
+        }
+    }
+    Some(melhor.1)
 }
 
 /* ---------------- a divisa ---------------- */
@@ -283,6 +345,47 @@ mod tests {
         assert_eq!(acompanhar(&g, 0, r(0, 0, 2500, 1050), 200), [(1, r(2500, 0, 3840, 1050))]);
         // A quina mexe nas duas direções.
         assert_eq!(acompanhar(&g, 0, r(0, 0, 2500, 900), 200), [(1, r(2500, 0, 3840, 1050)), (2, r(0, 900, 1920, 2100))]);
+    }
+
+    #[test]
+    fn so_pergunta_pelo_pedaco_vazio() {
+        let z = zonas(TV, Arranjo::UmaEDuas);
+        assert_eq!(vazias(TV, Arranjo::UmaEDuas, 0, &[]), z[1..]);
+        assert_eq!(vazias(TV, Arranjo::UmaEDuas, 1, &[]), [z[0], z[2]]);
+        // Um já encaixado ali, mesmo que a divisa tenha andado; um encostado de leve não conta.
+        assert_eq!(vazias(TV, Arranjo::UmaEDuas, 0, &[r(1800, 0, 3840, 1000)]), [z[2]]);
+        assert_eq!(vazias(TV, Arranjo::Duas, 0, &[r(0, 0, 2100, 2100)]), [r(1920, 0, 3840, 2100)]);
+        // Uma janela que cobre os dois pedaços da direita: nada a perguntar.
+        assert!(vazias(TV, Arranjo::UmaEDuas, 0, &[r(1920, 0, 3840, 2100)]).is_empty());
+    }
+
+    #[test]
+    fn os_cartoes_cabem_sem_se_tocar() {
+        for (area, k) in [(rect(20., 90., 1880., 1980.), 2.), (rect(12., 50., 600., 940.), 1.), (rect(12., 50., 900., 420.), 1.), (rect(0., 0., 300., 200.), 1.)] {
+            for n in 1..=9 {
+                let v = cartoes(area, n, k);
+                assert!(!v.is_empty() && v.len() <= n, "{area:?} {n}");
+                for (i, a) in v.iter().enumerate() {
+                    assert!(a.x >= area.x && a.y >= area.y && a.right() <= area.right() + 0.1 && a.bottom() <= area.bottom() + 0.1, "{area:?} {n}: {a:?}");
+                    assert!(v[..i].iter().all(|b| a.x >= b.right() || b.x >= a.right() || a.y >= b.bottom() || b.y >= a.bottom()));
+                }
+            }
+        }
+        assert_eq!(cartoes(rect(20., 90., 1880., 1980.), 9, 2.).len(), 9);
+        assert!(cartoes(rect(0., 0., 30., 30.), 3, 1.).is_empty(), "sem espaço nenhum");
+        assert!(cartoes(rect(0., 0., 900., 900.), 0, 1.).is_empty());
+    }
+
+    #[test]
+    fn as_setas_andam_pelos_cartoes_e_param_na_beira() {
+        // Três em cima, dois embaixo.
+        let v: Vec<Rect> = [(0., 0.), (110., 0.), (220., 0.), (55., 90.), (165., 90.)].map(|(x, y)| rect(x, y, 100., 80.)).to_vec();
+        assert_eq!(cartao_ao_lado(&v, None, (1, 0)), Some(0));
+        assert_eq!(cartao_ao_lado(&v, Some(0), (1, 0)), Some(1));
+        assert_eq!(cartao_ao_lado(&v, Some(2), (1, 0)), Some(2));
+        assert_eq!(cartao_ao_lado(&v, Some(0), (0, 1)), Some(3));
+        assert_eq!(cartao_ao_lado(&v, Some(4), (0, -1)), Some(1));
+        assert_eq!(cartao_ao_lado(&[], Some(3), (0, 1)), None);
     }
 
     #[test]

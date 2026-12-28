@@ -190,7 +190,7 @@ enum Pedido {
     /// Uma olhada nas telas e nas janelas (ver `memoria_telas`).
     Lembrar,
     /// A janela solta num pedaço da paleta de arranjos.
-    Encaixar { janela: isize, alvo: RECT },
+    Encaixar { janela: isize, alvo: RECT, mostrar: bool },
     /// A primeira foi esticada pela beira: as outras acompanham a divisa.
     Acompanhar(Vec<(isize, RECT)>),
     /// A janela sendo arrumada e as outras desta tela, no arranjo seguinte.
@@ -261,14 +261,16 @@ fn anotar_encaixe(h: HWND, lugar: Option<RECT>) {
     v.extend(lugar.map(|r| (h.0 as isize, r)));
 }
 
+/// A janela ainda está onde o Matrix a pôs, nesta tela?
+unsafe fn no_lugar(h: HWND, r: RECT, t: &Tela) -> bool {
+    let perto = |a: RECT| (a.left - r.left).abs() <= 3 && (a.top - r.top).abs() <= 3 && (a.right - r.right).abs() <= 3 && (a.bottom - r.bottom).abs() <= 3;
+    IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() && !IsZoomed(h).as_bool() && crate::monitors::of_window(h).0 as isize == t.alca && molduras(h).is_some_and(|m| perto(m.1))
+}
+
 /// `h` e as outras janelas encaixadas na mesma tela, que ainda estão no lugar. Vazio se `h` não é uma delas.
 pub unsafe fn encaixadas(h: HWND, t: &Tela) -> Vec<(isize, RECT)> {
     let mut v = ENCAIXADAS.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let perto = |a: RECT, b: RECT| (a.left - b.left).abs() <= 3 && (a.top - b.top).abs() <= 3 && (a.right - b.right).abs() <= 3 && (a.bottom - b.bottom).abs() <= 3;
-    v.retain(|(j, r)| {
-        let j = HWND(*j as *mut _);
-        IsWindowVisible(j).as_bool() && !IsIconic(j).as_bool() && !IsZoomed(j).as_bool() && crate::monitors::of_window(j).0 as isize == t.alca && molduras(j).is_some_and(|m| perto(m.1, *r))
-    });
+    v.retain(|(j, r)| no_lugar(HWND(*j as *mut _), *r, t));
     match v.iter().position(|(j, _)| *j == h.0 as isize) {
         Some(i) => v.swap(0, i),
         None => v.clear(),
@@ -276,8 +278,38 @@ pub unsafe fn encaixadas(h: HWND, t: &Tela) -> Vec<(isize, RECT)> {
     v
 }
 
+/// As janelas encaixadas nesta tela que se veem de verdade (uma maximizada por cima esconde as de baixo).
+pub unsafe fn ocupadas(t: &Tela, menos: HWND) -> Vec<(isize, RECT)> {
+    let mut v = ENCAIXADAS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    v.retain(|(j, r)| {
+        let h = HWND(*j as *mut _);
+        let meio = POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 };
+        h != menos && no_lugar(h, *r, t) && GetAncestor(WindowFromPoint(meio), GA_ROOT) == h
+    });
+    v
+}
+
+/// As outras janelas que cabem num pedaço da tela, da mais recente para a mais antiga; as minimizadas, no fim.
+pub unsafe fn que_encaixam(fora: &[isize]) -> Vec<crate::alternar::Janela> {
+    let telas = telas();
+    let mut v: Vec<_> = crate::alternar::listar(HWND::default())
+        .into_iter()
+        .filter(|j| {
+            let h = HWND(j.hwnd as *mut _);
+            let estica = GetWindowLongW(h, GWL_STYLE) as u32 & WS_THICKFRAME.0 != 0;
+            !fora.contains(&(j.hwnd as isize)) && estica && responde(h) && !telas.get(onde(&telas, h)).is_none_or(|t| !IsIconic(h).as_bool() && tela_cheia(h, t))
+        })
+        .collect();
+    v.sort_by_key(|j| IsIconic(HWND(j.hwnd as *mut _)).as_bool());
+    v
+}
+
 pub fn encaixar_em(janela: usize, alvo: RECT) {
-    pedir(Pedido::Encaixar { janela: janela as isize, alvo });
+    pedir(Pedido::Encaixar { janela: janela as isize, alvo, mostrar: false });
+}
+/// O mesmo, para uma janela que podia estar escondida: vem para cima das outras, sem pedir a frente.
+pub fn encaixar_atras(janela: usize, alvo: RECT) {
+    pedir(Pedido::Encaixar { janela: janela as isize, alvo, mostrar: true });
 }
 pub fn acompanhar(janelas: Vec<(isize, RECT)>) {
     pedir(Pedido::Acompanhar(janelas));
@@ -329,28 +361,67 @@ pub fn nascer_em(exe: String, tela: isize, cursor: bool) {
         return;
     }
     let havia: std::collections::HashSet<usize> = unsafe { crate::alternar::listar(HWND::default()) }.iter().map(|j| j.hwnd).collect();
-    let _ = std::thread::Builder::new().name("tungsten-nascer".into()).spawn(move || {
-        let mut vistas = havia;
-        let mut fim = Instant::now() + Duration::from_secs(20);
-        let mut achou = false;
-        while Instant::now() < fim {
-            std::thread::sleep(Duration::from_millis(80));
-            for j in unsafe { crate::alternar::listar(HWND::default()) } {
+    let _ = std::thread::Builder::new().name("tungsten-nascer".into()).spawn(move || unsafe {
+        vigiar_novas(exe, havia, Duration::from_secs(20), |janela| pedir(Pedido::Levar { janela: janela as isize, tela, cursor }));
+    });
+}
+
+thread_local! {
+    /// As janelas que apareceram e ainda não foram olhadas, e até quando se insiste em cada uma.
+    static APARECERAM: std::cell::RefCell<Vec<(isize, std::time::Instant)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// As janelas novas do programa, uma vez cada, assim que o Windows avisa que apareceram. Muita janela nasce
+/// sem título nem jeito de app, e só vira uma logo depois: nela se insiste por um segundo. A olhada geral,
+/// de meio em meio segundo, é só para o aviso que se perdeu.
+unsafe fn vigiar_novas(exe: String, mut vistas: std::collections::HashSet<usize>, limite: std::time::Duration, mut achou: impl FnMut(usize)) {
+    use std::time::{Duration, Instant};
+    use windows::Win32::UI::Accessibility::*;
+    unsafe extern "system" fn evento(_: HWINEVENTHOOK, _: u32, h: HWND, objeto: i32, filho: i32, _: u32, _: u32) {
+        if !h.0.is_null() && objeto == OBJID_WINDOW.0 && filho == 0 && GetWindowLongW(h, GWL_STYLE) as u32 & WS_CHILD.0 == 0 {
+            APARECERAM.with(|a| a.borrow_mut().push((h.0 as isize, std::time::Instant::now() + std::time::Duration::from_secs(1))));
+        }
+    }
+    let fora = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+    // O app da Loja aparece escondido e só depois é descoberto: é o segundo aviso.
+    let ganchos = [EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED].map(|e| SetWinEventHook(e, e, None, Some(evento), 0, 0, fora));
+    let mut fim = Instant::now() + limite;
+    let mut geral = Instant::now();
+    let mut primeira = true;
+    'tudo: while Instant::now() < fim {
+        let agora = Instant::now();
+        let pendente = APARECERAM.with(|a| {
+            let mut a = a.borrow_mut();
+            a.retain(|(h, ate)| *ate > agora && !vistas.contains(&(*h as usize)) && IsWindow(HWND(*h as *mut _)).as_bool());
+            (!a.is_empty(), a.iter().any(|(h, _)| crate::alternar::e_de_app(HWND(*h as *mut _))))
+        });
+        if pendente.1 || agora >= geral {
+            geral = agora + Duration::from_millis(500);
+            for j in crate::alternar::listar(HWND::default()) {
+                // A de outro programa fica na conta: a do app da Loja só diz de quem é um instante depois.
                 if vistas.contains(&j.hwnd) || !do_programa(&j.icone, &exe) {
                     continue;
                 }
                 vistas.insert(j.hwnd);
-                pedir(Pedido::Levar { janela: j.hwnd as isize, tela, cursor });
+                achou(j.hwnd);
                 if exe.is_empty() {
-                    return;
+                    break 'tudo;
                 }
-                if !achou {
-                    achou = true;
+                if std::mem::take(&mut primeira) {
                     fim = Instant::now() + Duration::from_secs(6);
                 }
             }
         }
-    });
+        let espera = if pendente.0 { Duration::from_millis(30) } else { geral.saturating_duration_since(Instant::now()) };
+        MsgWaitForMultipleObjectsEx(None, espera.as_millis() as u32, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        let mut m = MSG::default();
+        while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+            DispatchMessageW(&m);
+        }
+    }
+    for g in ganchos {
+        let _ = UnhookWinEvent(g);
+    }
 }
 
 /// A janela (pela chave do ícone, que traz o executável) é do programa aberto?
@@ -542,6 +613,17 @@ unsafe fn logo_atras(h: HWND, da: HWND) {
     let _ = SetWindowPos(h, depois, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
 }
 
+/// Traz a janela para cima das outras sem ativá-la. O Windows ignora "por cima de todas" vindo de quem não
+/// está na frente, mas aceita que ela passe pela faixa das "sempre acima" e volte.
+unsafe fn por_cima(h: HWND) {
+    if GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 {
+        return;
+    }
+    for onde in [HWND_TOPMOST, HWND_NOTOPMOST] {
+        let _ = SetWindowPos(h, onde, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    }
+}
+
 /// Várias janelas de uma vez: o Windows as move num pedido só, e a tela não mostra o meio do caminho.
 unsafe fn por_varias(janelas: &[(HWND, RECT)]) {
     for (h, _) in janelas {
@@ -650,10 +732,13 @@ unsafe fn trabalhar(rx: mpsc::Receiver<Pedido>) {
                     arranjar_a_tela(a);
                 }
             }
-            Pedido::Encaixar { janela, alvo } => {
+            Pedido::Encaixar { janela, alvo, mostrar } => {
                 let h = HWND(janela as *mut _);
                 if responde(h) {
                     por_varias(&[(h, alvo)]);
+                    if mostrar {
+                        por_cima(h);
+                    }
                 }
             }
             Pedido::Acompanhar(janelas) => acompanhar_a_divisa(janelas),
@@ -929,6 +1014,64 @@ mod tests {
     use super::*;
     const fn r(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
         RECT { left, top, right, bottom }
+    }
+
+    /// Quanto demora entre a janela de outro programa aparecer e o Matrix saber dela: o jeito de antes, de
+    /// olhar a cada 80 ms, contra o aviso do Windows. Roda na área separada (`scripts/area-separada.py`).
+    #[test]
+    #[ignore = "abre janelas de outro processo"]
+    fn a_janela_nova_e_percebida_na_hora() {
+        use std::time::{Duration, Instant};
+        unsafe {
+            // Sem nome de programa, o vigia sai na primeira: o de uma rodada não pesa na seguinte.
+            let eu = String::new();
+            let medir = |novo: bool| -> f64 {
+                let havia: std::collections::HashSet<usize> = crate::alternar::listar(HWND::default()).iter().map(|j| j.hwnd).collect();
+                let (tx, rx) = mpsc::channel();
+                let (exe, vistas) = (eu.clone(), havia.clone());
+                std::thread::spawn(move || {
+                    if novo {
+                        return vigiar_novas(exe, vistas, Duration::from_secs(8), |h| drop(tx.send((Instant::now(), h))));
+                    }
+                    let fim = Instant::now() + Duration::from_secs(8);
+                    while Instant::now() < fim {
+                        std::thread::sleep(Duration::from_millis(80));
+                        for j in crate::alternar::listar(HWND::default()) {
+                            if !vistas.contains(&j.hwnd) && do_programa(&j.icone, &exe) {
+                                return drop(tx.send((Instant::now(), j.hwnd)));
+                            }
+                        }
+                    }
+                });
+                let visto = std::thread::spawn(move || {
+                    let fim = Instant::now() + Duration::from_secs(8);
+                    while Instant::now() < fim {
+                        if FindWindowW(windows::core::w!("tungsten-ajudante"), None).is_ok_and(|h| IsWindowVisible(h).as_bool()) {
+                            return Instant::now();
+                        }
+                        std::hint::spin_loop();
+                    }
+                    panic!("o ajudante não abriu");
+                });
+                let filho = crate::teste_duas_telas::Filho::nascer("nasce");
+                let t0 = visto.join().unwrap();
+                let (t, h) = rx.recv_timeout(Duration::from_secs(8)).expect("não percebeu a janela");
+                assert_eq!(h, filho.1 .0 as usize, "percebeu outra janela");
+                drop(filho);
+                std::thread::sleep(Duration::from_millis(60));
+                t.saturating_duration_since(t0).as_secs_f64() * 1000.
+            };
+            let (mut antes, mut depois) = (Vec::new(), Vec::new());
+            for _ in 0..30 {
+                antes.push(medir(false));
+                depois.push(medir(true));
+            }
+            for (nome, v) in [("antes", &mut antes), ("depois", &mut depois)] {
+                v.sort_by(f64::total_cmp);
+                println!("{nome}: mediana {:.1} ms, pior {:.1} ms", v[v.len() / 2], v[v.len() - 1]);
+            }
+            assert!(depois[depois.len() / 2] < antes[antes.len() / 2]);
+        }
     }
 
     #[test]

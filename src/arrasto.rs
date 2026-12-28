@@ -209,6 +209,7 @@ impl Estado {
                 let _ = UnhookWinEvent(std::mem::take(&mut self.ganchos[i]));
                 if i == 0 {
                     (self.mao, self.tela) = (None, None);
+                    crate::arranjo_completar::fechar();
                 } else {
                     self.passo_em = None;
                     self.esperando.clear();
@@ -221,13 +222,15 @@ impl Estado {
     /// Quando acordar sem ninguém chamar; `None`: só com aviso.
     fn proxima(&self, agora: Instant) -> Option<Instant> {
         let mao = self.mao.as_ref().map(|_| agora + OLHADA);
-        [mao, self.guardar_em, self.largar_em, self.passo_em, self.esperando.iter().map(|e| e.olhar_em).min()].into_iter().flatten().min()
+        let escolha = crate::arranjo_completar::aberta().then_some(agora + Duration::from_millis(100));
+        [mao, escolha, self.guardar_em, self.largar_em, self.passo_em, self.esperando.iter().map(|e| e.olhar_em).min()].into_iter().flatten().min()
     }
 
     unsafe fn volta(&mut self, agora: Instant) {
         if self.mao.is_some() {
             self.arrastando(agora);
         }
+        crate::arranjo_completar::vigiar();
         if self.guardar_em.is_some_and(|t| agora >= t) {
             self.guardar_em = None;
             if let Some(t) = &mut self.tela {
@@ -257,6 +260,7 @@ impl Estado {
         let m = crate::monitors::of_window(h).0 as isize;
         let Some(t) = telas.iter().find(|t| t.alca == m) else { return };
         self.largar_em = None;
+        crate::arranjo_completar::fechar();
         self.mao = Some(Mao { h, antes, cursor: cursor(), encaixadas: crate::encaixe::encaixadas(h, t), paleta: None, mira: None, desde: Instant::now() });
     }
 
@@ -340,9 +344,16 @@ impl Estado {
         if depois == m.antes {
             return;
         }
-        if let Some((_, lugar)) = m.mira {
+        if let Some((alvo, lugar)) = m.mira {
             crate::saida_da_pessoa::arrumou(h.0 as usize);
-            return crate::encaixe::encaixar_em(h.0 as usize, lugar);
+            crate::encaixe::encaixar_em(h.0 as usize, lugar);
+            // Os pedaços que sobraram perguntam quem vai para eles.
+            if let Some((tela, _, k, _)) = m.paleta {
+                if let Some(t) = crate::encaixe::telas().iter().find(|t| t.alca == tela) {
+                    crate::arranjo_completar::oferecer(t, k, alvo.arranjo, alvo.zona, h, crate::barra_console::cores_do_vidro(crate::temas::no_xbox()));
+                }
+            }
+            return;
         }
         if !andou(m.antes, depois) && m.encaixadas.len() > 1 {
             crate::encaixe::acompanhar(m.encaixadas);

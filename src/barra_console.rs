@@ -1510,6 +1510,11 @@ pub fn dicas_do_menu(fixo: Option<&'static str>, abas: bool) -> Vec<Dica> {
     v
 }
 
+/// A tecla chegou: a janela que a pediu a solta e já pode tomar a frente.
+pub unsafe fn soltar_atalho(hwnd: HWND) {
+    let _ = UnregisterHotKey(hwnd, ATALHO_FOCO);
+}
+
 /// A frente pela tecla de atalho registrada (ver o começo do arquivo).
 pub unsafe fn tomar_frente(hwnd: HWND) {
     if GetForegroundWindow() == hwnd {
