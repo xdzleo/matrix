@@ -2059,6 +2059,8 @@ pub struct UiState {
     pub nascer_aqui: bool,
     /// Win+E abre os arquivos do Matrix no lugar do Explorer. Desligado de fábrica.
     pub arquivos_win_e: bool,
+    /// Os arquivos do PC na busca do menu Iniciar (ver `indice_arquivos`).
+    pub achar_arquivos: bool,
     /// A zona morta do mouse do controle, em %.
     pub zona_morta: u8,
     /// A opacidade do teclado da área de trabalho, em %.
@@ -2293,6 +2295,7 @@ impl Default for UiState {
             arranjos: true,
             nascer_aqui: true,
             arquivos_win_e: false,
+            achar_arquivos: true,
             zona_morta: 0,
             teclado_opacidade: crate::teclado_flutuante::OPACIDADE_DE_FABRICA,
             games_background: false,
@@ -4534,8 +4537,8 @@ impl SettingsSection {
             // Uma linha por provedor, o automático, sincronizar tudo, a credencial e sair.
             SettingsSection::Nuvem => crate::settings_screen::NUVEM_SAIR + 1,
             SettingsSection::Celular => 1,
-            // Recuperação, configurações, encerrar, iniciar com o Windows e já na tela.
-            SettingsSection::Sistema => 5,
+            // Recuperação, configurações, encerrar, iniciar com o Windows, já na tela e os arquivos na busca.
+            SettingsSection::Sistema => 6,
             SettingsSection::Emulators => 1,
             // Mais um por monitor ligado: ver `settings_screen::action_count`.
             SettingsSection::Tela => 1,

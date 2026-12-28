@@ -26,6 +26,7 @@
 use crate::barra_console::{Acao, Ancora, Jogo};
 use crate::console_model::PowerAction;
 use crate::iniciar_apps::{self as apps, Entrada, Escolhas};
+use crate::indice_arquivos::{self as indice, Achado};
 use crate::iniciar_vidro::{BLOQUEAR, Celula, Cena, Lista, Medidas, Modo, Onde, Painel, COLUNAS};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -45,6 +46,8 @@ const CHEGOU_LISTA: u32 = WM_APP + 0x41;
 const CHEGOU_ICONE: u32 = WM_APP + 0x42;
 /// O painel já se mexe, e espera o resto do desenho.
 const FALTAM_OS_APPS: u32 = WM_APP + 0x43;
+/// A busca nos arquivos do PC respondeu.
+const CHEGARAM_ARQUIVOS: u32 = WM_APP + 0x44;
 /// Os ícones chegam em rajada: um desenho serve a vários.
 const RELOGIO_DOS_ICONES: usize = 0x5661;
 /// O menu está parado: hora de montar todos os apps, um pedaço por vez.
@@ -95,6 +98,8 @@ struct Menu {
     /// O último a mexer foi o controle: mostra os botões dele.
     controle: bool,
     ponto: Option<(f32, f32)>,
+    /// Os arquivos do PC com o que se digitou; `None` com o índice deles fechado.
+    arquivos: Option<Vec<Achado>>,
 }
 
 thread_local! {
@@ -216,6 +221,7 @@ unsafe fn nascer(ancora: &Ancora) -> bool {
             armado: None,
             controle: false,
             ponto: None,
+            arquivos: None,
         })
     });
     true
@@ -237,6 +243,7 @@ pub fn abrir(ancora: Ancora, jogos: Vec<Jogo>, tudo: bool) -> bool {
             let _ = KillTimer(m.hwnd, RELOGIO_DO_FIM);
             // O painel da última vez, se ainda estava indo embora.
             m.painel = None;
+            m.largar_arquivos();
             m.volta = ancora.volta;
             m.ancora = ancora;
             m.jogos = jogos;
@@ -343,6 +350,7 @@ unsafe fn acabar(h: HWND) {
         m.painel = None;
         m.jogos = Vec::new();
         m.busca.clear();
+        m.largar_arquivos();
         m.todos = false;
         m.listar();
         let ficam = m.grade.iter().chain(&m.recentes).map(Entrada::icone).collect();
@@ -402,7 +410,8 @@ pub fn vigiar() {
 
 pub fn destruir() {
     ABERTO.store(0, Ordering::Release);
-    if let Some(m) = MENU.with(|m| m.borrow_mut().take()) {
+    if let Some(mut m) = MENU.with(|m| m.borrow_mut().take()) {
+        m.largar_arquivos();
         drop(m.painel);
         unsafe {
             let _ = DestroyWindow(m.hwnd);
@@ -515,6 +524,7 @@ impl Menu {
         } else {
             if self.buscando() {
                 self.grade = apps::buscar(&self.busca, &r, &self.escolhas, &self.jogos);
+                apps::por_arquivos(&mut self.grade, self.arquivos.as_deref().unwrap_or_default());
             } else {
                 let fixados = apps::fixados(&r, &self.escolhas, &crate::janelas_vivas::retrato().fixados);
                 self.recentes = apps::recentes(&r, &self.escolhas, &fixados, &self.jogos, COLUNAS);
@@ -523,6 +533,34 @@ impl Menu {
             self.lista = Lista { recentes: self.recentes.len(), ..Lista::corrida(self.grade.len(), medidas.colunas) };
         }
         self.lista.rolagem = rolagem.min(medidas.fim(&self.lista));
+    }
+
+    /// Pede os arquivos do que se busca agora. A resposta vem de outra thread; até lá, ficam os da letra
+    /// anterior que ainda servem, e nada pisca.
+    fn pedir_arquivos(&mut self) {
+        if !indice::ligado() || !self.buscando() {
+            // O índice fica à mão até o menu fechar: quem apagou a busca costuma digitar outra.
+            self.arquivos.iter_mut().for_each(Vec::clear);
+            return;
+        }
+        if self.arquivos.is_none() {
+            indice::abrir();
+        }
+        let busca = &self.busca;
+        self.arquivos.get_or_insert_with(Vec::new).retain(|a| indice::combina(busca, &a.nome));
+        indice::procurar(busca, || avisar(CHEGARAM_ARQUIVOS));
+    }
+
+    fn largar_arquivos(&mut self) {
+        if self.arquivos.take().is_some() {
+            indice::fechar();
+        }
+    }
+
+    /// A pasta de um arquivo achado: o nome sozinho não diz qual dos iguais é.
+    fn onde_esta(&self) -> Option<String> {
+        let Entrada::Arquivo(a) = self.entrada(self.sobre.or(self.foco)?)? else { return None };
+        std::path::Path::new(&a.caminho).parent().map(|p| p.display().to_string())
     }
 
     /// A letra acesa no trilho: a escolhida, a do foco ou a do topo da lista.
@@ -594,10 +632,10 @@ impl Menu {
             fechado: self.ancora.fechado,
             busca: self.busca.clone(),
             botao: if busca { "Limpar" } else if self.todos { "Fixados" } else { "Todos os apps" },
-            titulo: if !busca { "Fixados".into() } else { match self.grade.len() { 1 => "1 resultado".into(), n => format!("{n} resultados") } },
+            titulo: if !busca { "Fixados".into() } else { self.onde_esta().unwrap_or_else(|| match self.grade.len() { 1 => "1 resultado".into(), n if self.arquivos.is_some() && indice::montando() => format!("{n} resultados até agora: os discos ainda estão sendo lidos"), n => format!("{n} resultados") }) },
             grade,
             recentes: self.recentes.iter().map(celula).collect(),
-            vazio: if busca { "Nada com esse nome" } else if apps::retrato().apps.is_empty() { "Lendo os apps…" } else if self.todos { "Nada aqui ainda" } else { "Nada fixado. Em Todos os apps, o botão direito (ou o X) fixa." },
+            vazio: if busca && self.arquivos.is_some() && indice::montando() { "Nada ainda: os discos estão sendo lidos pela primeira vez…" } else if busca { "Nada com esse nome" } else if apps::retrato().apps.is_empty() { "Lendo os apps…" } else if self.todos { "Nada aqui ainda" } else { "Nada fixado. Em Todos os apps, o botão direito (ou o X) fixa." },
             foco: self.foco,
             armado: self.armado.map(|i| (i, aviso(i))),
             dicas: if self.controle { self.dicas() } else { Vec::new() },
@@ -682,6 +720,7 @@ impl Menu {
     /// O que mudou refaz as listas; o foco volta ao começo delas.
     fn relistar(&mut self) {
         self.lista.rolagem = 0;
+        self.pedir_arquivos();
         self.listar();
         (self.armado, self.sobre, self.letra) = (None, None, None);
         self.foco = self.foco_do_comeco();
@@ -824,6 +863,7 @@ impl Menu {
                     Feito::Espera(Acao::AbrirApp { id: a.id, nome: a.nome, exe: a.alvo, tela: self.ancora.tela })
                 }
                 Some(Entrada::Jogo(j)) => Feito::Espera(Acao::Jogar(j.alvo)),
+                Some(Entrada::Arquivo(a)) => Feito::Espera(Acao::Abrir { atalho: a.caminho.into(), exe: String::new(), tela: self.ancora.tela }),
                 None => Feito::Nada,
             },
         }
@@ -999,7 +1039,12 @@ unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
                     return;
                 }
                 m.ponto = Some(p);
+                let antes = m.sobre;
                 m.sobre = m.em(p);
+                if antes != m.sobre && m.buscando() && m.arquivos.as_ref().is_some_and(|a| !a.is_empty()) {
+                    // O título diz a pasta do que está debaixo do cursor.
+                    m.repintar();
+                }
                 // Arrastar pelo trilho passa por todas as letras.
                 if let (Some(Onde::Letra(_)), Some(Onde::Letra(i))) = (m.apertou, m.sobre) {
                     if m.apertou != m.sobre {
@@ -1094,6 +1139,23 @@ unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
             });
             return LRESULT(0);
         }
+        CHEGARAM_ARQUIVOS => {
+            com(|m| {
+                let Some((_, novos)) = indice::resposta().filter(|r| r.0 == m.busca) else { return };
+                let Some(antes) = m.arquivos.replace(novos) else { return m.arquivos = None };
+                if m.arquivos.as_ref() != Some(&antes) {
+                    let nada = m.grade.is_empty();
+                    m.listar();
+                    // O foco só anda se não havia onde pôr, ou se o lugar dele deixou de existir.
+                    if nada || matches!(m.foco, Some(Onde::Grade(i)) if i >= m.grade.len()) {
+                        m.foco = m.foco_do_comeco();
+                    }
+                    m.sobre = m.ponto.and_then(|p| m.em(p));
+                }
+                m.repintar();
+            });
+            return LRESULT(0);
+        }
         FALTAM_OS_APPS => {
             com(Menu::repintar);
             return LRESULT(0);
@@ -1167,11 +1229,13 @@ mod tests {
             armado: None,
             controle: true,
             ponto: None,
+            arquivos: None,
         }
     }
 
     #[test]
     fn digitar_busca_e_voltar_desfaz_antes_de_fechar() {
+        let _so = indice::sozinho();
         let mut m = menu();
         m.relistar();
         assert_eq!(m.recentes.len(), 1, "o do quick resume está nos recentes");
@@ -1221,6 +1285,7 @@ mod tests {
 
     #[test]
     fn todos_os_apps_tem_abas_e_letras() {
+        let _so = indice::sozinho();
         let mut m = menu();
         let nomes = ["Alfa", "Beta", "Bravo", "Hytale", "Zeta"];
         m.jogos = (0..80).map(|i| Jogo { alvo: i.to_string(), nome: format!("{} {i:02}", nomes[i / 16]), ..Default::default() }).collect();
@@ -1248,6 +1313,131 @@ mod tests {
         // Aberto direto pela troca de aplicativo, ele fecha.
         (m.todos, m.direto) = (true, true);
         assert!(m.voltar());
+    }
+
+    #[test]
+    fn os_arquivos_entram_na_busca_sem_mexer_no_foco() {
+        let _so = indice::sozinho();
+        let achado = |nome: &str| Achado { nome: nome.into(), caminho: format!(r"X:\Papéis\{nome}").into(), pasta: false };
+        let mut m = menu();
+        "cele".chars().for_each(|c| m.digitar(c));
+        assert!(m.arquivos.is_none(), "com a opção desligada, nenhum índice é aberto");
+        m.arquivos = Some(vec![achado("celebração.txt"), achado("Celeiro.jpg")]);
+        m.listar();
+        assert_eq!(m.grade.iter().map(Entrada::nome).collect::<Vec<_>>(), ["Celeste", "celebração.txt", "Celeiro.jpg"], "depois dos jogos");
+        assert_eq!(m.cena(false).titulo, "3 resultados");
+        m.focar(Onde::Grade(1));
+        assert_eq!(m.cena(false).titulo, r"X:\Papéis", "o título diz a pasta");
+        assert!(matches!(m.usar(Onde::Grade(1)), Feito::Espera(Acao::Abrir { atalho, tela: 7, .. }) if atalho == std::path::Path::new(r"X:\Papéis\celebração.txt")));
+        m.trocar_fixado(Onde::Grade(1));
+        assert_eq!(m.escolhas, Escolhas::default(), "arquivo não se fixa");
+        assert!(!m.voltar());
+        assert!(m.busca.is_empty() && m.arquivos.as_ref().is_some_and(Vec::is_empty), "a busca apagada leva os achados");
+    }
+
+    /// Quanto os arquivos do PC pesam na digitação: a mesma busca com a opção desligada e ligada, com o
+    /// índice deste PC. Na área de trabalho separada; nenhum nome achado é impresso.
+    #[test]
+    #[ignore = "só na área de trabalho separada"]
+    fn a_digitacao_com_os_arquivos_do_pc() {
+        use crate::barra_console as barra;
+        use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTOPRIMARY};
+        assert!(std::env::var_os("MATRIX_AREA_SEPARADA").is_some(), "rode por scripts/area-separada.py");
+        /// Devolve quanto durou a mensagem mais longa.
+        fn bombear(ate: Instant, chega: &dyn Fn() -> bool) -> f64 {
+            let mut pior = 0f64;
+            while Instant::now() < ate && !chega() {
+                let mut m = MSG::default();
+                unsafe {
+                    while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                        let t = Instant::now();
+                        DispatchMessageW(&m);
+                        pior = pior.max(t.elapsed().as_secs_f64() * 1e3);
+                    }
+                }
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            pior
+        }
+        let daqui = |ms: u64| Instant::now() + Duration::from_millis(ms);
+        let conta = |n: &str, mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            eprintln!("{n}: {} medidas, mediana {:.2} ms, p95 {:.2}, pior {:.2}", v.len(), v[v.len() / 2], v[v.len() * 95 / 100], v[v.len() - 1]);
+        };
+        unsafe {
+            crate::covers::init_com();
+            let tela = MonitorFromWindow(GetDesktopWindow(), MONITOR_DEFAULTTOPRIMARY);
+            barra::atualizar(tela, true, false);
+            preparar(tela.0 as isize);
+            bombear(daqui(20_000), &|| !apps::retrato().apps.is_empty());
+            bombear(daqui(500), &|| false);
+            preparar(tela.0 as isize);
+            let medir = |nome: &str| {
+                assert!(super::abrir(barra::ancora(tela.0 as isize).unwrap(), Vec::new(), false));
+                bombear(daqui(800), &|| false);
+                let h = com(|m| m.hwnd).unwrap();
+                let (mut letra, mut depois, mut chega) = (Vec::new(), Vec::new(), Vec::new());
+                for volta in 0..4 {
+                    for palavra in ["config", "readme", "imagem", "setup x64", "relatório", "music"] {
+                        for c in palavra.encode_utf16() {
+                            let t = Instant::now();
+                            SendMessageW(h, WM_CHAR, WPARAM(c as usize), LPARAM(0));
+                            letra.push(t.elapsed().as_secs_f64() * 1e3);
+                            let busca = com(|m| m.busca.clone()).unwrap();
+                            let respondeu = || indice::ligado() && indice::resposta().is_some_and(|r| r.0 == busca);
+                            let pior = bombear(daqui(150), &respondeu);
+                            if respondeu() {
+                                chega.push(t.elapsed().as_secs_f64() * 1e3);
+                            }
+                            depois.push(pior.max(bombear(daqui(40), &|| false)));
+                        }
+                        if volta == 0 {
+                            let (n, arquivos) = com(|m| (m.grade.len(), m.arquivos.as_ref().map_or(0, Vec::len))).unwrap();
+                            eprintln!("  {n} resultados, {arquivos} deles arquivos");
+                        }
+                        SendMessageW(h, WM_CHAR, WPARAM(0x7f), LPARAM(0));
+                        bombear(daqui(60), &|| false);
+                    }
+                }
+                conta(&format!("{nome}, a letra"), letra);
+                conta(&format!("{nome}, a mensagem mais longa depois dela"), depois);
+                if !chega.is_empty() {
+                    conta(&format!("{nome}, da letra aos arquivos"), chega);
+                }
+                fechar();
+                bombear(daqui(700), &|| false);
+            };
+            medir("sem arquivos");
+            std::env::set_var("MATRIX_INDICE_JA", "1");
+            let t = Instant::now();
+            indice::ligar(true);
+            bombear(daqui(1000), &|| false);
+            bombear(daqui(100_000), &|| !indice::montando());
+            assert!(!indice::montando(), "o PC está ocupado demais para medir");
+            eprintln!("o índice montado em {:.1} s", t.elapsed().as_secs_f64());
+            medir("com arquivos");
+            medir("com arquivos, outra vez");
+
+            // Um arquivo só deste teste: aparece, e a foto dele não mostra nada da pessoa.
+            let nome = format!("mtxfoto{} relatório.pdf", std::process::id());
+            let onde = std::env::temp_dir().join(&nome);
+            std::fs::write(&onde, b"x").unwrap();
+            assert!(super::abrir(barra::ancora(tela.0 as isize).unwrap(), Vec::new(), false));
+            bombear(daqui(600), &|| false);
+            let h = com(|m| m.hwnd).unwrap();
+            format!("mtxfoto{}", std::process::id()).encode_utf16().for_each(|c| drop(SendMessageW(h, WM_CHAR, WPARAM(c as usize), LPARAM(0))));
+            bombear(daqui(5000), &|| com(|m| m.grade.len()) == Some(1));
+            bombear(daqui(800), &|| false);
+            assert_eq!(com(|m| (m.grade.len(), m.cena(true).grade[0].icone != 0)).unwrap(), (1, true));
+            SendMessageW(h, WM_KEYDOWN, WPARAM(VK_RETURN.0 as usize), LPARAM(0));
+            assert!(matches!(&barra::cliques()[..], [Acao::Abrir { atalho, .. }] if *atalho == onde));
+            bombear(daqui(700), &|| false);
+            std::fs::remove_file(onde).unwrap();
+            indice::ligar(false);
+            bombear(daqui(3000), &|| false);
+            destruir();
+            barra::destruir();
+        }
     }
 
     /// O menu de verdade, na barra de verdade e com os apps deste PC, numa área de trabalho separada

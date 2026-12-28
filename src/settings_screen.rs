@@ -520,6 +520,12 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
             icon::MONITOR,
             End::Toggle(ui.inicia_com_windows && ui.login_na_tela),
         ),
+        (Section::Sistema, 5) => (
+            "Arquivos na busca do menu Iniciar",
+            "Acha pelo nome qualquer arquivo ou pasta dos discos deste PC. A lista fica só aqui, e desligar a apaga.",
+            icon::SEARCH,
+            End::Toggle(ui.achar_arquivos),
+        ),
         (Section::Sistema, _) => (
             "Encerrar Matrix",
             "Sair do console e voltar ao Windows. Requer confirmação.",

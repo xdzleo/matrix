@@ -61,6 +61,8 @@ mod erro_windows;
 mod pergunta_steam;
 mod barra_console;
 mod iniciar;
+mod indice_arquivos;
+mod indice_base;
 mod iniciar_apps;
 mod iniciar_vidro;
 mod barra_icones;
@@ -608,6 +610,7 @@ fn save_prefs(ui: &layout::UiState) {
         arranjos: ui.arranjos,
         nascer_aqui: ui.nascer_aqui,
         arquivos_win_e: ui.arquivos_win_e,
+        achar_arquivos: ui.achar_arquivos,
         zona_morta: ui.zona_morta,
         teclado_opacidade: ui.teclado_opacidade,
         ps5_video: ui.ps5_video.chave().into(),
@@ -3979,6 +3982,7 @@ unsafe fn run() -> windows::core::Result<()> {
     ui.arranjos = preferences.arranjos;
     ui.nascer_aqui = preferences.nascer_aqui;
     ui.arquivos_win_e = preferences.arquivos_win_e;
+    ui.achar_arquivos = preferences.achar_arquivos;
     ui.zona_morta = preferences.zona_morta;
     ui.teclado_opacidade = preferences.teclado_opacidade;
     teclado_flutuante::OPACIDADE.store(ui.teclado_opacidade, std::sync::atomic::Ordering::Relaxed);
@@ -5601,6 +5605,8 @@ unsafe fn run() -> windows::core::Result<()> {
              * ligado (`dividida`): só ali há outra pessoa no monitor, e a barra dela fica. */
             let outras = ui.barras_todas && !dividida;
             iniciar::vigiar();
+            indice_arquivos::com_jogo(active_game.is_some());
+            if !background_test && !console_test { indice_arquivos::ligar(ui.achar_arquivos && ui.esconder_barra); }
             telas_painel::vigiar();
             arquivos::vigiar();
             tecla_windows::WIN_E.store(ui.arquivos_win_e, std::sync::atomic::Ordering::Relaxed);
@@ -10849,6 +10855,10 @@ unsafe fn run() -> windows::core::Result<()> {
                     (layout::SettingsSection::Sistema, 4) => {
                         if console_test { ui.catalogue_status = "Teste: o início com o Windows não foi alterado.".into(); }
                         else if let Err(e) = ligar_na_tela(&mut ui) { ui.catalogue_status = format!("Não mudou o início com o Windows: {e}"); }
+                    }
+                    (layout::SettingsSection::Sistema, 5) => {
+                        ui.achar_arquivos = !ui.achar_arquivos;
+                        save_prefs(&ui);
                     }
                     (layout::SettingsSection::Sistema, 1) => {
                         ui.screen=layout::Screen::SystemPanel;ui.system.busy=system_panel.send(system_panel::Command::Read(ui.system.page));
