@@ -762,6 +762,13 @@ mod tests {
                 "vizinho" | "volta" => (CLASSE, Some(vizinho_de_mentira)),
                 "programa" => (w!("programa-de-mentira"), Some(programa_de_mentira)),
                 "so" => return sozinha(),
+                "matrix" => {
+                    ligar(true, false);
+                    espera("a janela do outro Matrix", || JANELA.load(Ordering::Acquire) != 0);
+                    diga(JANELA.load(Ordering::Acquire).to_string());
+                    let _ = std::io::stdin().lock().lines().count();
+                    std::process::exit(0)
+                }
                 _ => return na_area(),
             };
             RegisterClassW(&WNDCLASSW { lpfnWndProc: f, lpszClassName: classe, ..Default::default() });
@@ -978,6 +985,20 @@ mod tests {
         }).collect();
         println!("do pedido do programa ao aviso na barra (inclui a volta pelo teste): {}", resumo(v));
 
+        // Quarenta ícones a mais: quanto isso ocupa.
+        let memoria = || {
+            use windows::Win32::System::ProcessStatus::*;
+            let mut c = PROCESS_MEMORY_COUNTERS_EX::default();
+            let n = std::mem::size_of_val(&c) as u32;
+            assert!(K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c as *mut _ as *mut PROCESS_MEMORY_COUNTERS, n).as_bool());
+            c.PrivateUsage as f64 / 1024.
+        };
+        let antes = memoria();
+        (100..140).for_each(|i| assert_eq!(prog.peca(&format!("juntar {i} x")), "true"));
+        println!("40 ícones a mais: {:.0} KB", memoria() - antes);
+        (100..140).for_each(|i| assert_eq!(prog.peca(&format!("tirar {i}")), "true"));
+        assert_eq!(icones().len(), 2);
+
         // Parada, ela não gasta nada.
         let uso = || { let (mut a, mut b, mut c, mut d) = Default::default(); GetProcessTimes(GetCurrentProcess(), &mut a, &mut b, &mut c, &mut d).unwrap(); let n = |f: FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64; (n(c) + n(d)) as f64 / 10_000. };
         let antes = uso();
@@ -1027,6 +1048,18 @@ mod tests {
         // E o Matrix: a janela vai embora, e o Explorer volta a ser o primeiro.
         destruir();
         assert!(primeira() == explorer.h && !nossa(primeira()));
+
+        // E um que morre sem se despedir, no meio de mil pedidos: ninguém trava, e o Explorer segue inteiro.
+        let mut prog = Outro::abrir("programa");
+        let mut outro = Outro::abrir("matrix");
+        espera("o outro Matrix por cima", || primeira() == outro.h);
+        assert_eq!(prog.peca("juntar 5 x"), "true");
+        writeln!(prog.entra, "medir 5").unwrap();
+        std::thread::sleep(Duration::from_millis(25));
+        outro.c.kill().unwrap();
+        println!("o Matrix morto no meio de mil pedidos: {}", prog.ouvir());
+        espera("o Explorer ser o primeiro", || primeira() == explorer.h);
+        assert_eq!((prog.peca("mudar 5 y"), prog.peca("juntar 6 z"), prog.peca("tirar 5")), ("true".into(), "true".into(), "true".into()));
         println!("tudo certo");
         std::process::exit(0);
     }

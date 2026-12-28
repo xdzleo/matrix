@@ -213,6 +213,29 @@ fn medir_o_ouvinte() {
     assert!(!fora::ligadas() && fora::todos().is_empty());
 }
 
+/// Do ícone que mudou à barra entregue ao compositor do Windows, com seis ícones.
+#[test]
+#[ignore = "mede, na área de trabalho separada"]
+fn medir_a_ilha() {
+    use crate::barra_vidro::{Cena, Miudo, Vidro};
+    separada();
+    let mut v = Vidro::novo(HWND::default()).unwrap();
+    v.lugar(RECT { left: 0, top: 2040, right: 3840, bottom: 2160 }, false);
+    let mut pintar = |i: usize| {
+        let bandeja: Vec<Miudo> = (0..6).map(|n| Miudo { id: n + 1, imagem: figura([if n == 2 { i as u8 } else { 9 }, 90, 200, 255]) }).collect();
+        let t = Instant::now();
+        let reservas = v.reservas(0, 0, 3840, 120, None, 6);
+        v.mostrar(Cena { largura: 3840, altura: 120, cores: crate::barra_console::cores_do_vidro(false), fechado: false, itens: Vec::new(), foco: None, cartao: None, reservas, hora: "20:45".into(), novas: false, bandeja, uso: None, dicas: Vec::new() });
+        let r = t.elapsed().as_secs_f64() * 1e3;
+        bombear(5);
+        r
+    };
+    (0..20).for_each(|i| { pintar(i); });
+    let mut t: Vec<f64> = (0..300).map(|i| pintar(i + 20)).collect();
+    t.sort_by(f64::total_cmp);
+    println!("repintar a ilha de seis ícones em 4K: mediana {:.2} ms, p99 {:.2} ms, pior {:.2} ms", t[150], t[297], t[299]);
+}
+
 /// MATRIX_FOTOS=pasta.
 #[test]
 #[ignore = "fotografa, na área de trabalho separada"]
