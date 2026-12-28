@@ -129,7 +129,8 @@ pub struct Vigia {
     alvos: Vec<String>,
     completo: bool,
     erros: u8,
-    ruido: Option<Instant>,
+    /// O último aviso que não interessava, e quantos vieram colados.
+    ruido: (Option<Instant>, u32),
     /// Mudou o conteúdo destes (caminho em minúsculas).
     sujos: HashSet<String>,
     /// Dos sujos, os que a pasta avisou: quem os gravava os fechou.
@@ -143,7 +144,7 @@ pub struct Vigia {
 impl Vigia {
     pub fn novo(parar: Arc<Parar>) -> Self {
         let completo = !parar.porta.is_invalid();
-        Self { parar, pedidos: HashMap::new(), proximo: 0, alvos: Vec::new(), completo, erros: 0, ruido: None, sujos: HashSet::new(), fechados: HashSet::new(), arvore: false, tudo: false }
+        Self { parar, pedidos: HashMap::new(), proximo: 0, alvos: Vec::new(), completo, erros: 0, ruido: (None, 0), sujos: HashSet::new(), fechados: HashSet::new(), arvore: false, tudo: false }
     }
 
     /// O Windows avisa de todos os lugares pedidos. `false`: algum fica por conta do relógio.
@@ -235,8 +236,11 @@ impl Vigia {
             match self.proximo_aviso(falta) {
                 None => return false,
                 Some(false) => {
-                    // A pasta do jogo gravando sem parar coisa que não interessa: junta os avisos.
-                    if self.ruido.replace(Instant::now()).is_some_and(|r| r.elapsed() < Duration::from_millis(20)) { std::thread::sleep(Duration::from_millis(15)); }
+                    /* A pasta do jogo gravando sem parar coisa que não interessa: junta os avisos. SÓ DEPOIS DE
+                     * VÁRIOS: gravar ao lado e renomear já dá três ou quatro antes do que interessa. */
+                    let colado = self.ruido.0.replace(Instant::now()).is_some_and(|r| r.elapsed() < Duration::from_millis(20));
+                    self.ruido.1 = if colado { self.ruido.1 + 1 } else { 0 };
+                    if self.ruido.1 > 8 { std::thread::sleep(Duration::from_millis(15)); }
                 }
                 Some(true) => {
                     while self.proximo_aviso(0).is_some() {}
@@ -449,10 +453,10 @@ impl Ritmo {
     }
 
     /// Quem grava sem parar (as estatísticas do jogo no mesmo arquivo) não pode virar uma leitura
-    /// por gravação: seguidas, elas se juntam, até quatro por segundo. A primeira passa na hora.
+    /// por gravação: seguidas, elas se juntam, até duas por segundo. A primeira passa na hora.
     fn respirar(&mut self) {
-        let perto = self.ultima.is_some_and(|u| u.elapsed() < (self.respiro * 2).max(Duration::from_millis(100)));
-        self.respiro = if perto { (self.respiro * 2).clamp(Duration::from_millis(4), Duration::from_millis(250)) } else { Duration::ZERO };
+        let perto;
+        (perto, self.respiro) = respiro(self.ultima, self.respiro, Duration::from_millis(500));
         if perto { self.vigia.juntar(self.respiro); }
         self.ultima = Some(Instant::now());
     }
@@ -493,7 +497,7 @@ impl Ritmo {
             let agora = marca(p);
             match self.marcas.insert(p.clone(), agora) {
                 // A primeira vez dele aqui: pode ter mudado entre a leitura e agora.
-                None => mudou = true,
+                None => { self.vigia.sujos.insert(chave(p)); mudou = true; }
                 Some(antes) if antes != agora => {
                     self.vigia.sujos.insert(chave(p));
                     if agora.is_some() && self.vigia.completo() { self.vigia.segurar(p); }
@@ -506,15 +510,21 @@ impl Ritmo {
     }
 }
 
+/// Quanto juntar antes de ler, vindo logo depois da leitura `ultima`: dobra a cada uma, até `teto`.
+fn respiro(ultima: Option<Instant>, antes: Duration, teto: Duration) -> (bool, Duration) {
+    let perto = ultima.is_some_and(|u| u.elapsed() < (antes * 2).max(Duration::from_millis(150)));
+    (perto, if perto { (antes * 2).clamp(Duration::from_millis(4), teto) } else { Duration::ZERO })
+}
+
 /// O registro que um emulador mantém aberto e só faz crescer.
-pub struct Log { vigia: Vigia, parar: Arc<Parar>, caminho: PathBuf, ultima: Option<Instant> }
+pub struct Log { vigia: Vigia, parar: Arc<Parar>, caminho: PathBuf, ultima: Option<Instant>, respiro: Duration }
 
 impl Log {
     /// `nomes`: só o nome dele, em minúsculas (`*.log`, por exemplo).
     pub fn novo(parar: Arc<Parar>, caminho: PathBuf) -> Self {
         let mut vigia = Vigia::novo(parar.clone());
         vigia.pastas(&[Self::lugar(&caminho)]);
-        Self { vigia, parar, caminho, ultima: None }
+        Self { vigia, parar, caminho, ultima: None, respiro: Duration::ZERO }
     }
     fn lugar(caminho: &Path) -> Lugar {
         Lugar { pasta: caminho.parent().unwrap_or(caminho).to_path_buf(), fundo: false, grava: false, nomes: &["duckstation.log", "emulog.txt", "retroarch.log"] }
@@ -524,8 +534,6 @@ impl Log {
     pub fn esperar(&mut self, lido: u64) -> Option<u64> {
         let mut passo = 0u32;
         loop {
-            // O emulador que escreve sem parar: no máximo umas sessenta leituras por segundo.
-            if let Some(resta) = self.ultima.and_then(|u| Duration::from_millis(15).checked_sub(u.elapsed())) { self.vigia.juntar(resta); }
             if self.parar.parou() { return None; }
             if self.vigia.arvore {
                 // Trocado por outro: a alça ficou no velho.
@@ -536,7 +544,14 @@ impl Log {
             // Primeiro o pedido, depois o tamanho: o que entrar no meio já desfaz o oplock.
             let segura = self.vigia.segurar(&self.caminho);
             let tamanho = marca(&self.caminho).map(|m| m.1);
-            if let Some(n) = tamanho.filter(|n| *n != lido) { self.ultima = Some(Instant::now()); return Some(n); }
+            if let Some(n) = tamanho.filter(|n| *n != lido) {
+                // O emulador que escreve sem parar: as linhas se juntam, até quatro leituras por segundo.
+                let (perto, quanto) = respiro(self.ultima, self.respiro, Duration::from_millis(250));
+                self.respiro = quanto;
+                if perto && !self.vigia.juntar(quanto) { return None; }
+                self.ultima = Some(Instant::now());
+                return Some(if perto { marca(&self.caminho).map_or(n, |m| m.1) } else { n });
+            }
             let prazo = match (segura, passo) {
                 // Avisado antes de a escrita entrar: olha de perto por um instante.
                 (true, 1..=9) => Duration::from_millis(1 << passo),
@@ -722,7 +737,7 @@ mod tests {
         while t.elapsed() < Duration::from_secs(3) { assert!(matches!(r.esperar(&[f.clone()], false, JA), Volta::Mudou { .. })); voltas += 1; }
         para.store(true, Ordering::Relaxed);
         jogo.join().unwrap();
-        assert!((5..40).contains(&voltas), "{voltas} leituras em 3 s");
+        assert!((5..20).contains(&voltas), "{voltas} leituras em 3 s");
         drop(r);
         std::fs::remove_dir_all(&d).unwrap();
     }

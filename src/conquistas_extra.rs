@@ -1124,7 +1124,7 @@ fn vigiar<T: Copy>(
 ) {
     let mut ritmo = Ritmo::novo(parar);
     let (mut lista, mut caminhos) = (Vec::new(), Vec::new());
-    let (mut relistar, mut olhar) = (true, true);
+    let (mut relistar, mut olhar, mut so_sujos) = (true, true, false);
     loop {
         if relistar {
             // Primeiro o Windows passa a avisar, depois se lista: nada cai entre uma coisa e outra.
@@ -1135,6 +1135,8 @@ fn vigiar<T: Copy>(
         let mut falta = false;
         if olhar {
             for (path, t) in &lista {
+                // O aviso já diz qual: perguntar a data de todos os outros jogos custava mais que a leitura.
+                if so_sujos && !ritmo.vigia.sujo(path) && known.get(path).is_some_and(|b| b.stamp.is_some()) { continue; }
                 let Some(stamp) = marca(path) else { continue };
                 // Arquivo que surgiu depois da abertura: tudo nele é novo.
                 let base = known.entry(path.clone()).or_insert_with(|| Base { lida: true, ..Default::default() });
@@ -1165,6 +1167,7 @@ fn vigiar<T: Copy>(
             Volta::Mudou { listar } => (listar, true),
             Volta::Prazo => (false, falta),
         };
+        so_sujos = !relistar;
     }
 }
 

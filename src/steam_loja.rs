@@ -678,7 +678,8 @@ fn vigiar(r: Compartilhado) {
         /* SÓ COM NADA EM CURSO se espera pelo aviso: um download andando, ou um que acabou de sair, muda
          * de estado aqui dentro, sem nada mudar no disco. */
         let parado = avisada && em_curso.is_empty() && recentes.is_empty() && dispensados().is_empty();
-        avisos.esperar(Some(Duration::from_secs(if parado { 60 } else { 4 })));
+        // Ela grava vários de uma vez: uma olhada só.
+        if avisos.esperar(Some(Duration::from_secs(if parado { 60 } else { 4 }))) { avisos.juntar(Duration::from_millis(300)); }
     }
 }
 

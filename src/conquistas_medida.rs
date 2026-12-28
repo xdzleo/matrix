@@ -44,7 +44,7 @@ pub(crate) fn parado(nome: &str) {
     let (t, a) = (Instant::now(), gasto());
     std::thread::sleep(Duration::from_secs(20));
     let (s, b) = (t.elapsed().as_secs_f64(), gasto());
-    println!("PARADO {nome:18} {:6.2} acordadas/s {:7.3} Mciclos/s", (b.0 - a.0) as f64 / s, (b.1 - a.1) as f64 / 1e6 / s);
+    println!("PARADO {nome:18} {:6.2} acordadas/s {:7.3} Mciclos/s", (b.0 as i64 - a.0 as i64) as f64 / s, (b.1 - a.1) as f64 / 1e6 / s);
 }
 
 fn tropusr(ganhos: u32) -> Vec<u8> {
@@ -175,7 +175,7 @@ fn atraso_do_aviso() {
             std::thread::sleep(Duration::from_millis(100));
         }
         let (s, b) = (t.elapsed().as_secs_f64(), gasto());
-        println!("REGRAVANDO {formato:14} {:6.2} acordadas/s {:7.3} Mciclos/s", (b.0 - a.0) as f64 / s, (b.1 - a.1) as f64 / 1e6 / s);
+        println!("REGRAVANDO {formato:14} {:6.2} acordadas/s {:7.3} Mciclos/s", (b.0 as i64 - a.0 as i64) as f64 / s, (b.1 - a.1) as f64 / 1e6 / s);
         return;
     }
     let (t0, g0) = (Instant::now(), gasto());
@@ -232,7 +232,7 @@ fn atraso_do_aviso() {
     let repetidas = std::iter::from_fn(|| vigia.poll()).count();
     ms.sort_by(f64::total_cmp);
     println!("MEDIDA {formato:18} {:2}/{reps} mediana {:8.1} pior {:8.1} ms | errados {errados} repetidos {repetidas} | parado: {:6.2} acordadas/s {:7.3} Mciclos/s",
-        ms.len(), ms.get(ms.len() / 2).copied().unwrap_or(f64::NAN), ms.last().copied().unwrap_or(f64::NAN), (g1.0 - g0.0) as f64 / t1, (g1.1 - g0.1) as f64 / 1e6 / t1);
+        ms.len(), ms.get(ms.len() / 2).copied().unwrap_or(f64::NAN), ms.last().copied().unwrap_or(f64::NAN), (g1.0 as i64 - g0.0 as i64) as f64 / t1, (g1.1 - g0.1) as f64 / 1e6 / t1);
     let t = Instant::now();
     drop(vigia);
     println!("FECHAR {formato} {:.2} ms", t.elapsed().as_secs_f64() * 1000.);
