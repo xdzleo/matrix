@@ -669,6 +669,12 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
                 ),
             }
         }
+        (Section::Tela, i) if i > screen_choices(ui).len() + 15 => (
+            "Win+setas do Matrix",
+            "Encaixa a janela em metades e quartos, passa de um monitor para o outro e, ao soltar, mostra as outras janelas para encher o resto da tela.",
+            icon::APPS,
+            End::Toggle(ui.win_setas),
+        ),
         (Section::Tela, i) if i > screen_choices(ui).len() + 14 => (
             "Avisos dos outros programas",
             "O que eles avisam aparece em vidro acima da barra e fica na lista, no clique da hora (o calendário vai para o botão direito). Com jogo aberto, só na lista.",
@@ -938,7 +944,7 @@ pub fn action_count(section: Section, ui: &UiState) -> usize {
     match section {
         Section::Fontes => FONTES_ACTIONS + ui.sources.len(),
         Section::Xbox => XBOX_ACTIONS + ui.loja_contas.len() + ui.xbox_contas.len(),
-        Section::Tela => screen_choices(ui).len() + 16,
+        Section::Tela => screen_choices(ui).len() + 17,
         Section::Bloqueio => ui.tranca.bloqueio.len(),
         Section::Energia => ui.tranca.energia.len(),
         Section::Controle => section.actions() + ui.aparelhos.len() + crate::baterias::sem_linha(&ui.aparelhos, &ui.baterias).count(),

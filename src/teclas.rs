@@ -1,5 +1,5 @@
-//! OS ATALHOS DO WINDOWS QUE SÃO DO MATRIX: Alt+Tab (`troca_vidro`), Win+V (`copiados`) e Win+R (`executar`),
-//! cada um com a sua opção. Desligado, a tecla passa e o do Windows responde. O gancho é o de `tecla_windows`:
+//! OS ATALHOS DO WINDOWS QUE SÃO DO MATRIX: Alt+Tab (`troca_vidro`), Win+V (`copiados`), Win+R (`executar`)
+//! e Win+setas (`encaixe`), cada um com a sua opção. Desligado, a tecla passa e o do Windows responde. O gancho é o de `tecla_windows`:
 //! um só para todos, e ele sai quando o Matrix sai (ou cai), e as teclas voltam a ser do Windows.
 //!
 //! O GANCHO SÓ ANOTA. O teclado do PC inteiro espera por ele: aqui se decide com o que já está na memória e se
@@ -14,6 +14,7 @@
 //!
 //! QUANDO É DO WINDOWS: jogo em tela cheia exclusiva ou com anti-cheat na frente (nesse, nem o gancho por estes
 //! atalhos existe), e toda vez que o vidro não abrir: a tecla segurada é devolvida, e o Alt+Tab dele abre no lugar.
+use crate::input::Direction;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -28,6 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub const ALT_TAB: u8 = 1;
 pub const WIN_V: u8 = 2;
 pub const WIN_R: u8 = 4;
+pub const WIN_SETAS: u8 = 8;
 
 /// Quanto o Alt fica apertado antes de o vidro ser pedido: um toque rápido troca sem ele piscar na tela.
 const ESPERA: u32 = 50;
@@ -48,6 +50,8 @@ static DO_WINDOWS: AtomicBool = AtomicBool::new(false);
 /// As teclas que desceram para nós: a repetição e a subida delas também não passam.
 static ENGOLIDAS: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
 static ENGOLIU_EM: AtomicU32 = AtomicU32::new(0);
+/// Uma seta arrumou a janela, e a tecla Windows continua apertada: solta, os outros pedaços perguntam.
+static ARRUMOU: AtomicBool = AtomicBool::new(false);
 /// O jogo da frente tem anti-cheat.
 static PROTEGIDO: AtomicBool = AtomicBool::new(false);
 /// Quando o Alt+Tab de agora foi apertado (relógio de alta precisão).
@@ -81,10 +85,15 @@ enum Faz {
     /// O Alt subiu: vale a escolhida. A subida dele passa.
     Solta,
     Abre(u8),
+    Seta(Direction),
 }
 
 fn e_alt(vk: u32) -> bool {
     [VK_MENU, VK_LMENU, VK_RMENU].iter().any(|k| k.0 as u32 == vk)
+}
+
+fn seta(vk: u32) -> Option<Direction> {
+    [(VK_LEFT, Direction::Left), (VK_RIGHT, Direction::Right), (VK_UP, Direction::Up), (VK_DOWN, Direction::Down)].into_iter().find(|(k, _)| k.0 as u32 == vk).map(|(_, d)| d)
 }
 
 fn modificadora(vk: u32) -> bool {
@@ -123,8 +132,17 @@ fn decide(ativa: bool, opcoes: u8, vk: u32, desce: bool, engolida: bool, p: Pres
     match () {
         _ if e(VK_V) && so_win && opcoes & WIN_V != 0 => Faz::Abre(WIN_V),
         _ if e(VK_R) && so_win && opcoes & WIN_R != 0 => Faz::Abre(WIN_R),
-        _ => Faz::Passa,
+        _ => seta(vk).filter(|_| so_win && opcoes & WIN_SETAS != 0).map_or(Faz::Passa, Faz::Seta),
     }
+}
+
+/// A janela da frente, se é de um programa e se estica. As do Matrix, a área de trabalho e um jogo sem borda não:
+/// nessas a seta é do Windows.
+unsafe fn que_se_arruma() -> Option<HWND> {
+    let h = GetAncestor(GetForegroundWindow(), GA_ROOT);
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(h, Some(&mut pid));
+    (pid != 0 && pid != std::process::id() && GetWindowLongW(h, GWL_STYLE) as u32 & WS_THICKFRAME.0 != 0).then_some(h)
 }
 
 /// Uma tecla de verdade chegou ao gancho. `true`: é nossa, e ninguém mais a vê.
@@ -140,7 +158,10 @@ pub unsafe fn gancho(k: &KBDLLHOOKSTRUCT, desce: bool) -> bool {
     }
     let alt = e_alt(vk);
     // Quase toda tecla sai aqui, sem perguntar nada ao Windows.
-    if !ativa && !engolida && !alt && ![VK_TAB, VK_V, VK_R].iter().any(|t| t.0 as u32 == vk) {
+    if !ativa && !engolida && !alt && ![VK_TAB, VK_V, VK_R].iter().any(|t| t.0 as u32 == vk) && !(seta(vk).is_some() && OPCOES.load(Ordering::Relaxed) & WIN_SETAS != 0) {
+        if !desce && [VK_LWIN, VK_RWIN].iter().any(|t| t.0 as u32 == vk) && ARRUMOU.swap(false, Ordering::AcqRel) {
+            crate::encaixe::perguntar();
+        }
         return false;
     }
     let baixa = |v: VIRTUAL_KEY| GetAsyncKeyState(v.0 as i32) < 0;
@@ -194,6 +215,17 @@ pub unsafe fn gancho(k: &KBDLLHOOKSTRUCT, desce: bool) -> bool {
                 sem_funcao();
             }
             foi
+        }
+        Faz::Seta(d) => {
+            let h = if crate::guarda_tv::armada() { None } else { que_se_arruma() };
+            if let Some(h) = h {
+                sem_funcao();
+                crate::saida_da_pessoa::arrumou(h.0 as usize);
+                // Só entra na fila: quem espera o programa responder é a thread de lá.
+                crate::encaixe::seta(h.0 as usize, d);
+                ARRUMOU.store(true, Ordering::Release);
+            }
+            h.is_some()
         }
     };
     if desce && foi {
@@ -758,7 +790,7 @@ pub fn acertar(opcoes: u8, painel: HWND, raizes: &[std::path::PathBuf]) {
     if !crate::copiados::acertar(opcoes & WIN_V != 0) {
         opcoes &= !WIN_V;
     }
-    if opcoes & ALT_TAB != 0 {
+    if opcoes & (ALT_TAB | WIN_SETAS) != 0 {
         let mut r = RAIZES.lock().unwrap_or_else(|e| e.into_inner());
         if r.len() != raizes.len() || r.iter().zip(raizes).any(|(a, b)| !b.as_os_str().eq_ignore_ascii_case(a.as_str())) {
             *r = raizes.iter().map(|p| p.to_string_lossy().to_lowercase()).collect();
@@ -766,9 +798,11 @@ pub fn acertar(opcoes: u8, painel: HWND, raizes: &[std::path::PathBuf]) {
     }
     VIVO.with(|v| {
         let mut v = v.borrow_mut();
-        if (opcoes & ALT_TAB != 0) != v.is_some() {
+        // É ela também que sabe se o jogo da frente tem anti-cheat.
+        let quer = opcoes & (ALT_TAB | WIN_SETAS) != 0;
+        if quer != v.is_some() {
             *v = None;
-            if opcoes & ALT_TAB != 0 {
+            if quer {
                 *v = Vivo::novo();
             }
             THREAD.store(v.as_ref().map_or(0, |v| v.0), Ordering::Release);
@@ -779,7 +813,7 @@ pub fn acertar(opcoes: u8, painel: HWND, raizes: &[std::path::PathBuf]) {
 
 /// Os atalhos que a pessoa ligou nas Configurações.
 pub fn opcoes(ui: &crate::layout::UiState) -> u8 {
-    [(ui.alt_tab, ALT_TAB), (ui.copiados, WIN_V), (ui.executar, WIN_R)].iter().filter(|o| o.0).fold(0, |a, o| a | o.1)
+    [(ui.alt_tab, ALT_TAB), (ui.copiados, WIN_V), (ui.executar, WIN_R), (ui.win_setas, WIN_SETAS)].iter().filter(|o| o.0).fold(0, |a, o| a | o.1)
 }
 
 /// A janela do Matrix.

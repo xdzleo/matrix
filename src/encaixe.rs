@@ -77,6 +77,33 @@ pub fn passo(de: Lugar, para: Direction) -> Passo {
     }
 }
 
+/// O que uma seta com a tecla Windows faz: como o direcional, menos onde o Windows sempre fez outra coisa.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Seta {
+    Anda(Passo),
+    Minimiza,
+    Nada,
+}
+pub fn seta_em(de: Lugar, para: Direction) -> Seta {
+    match (para, de) {
+        (Direction::Down, Lugar::Livre | Lugar::BaixoEsquerda | Lugar::BaixoDireita) => Seta::Minimiza,
+        (Direction::Up, Lugar::Cheia) => Seta::Nada,
+        _ => Seta::Anda(passo(de, para)),
+    }
+}
+
+/// O arranjo de que este lugar é um pedaço, e qual. Pela área: numa tela em pé as metades do arranjo são em cima
+/// e embaixo, e a da esquerda não é nenhuma delas.
+pub fn arranjo_do_lugar(livre: RECT, lugar: Lugar) -> Option<(crate::arranjo::Arranjo, usize)> {
+    use crate::arranjo::{zonas, Arranjo};
+    if matches!(lugar, Lugar::Livre | Lugar::Cheia) {
+        return None;
+    }
+    let r = retangulo(livre, lugar);
+    let perto = |z: &RECT| [z.left - r.left, z.top - r.top, z.right - r.right, z.bottom - r.bottom].iter().all(|d| d.abs() <= 3);
+    [Arranjo::Duas, Arranjo::Grade].into_iter().find_map(|a| zonas(livre, a).iter().position(perto).map(|i| (a, i)))
+}
+
 /// O pedaço da área livre `t` que o lugar ocupa. As metades somam a área inteira, sem
 /// perder o pixel do meio numa largura ímpar.
 pub fn retangulo(t: RECT, lugar: Lugar) -> RECT {
@@ -174,6 +201,10 @@ enum Pedido {
     /// Começa a arrumar: guarda como a janela está e a mostra por cima, sem dar o foco.
     Comecar(isize),
     Andar(Direction),
+    /// Win+seta: esta janela, um passo.
+    Seta { janela: isize, para: Direction },
+    /// A tecla Windows subiu depois das setas: os outros pedaços perguntam quem vai para eles.
+    Perguntar,
     /// A próxima tela (+1) ou a anterior (-1), dando a volta.
     Tela(i32),
     Desfazer,
@@ -216,6 +247,12 @@ pub fn comecar(janela: usize) {
 }
 pub fn andar(d: Direction) {
     pedir(Pedido::Andar(d));
+}
+pub fn seta(janela: usize, para: Direction) {
+    pedir(Pedido::Seta { janela: janela as isize, para });
+}
+pub fn perguntar() {
+    pedir(Pedido::Perguntar);
 }
 pub fn outra_tela(passo: i32) {
     pedir(Pedido::Tela(passo));
@@ -670,7 +707,61 @@ unsafe fn acompanhar_a_divisa(janelas: Vec<(isize, RECT)>) {
     }
 }
 
+/// A janela das setas, onde ela ficou e quando.
+type DasSetas = Option<(Arrumando, RECT, std::time::Instant)>;
+
+unsafe fn andar_pela_seta(ultima: &mut DasSetas, h: HWND, para: Direction) {
+    let telas = telas();
+    let i = onde(&telas, h);
+    let (Some(t), true) = (telas.get(i), responde(h) && !IsIconic(h).as_bool()) else { return };
+    if tela_cheia(h, t) {
+        return;
+    }
+    // A que tem tamanho mínimo não coube no lugar, e medida pareceria solta: vale o pedido, se ninguém a moveu.
+    let visto = molduras(h).map(|m| m.1);
+    let de = ultima.as_ref().filter(|u| u.0.h == h && Some(u.1) == visto).and_then(|u| u.0.lugar);
+    let Some(mut a) = como_esta(h).map(|p| Arrumando::nova(h, p)) else { return };
+    match seta_em(de.unwrap_or_else(|| medir(h, t)), para) {
+        Seta::Nada => return,
+        Seta::Minimiza => {
+            *ultima = None;
+            anotar_encaixe(h, None);
+            let _ = ShowWindowAsync(h, SW_MINIMIZE);
+            return;
+        }
+        Seta::Anda(Passo::Aqui(l)) => {
+            if matches!(l, Lugar::Livre | Lugar::Cheia) {
+                anotar_encaixe(h, None);
+            }
+            colocar(&mut a, t, l);
+        }
+        Seta::Anda(Passo::Vizinha(l)) => {
+            let rs: Vec<RECT> = telas.iter().map(|t| t.tudo).collect();
+            match vizinha(&rs, i, para) {
+                Some(v) => mudar_de_tela(&mut a, t, &telas[v], l),
+                // Sem tela daquele lado, dá a volta nesta.
+                None => colocar(&mut a, t, l),
+            }
+        }
+    }
+    *ultima = molduras(h).map(|m| (a, m.1, std::time::Instant::now()));
+}
+
+/// A última que as setas puseram num pedaço da tela, se foi agora: quem vai para os outros?
+unsafe fn perguntar_pelos_outros(ultima: &DasSetas) {
+    let Some((a, r, quando)) = ultima else { return };
+    if quando.elapsed() > std::time::Duration::from_secs(5) || molduras(a.h).map(|m| m.1) != Some(*r) {
+        return;
+    }
+    let telas = telas();
+    let Some(t) = telas.get(onde(&telas, a.h)) else { return };
+    if let Some((arranjo, zona)) = a.lugar.and_then(|l| arranjo_do_lugar(t.livre, l)) {
+        crate::arrasto::perguntar(a.h.0 as isize, t.alca, arranjo, zona);
+    }
+}
+
 unsafe fn trabalhar(rx: mpsc::Receiver<Pedido>) {
+    let mut das_setas: DasSetas = None;
     let mut agora: Option<Arrumando> = None;
     let mut reservadas: Vec<isize> = Vec::new();
     let mut juntadas: Vec<(HWND, isize, WINDOWPLACEMENT)> = Vec::new();
@@ -701,6 +792,8 @@ unsafe fn trabalhar(rx: mpsc::Receiver<Pedido>) {
                     andar_um(a, d);
                 }
             }
+            Pedido::Seta { janela, para } => andar_pela_seta(&mut das_setas, HWND(janela as *mut _), para),
+            Pedido::Perguntar => perguntar_pelos_outros(&das_setas),
             Pedido::Tela(n) => {
                 if let Some(a) = agora.as_mut().filter(|a| responde(a.h)) {
                     let telas = telas();
@@ -1014,6 +1107,65 @@ mod tests {
     use super::*;
     const fn r(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
         RECT { left, top, right, bottom }
+    }
+
+    #[test]
+    fn as_setas_do_teclado() {
+        use Direction::*;
+        use Lugar::*;
+        assert_eq!([seta_em(Livre, Left), seta_em(Esquerda, Up), seta_em(Cheia, Down)], [Seta::Anda(Passo::Aqui(Esquerda)), Seta::Anda(Passo::Aqui(CimaEsquerda)), Seta::Anda(Passo::Aqui(Livre))]);
+        assert_eq!([seta_em(Livre, Down), seta_em(BaixoDireita, Down), seta_em(Cheia, Up)], [Seta::Minimiza, Seta::Minimiza, Seta::Nada]);
+        use crate::arranjo::Arranjo;
+        let deitada = r(0, 0, 1921, 1040);
+        assert_eq!([Esquerda, Direita, CimaDireita, BaixoEsquerda, Livre, Cheia].map(|l| arranjo_do_lugar(deitada, l)), [Some((Arranjo::Duas, 0)), Some((Arranjo::Duas, 1)), Some((Arranjo::Grade, 1)), Some((Arranjo::Grade, 2)), None, None]);
+        // Em pé, meia tela ao lado não é pedaço de arranjo nenhum: não se pergunta.
+        assert_eq!(arranjo_do_lugar(r(0, 0, 1080, 1880), Esquerda), None);
+        assert!(arranjo_do_lugar(r(0, 0, 1080, 1880), CimaDireita).is_some());
+    }
+
+    /// As setas numa janela de verdade, uma tela só ou várias. Roda na área separada (`scripts/area-separada.py`).
+    #[test]
+    #[ignore = "só na área de trabalho separada"]
+    fn as_setas_numa_janela() {
+        use windows::core::w;
+        assert!(std::env::var_os("MATRIX_AREA_SEPARADA").is_some(), "rode por scripts/area-separada.py");
+        unsafe {
+            let _ = windows::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let h = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("setas"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 200, 200, 700, 500, None, None, None, None).unwrap();
+            let bombear = |ms: u64| {
+                let ate = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+                while std::time::Instant::now() < ate {
+                    let mut m = MSG::default();
+                    while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&m);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            };
+            bombear(100);
+            let lugar = || {
+                let t = telas();
+                let i = onde(&t, h);
+                (i, medir(h, &t[i]))
+            };
+            let tela = lugar().0;
+            assert_eq!(lugar().1, Lugar::Livre);
+            for (d, quer) in [(Direction::Left, Lugar::Esquerda), (Direction::Up, Lugar::CimaEsquerda), (Direction::Right, Lugar::CimaDireita), (Direction::Down, Lugar::Direita), (Direction::Down, Lugar::BaixoDireita), (Direction::Up, Lugar::Direita), (Direction::Up, Lugar::CimaDireita), (Direction::Up, Lugar::Cheia), (Direction::Up, Lugar::Cheia), (Direction::Down, Lugar::Livre)] {
+                let t = std::time::Instant::now();
+                seta(h.0 as usize, d);
+                while lugar() != (tela, quer) {
+                    assert!(t.elapsed().as_secs() < 3, "{d:?} não levou a {quer:?}: {:?}", lugar());
+                    bombear(2);
+                }
+                eprintln!("{d:?} -> {quer:?}: {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+                bombear(60);
+                assert_eq!(lugar(), (tela, quer));
+            }
+            seta(h.0 as usize, Direction::Down);
+            bombear(400);
+            assert!(IsIconic(h).as_bool(), "de solta, minimiza");
+            let _ = DestroyWindow(h);
+        }
     }
 
     /// Quanto demora entre a janela de outro programa aparecer e o Matrix saber dela: o jeito de antes, de

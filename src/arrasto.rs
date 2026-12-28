@@ -32,6 +32,9 @@ static NASCER: AtomicBool = AtomicBool::new(false);
 static THREAD: AtomicU32 = AtomicU32::new(0);
 static TELAS: AtomicU32 = AtomicU32::new(0);
 const MUDOU: u32 = WM_APP + 41;
+const PERGUNTE: u32 = WM_APP + 42;
+/// A janela posta, a tela, o arranjo e o pedaço dela (Win+setas).
+static PERGUNTA: std::sync::Mutex<Option<(isize, isize, arranjo::Arranjo, usize)>> = std::sync::Mutex::new(None);
 
 /// De quanto em quanto o cursor é olhado com uma janela na mão: uma volta de uma tela de 144 Hz.
 const OLHADA: Duration = Duration::from_millis(7);
@@ -50,16 +53,42 @@ pub fn acertar(arranjos: bool, nascer: bool) {
         return;
     }
     match THREAD.load(Ordering::Acquire) {
-        0 if arranjos || nascer => {
-            let (tx, rx) = std::sync::mpsc::channel();
-            if std::thread::Builder::new().name("matrix-arrasto".into()).spawn(move || unsafe { laco(tx) }).is_ok() {
-                let _ = rx.recv_timeout(Duration::from_secs(2));
-            }
-        }
+        0 if arranjos || nascer => comecar(),
         0 => {}
         t => unsafe {
             let _ = PostThreadMessageW(t, MUDOU, WPARAM(0), LPARAM(0));
         },
+    }
+}
+
+fn comecar() {
+    // As setas e o laço podem pedir juntos: a segunda espera a primeira nascer.
+    static UM: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _um = UM.lock().unwrap_or_else(|e| e.into_inner());
+    if THREAD.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    if std::thread::Builder::new().name("matrix-arrasto".into()).spawn(move || unsafe { laco(tx) }).is_ok() {
+        let _ = rx.recv_timeout(Duration::from_secs(2));
+    }
+}
+
+/// As setas do teclado puseram `janela` neste pedaço: os outros perguntam quem vai para eles.
+pub fn perguntar(janela: isize, tela: isize, a: arranjo::Arranjo, zona: usize) {
+    *PERGUNTA.lock().unwrap_or_else(|e| e.into_inner()) = Some((janela, tela, a, zona));
+    comecar();
+    let t = THREAD.load(Ordering::Acquire);
+    if t != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(t, PERGUNTE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+unsafe fn oferecer(h: HWND, tela: isize, a: arranjo::Arranjo, zona: usize) {
+    if let Some(t) = crate::encaixe::telas().iter().find(|t| t.alca == tela) {
+        crate::arranjo_completar::oferecer(t, crate::encaixe::escala(t), a, zona, h, crate::barra_console::cores_do_vidro(crate::temas::no_xbox()));
     }
 }
 
@@ -130,6 +159,12 @@ unsafe fn laco(pronta: std::sync::mpsc::Sender<()>) {
             match m.message {
                 WM_QUIT => return,
                 MUDOU if m.hwnd.0.is_null() => e.ligar(),
+                PERGUNTE if m.hwnd.0.is_null() => {
+                    let p = PERGUNTA.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    if let Some((h, tela, a, zona)) = p.filter(|_| e.mao.is_none()) {
+                        oferecer(HWND(h as *mut _), tela, a, zona);
+                    }
+                }
                 _ => {
                     DispatchMessageW(&m);
                 }

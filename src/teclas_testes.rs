@@ -28,6 +28,17 @@ fn so_os_atalhos_ligados_sao_nossos() {
 }
 
 #[test]
+fn as_setas_so_com_a_tecla_windows_sozinha() {
+    let d = |o, k, p| decide(false, o, vk(k), true, false, p);
+    assert_eq!([VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN].map(|k| d(WIN_SETAS, k, WIN)), [Direction::Left, Direction::Right, Direction::Up, Direction::Down].map(Faz::Seta));
+    // Win+Shift+seta e Win+Ctrl+seta (as áreas virtuais) são do Windows, e a seta sozinha é do jogo.
+    for (o, p) in [(TODAS, WIN), (WIN_SETAS, NADA), (WIN_SETAS, Presas { shift: true, ..WIN }), (WIN_SETAS, Presas { ctrl: true, ..WIN }), (WIN_SETAS, ALT)] {
+        assert_eq!(d(o, VK_LEFT, p), Faz::Passa, "{o} {p:?}");
+    }
+    assert_eq!(decide(false, WIN_SETAS, vk(VK_LEFT), true, true, WIN), Faz::Engole, "segurada, um passo só");
+}
+
+#[test]
 fn com_a_escolha_aberta() {
     let d = |k, p| decide(true, TODAS, vk(k), true, false, p);
     assert_eq!((d(VK_TAB, ALT), d(VK_TAB, Presas { shift: true, ..ALT })), (Faz::Passo(1), Faz::Passo(-1)));

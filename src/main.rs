@@ -654,6 +654,7 @@ fn save_prefs(ui: &layout::UiState) {
         alt_tab: ui.alt_tab,
         copiados: ui.copiados,
         executar: ui.executar,
+        win_setas: ui.win_setas,
         icones_relogio: ui.icones_relogio,
         avisos_de_fora: ui.avisos_de_fora,
         achar_arquivos: ui.achar_arquivos,
@@ -4064,6 +4065,7 @@ unsafe fn run() -> windows::core::Result<()> {
     ui.alt_tab = preferences.alt_tab;
     ui.copiados = preferences.copiados;
     ui.executar = preferences.executar;
+    ui.win_setas = preferences.win_setas;
     ui.icones_relogio = preferences.icones_relogio;
     ui.avisos_de_fora = preferences.avisos_de_fora;
     ui.achar_arquivos = preferences.achar_arquivos;
@@ -11374,6 +11376,10 @@ unsafe fn run() -> windows::core::Result<()> {
                     }
                     /* TELA CHEIA SEMPRE. Desligar tira as marcas de escala que a
                      * Vitrine pôs; as resoluções corrigidas ficam (há a cópia .vitrine.bak). */
+                    (layout::SettingsSection::Tela, row) if row > settings_screen::screen_choices(&ui).len() + 15 => {
+                        ui.win_setas = !ui.win_setas;
+                        save_prefs(&ui);
+                    }
                     (layout::SettingsSection::Tela, row) if row > settings_screen::screen_choices(&ui).len() + 14 => {
                         ui.avisos_de_fora = !ui.avisos_de_fora;
                         save_prefs(&ui);
