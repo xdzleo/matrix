@@ -249,7 +249,11 @@ fn a_janela_dos_arquivos_de_verdade() {
     entrada(Kind::Alternate);
     assert_eq!(com(|j| j.m.ordem), Some(Ordem::Tipo));
     (0..3).for_each(|_| drop(entrada(Kind::Alternate)));
+    // As opções da pasta: a última é a aba nova.
     entrada(Kind::Menu);
+    assert_eq!(com(|j| j.botoes().last().copied()).unwrap(), Some("Nova aba"));
+    com(|j| j.foco = Some(Onde::Botao(j.botoes().len() - 1)));
+    entrada(Kind::Accept);
     ate(pronta);
     assert_eq!(com(|j| (j.m.abas.len(), j.m.aba)), Some((2, 1)));
     entrada(Kind::TabNext);
@@ -356,6 +360,109 @@ fn a_janela_dos_arquivos_de_verdade() {
 }
 
 /// Um disco de mentira (`subst`) que sai com a pasta aberta.
+/// Criar, mudar o nome, escolher vários e mandar para a Lixeira, pela janela de verdade. A área de
+/// transferência fica de fora: é a mesma de quem está usando o PC.
+#[test]
+#[ignore = "só na área de trabalho separada"]
+fn mexer_nos_arquivos_pela_janela() {
+    use crate::input::{Direction, Kind};
+    separada();
+    let pasta = std::env::temp_dir().join(format!("matrix-mexer-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&pasta);
+    std::fs::create_dir_all(&pasta).unwrap();
+    for n in ["a.txt", "b.txt", "c.txt", "d.tar.gz"] {
+        std::fs::write(pasta.join(n), n).unwrap();
+    }
+    abrir_em(&pasta, ancora(1920, 1080, 60), None, false);
+    ate(pronta);
+    let t = |k: VIRTUAL_KEY, ctrl: bool, shift: bool| drop(com(|j| tecla(j, k, ctrl, false, shift)));
+    let focar = |n: &str| com(|j| {
+        let i = j.achar(std::ffi::OsStr::new(n)).unwrap_or_else(|| panic!("{n} na lista"));
+        j.largar_a_escolha();
+        j.foco = Some(Onde::Item(i));
+    });
+    let em_foco = || com(|j| j.nome_em_foco().map(|n| n.to_string_lossy().into_owned())).unwrap();
+    let apagar_tudo = || (0..40).for_each(|_| escrever("\u{8}"));
+
+    // Uma pasta nova, que fica em foco.
+    let i = Instant::now();
+    t(VK_N, true, true);
+    em_dia();
+    assert_eq!(com(|j| j.painel.cena.as_ref().unwrap().nome_de).unwrap(), Some("Nome da pasta"));
+    apagar_tudo();
+    escrever("a/b");
+    t(VK_RETURN, false, false);
+    assert!(com(|j| j.edita.is_some() && !j.recado.is_empty()).unwrap(), "o nome não serve, e ela diz por quê");
+    apagar_tudo();
+    escrever("Zeta");
+    t(VK_RETURN, false, false);
+    ate(|j| j.nome_em_foco().is_some_and(|n| n == "Zeta"));
+    println!("criar a pasta e ela em foco: {:.0} ms", ms(i.elapsed()));
+    assert!(pasta.join("Zeta").is_dir());
+
+    // O nome, sem a extensão, que continua.
+    focar("d.tar.gz");
+    t(VK_F2, false, false);
+    assert_eq!(com(|j| j.edita.clone().map(|e| (e.texto, e.fim))).unwrap(), Some(("d.tar".into(), ".gz".into())));
+    apagar_tudo();
+    escrever("A");
+    t(VK_RETURN, false, false);
+    ate(|j| j.nome_em_foco().is_some_and(|n| n == "A.gz"));
+    assert!(pasta.join("A.gz").exists() && !pasta.join("d.tar.gz").exists());
+    // Um que já existe, em outra caixa, não passa por cima.
+    focar("a.txt");
+    t(VK_F2, false, false);
+    apagar_tudo();
+    escrever("B");
+    t(VK_RETURN, false, false);
+    assert!(com(|j| j.edita.is_some()).unwrap() && std::fs::read_to_string(pasta.join("b.txt")).unwrap() == "b.txt");
+    t(VK_ESCAPE, false, false);
+    assert!(aberto() && com(|j| j.edita.is_none()).unwrap() && em_foco().as_deref() == Some("a.txt"));
+
+    // O Shift estica, e a escolha acompanha os nomes quando a lista muda.
+    t(VK_DOWN, false, true);
+    let nomes = || com(|j| j.alvos().iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>()).unwrap();
+    assert_eq!(nomes(), ["a.txt", "b.txt"]);
+    std::fs::write(pasta.join("0 novo.txt"), "0").unwrap();
+    ate(|j| j.achar(std::ffi::OsStr::new("0 novo.txt")).is_some());
+    let mut v = nomes();
+    v.sort();
+    assert_eq!(v, ["a.txt", "b.txt"]);
+
+    // A Lixeira pergunta, com o foco no Cancelar.
+    t(VK_DELETE, false, false);
+    assert!(com(|j| matches!(&j.pergunta, Some(Questao::Lixeira(v)) if v.len() == 2) && j.foco == Some(Onde::Botao(1))).unwrap());
+    t(VK_RETURN, false, false);
+    bombear(200);
+    assert!(pasta.join("a.txt").exists() && pasta.join("b.txt").exists(), "cancelar não apaga");
+    t(VK_DELETE, false, false);
+    t(VK_UP, false, false);
+    t(VK_RETURN, false, false);
+    ate(|j| j.achar(std::ffi::OsStr::new("a.txt")).is_none() && j.achar(std::ffi::OsStr::new("b.txt")).is_none());
+    assert!(!pasta.join("a.txt").exists() && pasta.join("c.txt").exists() && pasta.join("Zeta").is_dir(), "só os escolhidos");
+
+    // Pelo controle: as opções, escolher dois, e o B larga antes de voltar.
+    focar("c.txt");
+    entrada(Kind::Menu);
+    let botoes = com(|j| j.botoes()).unwrap();
+    assert!(botoes.starts_with(&["Abrir", "Escolher vários", "Copiar", "Recortar"]) && botoes.contains(&"Mudar o nome") && botoes.contains(&"Mandar para a Lixeira"), "{botoes:?}");
+    entrada(Kind::Move(Direction::Down));
+    entrada(Kind::Accept);
+    assert_eq!(nomes(), ["c.txt"]);
+    entrada(Kind::Move(Direction::Up));
+    entrada(Kind::Accept);
+    assert_eq!(nomes().len(), 2, "o A marca, e não abre");
+    entrada(Kind::Back);
+    assert!(aberto() && com(|j| j.escolhidos.is_empty()).unwrap());
+    entrada(Kind::Menu);
+    entrada(Kind::Back);
+    assert!(aberto() && com(|j| j.pergunta.is_none()).unwrap());
+
+    fechar();
+    bombear(400);
+    std::fs::remove_dir_all(&pasta).unwrap();
+}
+
 #[test]
 #[ignore = "só na área de trabalho separada"]
 fn o_disco_que_sai_nao_trava() {
@@ -1004,9 +1111,23 @@ fn fotos_dos_arquivos() {
         });
         foto("vazia", &r.join("Vazia"), false, &|_| ());
         foto("sem-permissao", Path::new(r"C:\System Volume Information"), false, &|_| ());
+        foto("menu", &p, false, &|j| {
+            j.controle = true;
+            j.foco = Some(Onde::Item(2));
+            j.abrir_menu();
+        });
+        foto("escolhidos", &p, false, &|j| {
+            j.desde = Some(1);
+            j.esticar(4);
+            j.foco = Some(Onde::Item(4));
+        });
+        foto("nome", &p, false, &|j| {
+            j.foco = Some(Onde::Item(3));
+            j.mudar_o_nome();
+        });
         foto("pergunta", &p, false, &|j| {
             j.controle = true;
-            j.pergunta = Some(p.join("jogo.iso"));
+            j.pergunta = Some(Questao::Instalar(p.join("jogo.iso")));
             j.foco = Some(Onde::Botao(0));
         });
         foto("busca", &p, false, &|j| j.buscar("nada disto".into()));

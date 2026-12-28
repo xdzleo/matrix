@@ -193,6 +193,8 @@ pub struct Linha {
     /// Oculto: aparece mais fraco.
     pub fraco: bool,
     pub ligacao: bool,
+    /// Entre os escolhidos.
+    pub escolhida: bool,
     pub icone: Imagem,
 }
 
@@ -238,6 +240,8 @@ pub struct Cena {
     /// O lugar de cada parte da trilha; as que não couberam têm largura zero (`Painel::medir_trilha`).
     pub trilha_em: Vec<Rect>,
     pub busca: String,
+    /// O campo da busca está recebendo outra coisa: o que dizer nele vazio.
+    pub nome_de: Option<&'static str>,
     pub lateral: Vec<Lateral>,
     /// Quantos pixels da coluna dos lugares já subiram.
     pub lateral_subiu: f32,
@@ -301,9 +305,12 @@ impl Cena {
     fn pergunta_em(&self) -> (Rect, Vec<Rect>) {
         let m = &self.medidas;
         let n = self.pergunta.as_ref().map_or(0, |p| p.botoes.len());
-        let (w, h) = (m.u(520.).min(m.w - m.u(40.)), m.u(136. + 48. * n as f32));
+        // Sem texto é um menu; numa tela baixa os botões se apertam para caber.
+        let alto = if self.pergunta.as_ref().is_some_and(|p| p.texto.is_empty()) { 54. } else { 120. };
+        let passo = 48f32.min(((m.h - m.u(24.)) / m.u(1.) - alto - 16.) / n.max(1) as f32);
+        let (w, h) = (m.u(520.).min(m.w - m.u(40.)), m.u(alto + 16. + passo * n as f32));
         let c = rect(((m.w - w) / 2.).round(), ((m.h - h) / 2.).round(), w, h);
-        (c, (0..n).map(|i| rect(c.x + m.u(20.), c.y + m.u(120. + 48. * i as f32), w - m.u(40.), m.u(42.))).collect())
+        (c, (0..n).map(|i| rect(c.x + m.u(20.), c.y + m.u(alto + passo * i as f32), w - m.u(40.), m.u(passo - 6.))).collect())
     }
 
     /// O lugar de `o` no painel; `None` com ele fora da vista.
@@ -655,7 +662,7 @@ impl Painel {
             self.corte.SetOffset(Vector3 { X: c.medidas.lista.x, Y: c.medidas.lista.y, Z: 0. })?;
             self.corte.SetSize(Vector2 { X: c.medidas.lista.w, Y: c.medidas.lista.h })?;
         }
-        if mudou(&|a| (&a.abas, a.aba, a.pode, &a.trilha, &a.trilha_em, &a.busca, a.medidas) != (&c.abas, c.aba, c.pode, &c.trilha, &c.trilha_em, &c.busca, c.medidas)) {
+        if mudou(&|a| (&a.abas, a.aba, a.pode, &a.trilha, &a.trilha_em, (&a.busca, a.nome_de), a.medidas) != (&c.abas, c.aba, c.pode, &c.trilha, &c.trilha_em, (&c.busca, c.nome_de), c.medidas)) {
             self.pintar_topo(c)?;
         }
         if mudou(&|a| (a.ordem, a.medidas) != (c.ordem, c.medidas)) {
@@ -787,6 +794,11 @@ impl Painel {
         let forte = if l.fraco { 0.55 } else { 1. };
         let lado = m.icone() as f32;
         folha.paint(w, m.linha, 1., |p: &mut Painter| {
+            if l.escolhida {
+                let r = rect(0., 0., w, m.linha).inset(m.u(2.), m.u(1.));
+                p.fill(r, m.u(10.), c.cores.acento.alpha(0.26));
+                p.stroke(r, m.u(10.), 1., c.cores.acento.alpha(0.5));
+            }
             let r = if m.grade { rect(((w - lado) / 2.).round(), m.u(10.), lado, lado) } else { rect(m.u(14.), ((m.linha - lado) / 2.).round(), lado, lado) };
             match &l.icone.pontos {
                 Some(b) if b.w as f32 <= lado && b.h as f32 <= lado && (b.w.max(b.h)) as f32 >= lado * 0.6 && !l.fraco => p.points_at(b.pontos(), r.x + ((lado - b.w as f32) / 2.).round(), r.y + ((lado - b.h as f32) / 2.).round()),
@@ -854,8 +866,8 @@ impl Painel {
             }
             let b = m.busca;
             p.fill(b, u(14.), Color::WHITE.alpha(0.08));
-            p.stroke(b, u(14.), 1., Color::WHITE.alpha(0.15));
-            letra(p, f.sinal_maior, "\u{E721}", rect(b.x, b.y, u(42.), b.h), cor.texto.alpha(0.72), Lado::Meio);
+            p.stroke(b, u(14.), 1., if c.nome_de.is_some() { cor.acento } else { Color::WHITE.alpha(0.15) });
+            letra(p, f.sinal_maior, if c.nome_de.is_some() { "\u{E70F}" } else { "\u{E721}" }, rect(b.x, b.y, u(42.), b.h), cor.texto.alpha(0.72), Lado::Meio);
             let r = rect(b.x + u(42.), b.y, b.w - u(56.), b.h);
             // Longo demais, mostra o fim: é onde se está digitando.
             let mut dito = c.busca.as_str();
@@ -864,7 +876,7 @@ impl Painel {
                 dito = &dito[n..];
             }
             if dito.is_empty() {
-                letra(p, f.normal, "Buscar nesta pasta", r, cor.texto.alpha(0.5), Lado::Esquerda);
+                letra(p, f.normal, c.nome_de.unwrap_or("Buscar nesta pasta"), r, cor.texto.alpha(0.5), Lado::Esquerda);
             } else {
                 letra(p, f.normal, dito, r, cor.texto, Lado::Esquerda);
             }
@@ -1009,7 +1021,7 @@ impl Painel {
             p.fill(r, m.u(20.), rgb(0x24201d).alpha(0.98));
             p.stroke(r, m.u(20.), 1., Color::WHITE.alpha(0.2));
             letra(p, f.normal, &q.titulo, rect(r.x + m.u(22.), r.y + m.u(14.), r.w - m.u(44.), m.u(32.)), cor.texto, Lado::Esquerda);
-            if let Some(b) = escrever_assim(f.pequena, &q.texto, (r.w - m.u(44.)) as i32, m.u(66.) as i32, cor.texto.alpha(0.75), DT_WORDBREAK | DT_EDITCONTROL) {
+            if let Some(b) = (!q.texto.is_empty()).then(|| ()).and_then(|()| escrever_assim(f.pequena, &q.texto, (r.w - m.u(44.)) as i32, m.u(66.) as i32, cor.texto.alpha(0.75), DT_WORDBREAK | DT_EDITCONTROL)) {
                 p.image_at(&b, r.x + m.u(22.), r.y + m.u(50.));
             }
             for (i, (nome, b)) in q.botoes.iter().zip(&botoes).enumerate() {

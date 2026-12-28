@@ -36,6 +36,7 @@ mod arranjo;
 mod arranjo_completar;
 mod telas_painel;
 mod arquivos;
+mod arquivos_acoes;
 mod arquivos_motor;
 mod arquivos_icones;
 mod arquivos_indice;
@@ -2498,6 +2499,10 @@ fn main() -> windows::core::Result<()> {
             nexus_fotos::run(dominio, jogo.parse().unwrap_or(0), id.parse().unwrap_or(0), std::path::Path::new(saida));
         }
         return Ok(());
+    }
+    // Copiar, mover e mandar para a Lixeira, sem administrador: ver `arquivos_acoes`.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(arquivos_acoes::ARG)) {
+        std::process::exit(std::env::args_os().nth(2).map_or(2, |p| arquivos_acoes::processo(std::path::Path::new(&p))));
     }
     if let Some(link) = std::env::args().skip_while(|a| a != "--nxm").nth(1) {
         nexus::recolher_link(&link);

@@ -1,5 +1,5 @@
-//! OS ARQUIVOS DO PC NUMA JANELA DO MATRIX: ver, buscar na pasta e abrir. Nada aqui apaga, move, copia nem
-//! muda o nome de nada.
+//! OS ARQUIVOS DO PC NUMA JANELA DO MATRIX: ver, buscar na pasta, abrir, copiar, mover, mudar o nome, criar
+//! pasta e mandar para a Lixeira. Quem mexe neles é `arquivos_acoes`, sem administrador.
 //!
 //! QUEM FAZ O QUÊ: `arquivos_motor` lê a pasta e a põe em ordem, `arquivos_icones` lê os ícones e as
 //! miniaturas, `arquivos_lugares` diz os lugares e os discos, `arquivos_vidro` desenha. Este sabe onde se
@@ -8,6 +8,7 @@
 //!
 //! ABERTA, ela tem a frente do Windows; perdeu a frente, fecha, como o menu Iniciar. Fechada, só os caminhos
 //! ficam: abrir de novo volta às mesmas abas, no mesmo lugar.
+use crate::arquivos_acoes::{self as acoes, Fazer, Fim};
 use crate::arquivos_icones::{self as icones, Icones};
 use crate::arquivos_lugares::{Grupo, Lugar};
 use crate::arquivos_motor::{self as motor, Aviso, Chegou, Dados, Erro, Leitura, Ordem, Vigia};
@@ -15,6 +16,7 @@ use crate::arquivos_vidro::{Cena, Imagem, Lateral, Linha, Medidas, Onde, Painel,
 use crate::barra_console::{Acao, Ancora};
 use crate::controller_glyphs::{Button, Family};
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -70,6 +72,8 @@ enum Volta {
     Ouvindo(usize, u64),
     Aviso(Aviso),
     Decidido(Decisao),
+    /// O que foi pedido, em quantos, e o número da área de transferência quando veio de lá.
+    Fez(Fazer, usize, Option<u32>, Fim),
 }
 
 /// O que fazer com um arquivo que só se conhece olhando dentro dele.
@@ -159,7 +163,15 @@ struct Janela {
     ponto: Option<(f32, f32)>,
     controle: bool,
     recado: String,
-    pergunta: Option<PathBuf>,
+    pergunta: Option<Questao>,
+    /// Quais dos lidos estão escolhidos. Nenhum: vale o que está em foco.
+    escolhidos: BTreeSet<u32>,
+    /// De onde o Shift estica a escolha.
+    desde: Option<usize>,
+    edita: Option<Edita>,
+    /// Este nome vai aparecer na lista, e é ele que se quer em foco.
+    esperado: Option<OsString>,
+    fazendo: usize,
     volta: usize,
     aberto_em: Instant,
     pintou_em: Instant,
@@ -167,6 +179,52 @@ struct Janela {
     pinturas: u32,
     mostradas: u32,
     falta_pintar: bool,
+}
+
+/// O que está no meio da janela, esperando uma escolha.
+#[derive(Clone, Debug, PartialEq)]
+enum Questao {
+    Instalar(PathBuf),
+    Menu(Vec<Opcao>),
+    Lixeira(Vec<PathBuf>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Opcao {
+    Abrir,
+    Escolher,
+    Copiar,
+    Recortar,
+    Colar,
+    Nome,
+    Lixeira,
+    NovaPasta,
+    NovaAba,
+}
+impl Opcao {
+    fn nome(self) -> &'static str {
+        match self {
+            Opcao::Abrir => "Abrir",
+            Opcao::Escolher => "Escolher vários",
+            Opcao::Copiar => "Copiar",
+            Opcao::Recortar => "Recortar",
+            Opcao::Colar => "Colar aqui",
+            Opcao::Nome => "Mudar o nome",
+            Opcao::Lixeira => "Mandar para a Lixeira",
+            Opcao::NovaPasta => "Nova pasta",
+            Opcao::NovaAba => "Nova aba",
+        }
+    }
+}
+
+/// Um nome sendo escrito, no campo da busca.
+#[derive(Clone, Debug, PartialEq)]
+struct Edita {
+    /// De quem; `None`: de uma pasta nova.
+    de: Option<PathBuf>,
+    texto: String,
+    /// A extensão não se mexe: sem ela o arquivo não abriria mais.
+    fim: String,
 }
 
 thread_local! {
@@ -404,6 +462,10 @@ unsafe fn criar(r: RECT) -> Result<HWND> {
 
 /* ---------------- os textos ---------------- */
 
+fn quantos(n: usize) -> String {
+    format!("{} {}", milhar(n), if n == 1 { "item" } else { "itens" })
+}
+
 fn milhar(n: usize) -> String {
     let s = n.to_string();
     let mut v = String::new();
@@ -556,7 +618,7 @@ impl Janela {
                 avisar(CHEGOU_ICONE);
             }
         });
-        Ok(Janela { hwnd, painel, medidas, lugar, m, a: Aberta::default(), busca: String::new(), lugares: Vec::new(), lateral_subiu: 0., icones, foco: None, sobre: None, apertou: None, clicou_em: None, ponto: None, controle, recado: String::new(), pergunta: None, volta: ancora.volta, ancora, aberto_em: Instant::now(), pintou_em: Instant::now(), pinturas: 0, mostradas: 0, falta_pintar: false })
+        Ok(Janela { hwnd, painel, medidas, lugar, m, a: Aberta::default(), busca: String::new(), lugares: Vec::new(), lateral_subiu: 0., icones, foco: None, sobre: None, apertou: None, clicou_em: None, ponto: None, controle, recado: String::new(), pergunta: None, escolhidos: BTreeSet::new(), desde: None, edita: None, esperado: None, fazendo: 0, volta: ancora.volta, ancora, aberto_em: Instant::now(), pintou_em: Instant::now(), pinturas: 0, mostradas: 0, falta_pintar: false })
     }
 
     fn aba(&mut self) -> &mut Aba {
@@ -647,6 +709,8 @@ impl Janela {
         self.busca.clear();
         self.recado.clear();
         self.pergunta = None;
+        self.escolhidos.clear();
+        (self.desde, self.edita, self.esperado) = (None, None, None);
         if matches!(self.foco, Some(Onde::Item(_))) {
             self.foco = None;
         }
@@ -685,13 +749,24 @@ impl Janela {
         let primeira = !self.a.chegou;
         let foco = if primeira { self.aba().aqui.foco.clone() } else { self.nome_em_foco() };
         let (era, n) = (match self.foco { Some(Onde::Item(i)) => Some(i), _ => None }, self.rolagem());
+        // Os escolhidos são os mesmos nomes, em outros lugares.
+        let escolhidos: std::collections::HashSet<OsString> = std::mem::take(&mut self.escolhidos).into_iter().filter(|_| !primeira).map(|i| self.a.dados.arquivo(i as usize)).collect();
         self.a.dados = dados;
         self.a.ordem = ordem;
         self.a.dos_dados = self.aqui().into();
         self.a.chegou = true;
         self.a.vistos = if self.busca.is_empty() { self.a.ordem.clone() } else { motor::filtrar(&self.a.dados, &self.a.ordem, &self.busca) };
+        if !escolhidos.is_empty() {
+            // Só os que se veem: o que sumiu da lista não pode ir junto numa ordem.
+            self.escolhidos = self.a.vistos.iter().copied().filter(|i| escolhidos.contains(&self.a.dados.arquivo(*i as usize))).collect();
+            self.desde = None;
+        }
         let i = foco.as_ref().and_then(|f| self.achar(f));
-        if let Some(i) = i.or(era.filter(|_| !primeira && self.total() > 0).map(|i| i.min(self.total().max(1) - 1))) {
+        if let Some(i) = self.esperado.as_ref().and_then(|n| self.achar(n)) {
+            self.esperado = None;
+            self.foco = Some(Onde::Item(i));
+            self.mostrar_o_foco();
+        } else if let Some(i) = i.or(era.filter(|_| !primeira && self.total() > 0).map(|i| i.min(self.total().max(1) - 1))) {
             if !primeira && era.is_some() || primeira && matches!(self.foco, None | Some(Onde::Item(_))) {
                 let na_vista = era.map(|e| (e / self.medidas.colunas) as i64 - n as i64);
                 self.foco = Some(Onde::Item(i));
@@ -740,6 +815,8 @@ impl Janela {
         let vistos = if caminho_digitado(&nova).is_some() { self.a.ordem.clone() } else { motor::filtrar(&self.a.dados, de, &nova) };
         self.a.vistos = vistos;
         self.busca = nova;
+        self.escolhidos.clear();
+        self.desde = None;
         self.aba().aqui.rolagem = 0;
         if matches!(self.foco, Some(Onde::Item(_))) {
             self.foco = None;
@@ -750,8 +827,9 @@ impl Janela {
         if self.pergunta.is_some() || self.a.lendo && !self.a.chegou {
             return;
         }
-        let mut s = self.busca.clone();
+        let mut s = self.edita.as_ref().map_or(&self.busca, |e| &e.texto).clone();
         match c {
+            '\u{8}' if s.is_empty() && self.edita.is_some() => return,
             '\u{8}' if s.is_empty() => {
                 // Sem nada para apagar, volta uma pasta, como no Explorer.
                 if !digitando() {
@@ -764,6 +842,11 @@ impl Janela {
             '\u{7f}' => s.truncate(s.trim_end().rfind(' ').map_or(0, |i| i + 1)),
             c if c.is_control() || s.chars().count() >= 200 || c == ' ' && s.is_empty() => return,
             c => s.push(c),
+        }
+        if let Some(e) = &mut self.edita {
+            e.texto = s;
+            self.recado.clear();
+            return self.repintar();
         }
         if self.busca.is_empty() {
             self.anotar();
@@ -884,8 +967,18 @@ impl Janela {
     }
 
     fn responder_pergunta(&mut self, botao: usize) -> Feito {
-        let Some(p) = self.pergunta.take() else { return Feito::default() };
+        let Some(q) = self.pergunta.take() else { return Feito::default() };
         self.foco = self.m.abas[self.m.aba].aqui.foco.clone().and_then(|f| self.achar(&f)).map(Onde::Item);
+        let p = match q {
+            Questao::Instalar(p) => p,
+            Questao::Menu(v) => return v.get(botao).map_or(Feito::default(), |o| self.opcao(*o)),
+            Questao::Lixeira(v) => {
+                if botao == 0 {
+                    self.fazer(Fazer::Lixeira, v, String::new(), None);
+                }
+                return Feito::default();
+            }
+        };
         match botao {
             0 => self.abrir_arquivo(p),
             1 => {
@@ -894,6 +987,221 @@ impl Janela {
             }
             _ => Feito::default(),
         }
+    }
+
+    fn botoes(&self) -> Vec<&'static str> {
+        match &self.pergunta {
+            Some(Questao::Instalar(_)) => BOTOES.to_vec(),
+            Some(Questao::Menu(v)) => v.iter().map(|o| o.nome()).collect(),
+            Some(Questao::Lixeira(_)) => vec!["Mandar para a Lixeira", "Cancelar"],
+            None => Vec::new(),
+        }
+    }
+    fn perguntar(&mut self, q: Questao, foco: usize) {
+        self.anotar();
+        // Sem item em foco, cancelar não pode voltar para o de outra hora.
+        if !matches!(self.foco, Some(Onde::Item(_))) {
+            self.aba().aqui.foco = None;
+        }
+        self.pergunta = Some(q);
+        self.foco = Some(Onde::Botao(foco));
+    }
+
+    /* ---- escolher e mexer ---- */
+
+    /// A lista na tela é mesmo a desta pasta?
+    fn pode_mexer(&self) -> bool {
+        self.a.chegou && self.a.erro.is_none() && self.a.dos_dados == self.aqui()
+    }
+    /// Em quem a ordem vale: os escolhidos, ou o que está em foco.
+    fn alvos(&self) -> Vec<PathBuf> {
+        if !self.pode_mexer() {
+            return Vec::new();
+        }
+        let em_foco = || match self.foco {
+            Some(Onde::Item(i)) => self.a.vistos.get(i).copied().into_iter().collect(),
+            _ => Vec::new(),
+        };
+        let v: Vec<u32> = if self.escolhidos.is_empty() { em_foco() } else { self.escolhidos.iter().copied().collect() };
+        v.into_iter().map(|i| self.a.dos_dados.join(self.a.dados.arquivo(i as usize))).collect()
+    }
+    fn alternar_escolha(&mut self, i: usize) {
+        if let Some(&n) = self.a.vistos.get(i).filter(|_| self.pode_mexer()) {
+            if !self.escolhidos.remove(&n) {
+                self.escolhidos.insert(n);
+            }
+            self.desde = Some(i);
+        }
+    }
+    /// Com o Shift: tudo entre o começo da escolha e `ate`.
+    fn esticar(&mut self, ate: usize) {
+        if self.pode_mexer() && ate < self.total() {
+            let de = self.desde.unwrap_or(ate).min(self.total() - 1);
+            self.desde = Some(de);
+            self.escolhidos = self.a.vistos[de.min(ate)..=de.max(ate)].iter().copied().collect();
+        }
+    }
+    fn largar_a_escolha(&mut self) {
+        self.escolhidos.clear();
+        self.desde = None;
+    }
+
+    fn abrir_menu(&mut self) {
+        if self.pergunta.is_some() || !self.a.chegou {
+            return;
+        }
+        let n = self.alvos().len();
+        let mut v = Vec::new();
+        if n > 0 {
+            if n == 1 && self.escolhidos.is_empty() {
+                v.extend([Opcao::Abrir, Opcao::Escolher]);
+            }
+            v.extend([Opcao::Copiar, Opcao::Recortar]);
+        }
+        if self.pode_mexer() && acoes::ha_na_area() {
+            v.push(Opcao::Colar);
+        }
+        if n == 1 {
+            v.push(Opcao::Nome);
+        }
+        if n > 0 {
+            v.push(Opcao::Lixeira);
+        }
+        if self.pode_mexer() {
+            v.push(Opcao::NovaPasta);
+        }
+        v.push(Opcao::NovaAba);
+        self.perguntar(Questao::Menu(v), 0);
+    }
+
+    fn opcao(&mut self, o: Opcao) -> Feito {
+        match o {
+            Opcao::Abrir => {
+                if let Some(Onde::Item(i)) = self.foco {
+                    return self.abrir_item(i);
+                }
+            }
+            Opcao::Escolher => {
+                if let Some(Onde::Item(i)) = self.foco {
+                    self.alternar_escolha(i);
+                }
+            }
+            Opcao::Copiar => self.para_a_area(false),
+            Opcao::Recortar => self.para_a_area(true),
+            Opcao::Colar => self.colar(),
+            Opcao::Nome => self.mudar_o_nome(),
+            Opcao::Lixeira => self.perguntar_da_lixeira(),
+            Opcao::NovaPasta => {
+                if self.pode_mexer() {
+                    self.editar(Edita { de: None, texto: "Nova pasta".into(), fim: String::new() });
+                }
+            }
+            Opcao::NovaAba => self.nova_aba(None),
+        }
+        Feito::default()
+    }
+
+    fn para_a_area(&mut self, mover: bool) {
+        let v = self.alvos();
+        if v.is_empty() {
+            return;
+        }
+        self.recado = if !acoes::por_na_area(self.hwnd, &v, mover) {
+            "O Windows não deixou copiar agora: tente de novo".into()
+        } else {
+            format!("{} para {}: abra a pasta e cole", quantos(v.len()), if mover { "mover" } else { "copiar" })
+        };
+    }
+    fn colar(&mut self) {
+        if !self.pode_mexer() {
+            return;
+        }
+        match acoes::da_area(self.hwnd) {
+            Some((v, mover)) => self.fazer(if mover { Fazer::Mover } else { Fazer::Copiar }, v, String::new(), mover.then(acoes::numero_da_area)),
+            None => self.recado = "Não há arquivos para colar".into(),
+        }
+    }
+    fn perguntar_da_lixeira(&mut self) {
+        let v = self.alvos();
+        if !v.is_empty() {
+            self.perguntar(Questao::Lixeira(v), 1);
+        }
+    }
+
+    fn mudar_o_nome(&mut self) {
+        let mut v = self.alvos();
+        let (Some(p), true) = (v.pop(), v.is_empty()) else { return };
+        let pasta = self.a.vistos.iter().find(|i| p.file_name() == Some(self.a.dados.arquivo(**i as usize).as_os_str())).is_some_and(|i| self.a.dados.itens[*i as usize].pasta());
+        let texto = |s: Option<&std::ffi::OsStr>| s.map_or(String::new(), |s| s.to_string_lossy().into_owned());
+        let e = if pasta { Edita { texto: texto(p.file_name()), fim: String::new(), de: Some(p) } } else { Edita { texto: texto(p.file_stem()), fim: p.extension().map_or(String::new(), |e| format!(".{}", e.to_string_lossy())), de: Some(p) } };
+        self.editar(e);
+    }
+    fn editar(&mut self, e: Edita) {
+        self.anotar();
+        self.recado.clear();
+        self.edita = Some(e);
+        pedir_teclado(self);
+    }
+    fn largar_o_nome(&mut self) {
+        if self.edita.take().is_some() {
+            self.recado.clear();
+            self.foco = self.m.abas[self.m.aba].aqui.foco.clone().and_then(|f| self.achar(&f)).map(Onde::Item);
+        }
+    }
+    fn confirmar_o_nome(&mut self) {
+        let Some(e) = self.edita.clone() else { return };
+        let nome = match acoes::nome_serve(&(e.texto.trim().to_string() + &e.fim)).and_then(|n| if e.texto.trim().is_empty() { Err("Escreva um nome") } else { Ok(n) }) {
+            Ok(n) => n,
+            Err(m) => return self.recado = m.into(),
+        };
+        let era = e.de.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
+        if era.as_deref() == Some(nome.as_str()) {
+            return self.largar_o_nome();
+        }
+        // Mudar só a caixa das letras é o mesmo arquivo.
+        let igual = |a: &str, b: &str| a.to_lowercase() == b.to_lowercase();
+        if !era.is_some_and(|x| igual(&x, &nome)) && (0..self.a.dados.itens.len()).any(|i| igual(&self.a.dados.nome(i), &nome)) {
+            return self.recado = "Já existe um com esse nome aqui".into();
+        }
+        self.largar_o_nome();
+        self.largar_a_escolha();
+        self.esperado = Some(nome.clone().into());
+        match e.de {
+            Some(p) => self.fazer(Fazer::Nome, vec![p], nome, None),
+            None => self.fazer(Fazer::Pasta, Vec::new(), nome, None),
+        }
+    }
+
+    fn fazer(&mut self, fazer: Fazer, itens: Vec<PathBuf>, nome: String, area: Option<u32>) {
+        self.fazendo += 1;
+        self.recado = match fazer {
+            Fazer::Copiar => "Copiando…",
+            Fazer::Mover => "Movendo…",
+            Fazer::Lixeira => "Mandando para a Lixeira…",
+            Fazer::Nome | Fazer::Pasta => "",
+        }.into();
+        let n = itens.len();
+        let p = acoes::Pedido { fazer, itens, para: self.aqui().into(), nome: nome.into() };
+        acoes::fazer(p, move |fim| responder(0, Volta::Fez(fazer, n, area, fim)));
+    }
+    fn fez(&mut self, fazer: Fazer, n: usize, area: Option<u32>, fim: Fim) {
+        self.fazendo = self.fazendo.saturating_sub(1);
+        if let (Some(a), Fim::Feito) = (area, fim) {
+            acoes::esvaziar_a_area(self.hwnd, a);
+        }
+        if fim != Fim::Feito {
+            self.esperado = None;
+        }
+        self.recado = match (fim, fazer) {
+            (Fim::Feito, Fazer::Copiar) => format!("{} {}", quantos(n), if n == 1 { "copiado" } else { "copiados" }),
+            (Fim::Feito, Fazer::Mover) => format!("{} {}", quantos(n), if n == 1 { "movido" } else { "movidos" }),
+            (Fim::Feito, Fazer::Lixeira) => format!("{} na Lixeira", quantos(n)),
+            (Fim::Feito, _) => String::new(),
+            (Fim::Parou, _) => "Parou antes do fim: o que já foi feito ficou".into(),
+            (Fim::Falhou, _) => "O Windows não conseguiu fazer isso".into(),
+            (Fim::SemDireitos, _) => "Nada foi feito: não deu para trabalhar sem administrador".into(),
+        };
+        self.marcar_releitura();
     }
 
     fn usar(&mut self, o: Onde) -> Feito {
@@ -934,6 +1242,10 @@ impl Janela {
 
     /// Enter com algo digitado: um caminho, ou o primeiro que a busca achou.
     fn enter(&mut self) -> Feito {
+        if self.edita.is_some() {
+            self.confirmar_o_nome();
+            return Feito::default();
+        }
         if let (Some(p), None | Some(Onde::Busca)) = (caminho_digitado(&self.busca), self.foco) {
             self.ir(p, false);
             return Feito::default();
@@ -958,7 +1270,11 @@ impl Janela {
     /// B e Esc: desfaz o último passo, do menor para o maior. `true`: fechar a janela.
     fn voltar(&mut self) -> bool {
         if self.pergunta.is_some() {
-            self.responder_pergunta(2);
+            self.responder_pergunta(usize::MAX);
+        } else if self.edita.is_some() {
+            self.largar_o_nome();
+        } else if !self.escolhidos.is_empty() {
+            self.largar_a_escolha();
         } else if !self.busca.is_empty() {
             self.buscar(String::new());
             let foco = self.aba().aqui.foco.clone();
@@ -1017,10 +1333,9 @@ impl Janela {
             let i = v.iter().position(|x| *x == o).unwrap_or(0) as i32;
             v[(i + d).clamp(0, v.len() as i32 - 1) as usize]
         };
-        if let Some(p) = &self.pergunta {
-            let _ = p;
+        if self.pergunta.is_some() {
             let i = if let Some(Onde::Botao(i)) = self.foco { i as i32 + dy } else { 0 };
-            return Onde::Botao(i.clamp(0, BOTOES.len() as i32 - 1) as usize);
+            return Onde::Botao(i.clamp(0, self.botoes().len().max(1) as i32 - 1) as usize);
         }
         let alto = self.do_alto();
         let abas: Vec<Onde> = (0..self.m.abas.len()).map(Onde::Aba).chain([Onde::NovaAba]).collect();
@@ -1078,7 +1393,7 @@ impl Janela {
             BuildHasherDefault::<DefaultHasher>::default().hash_one(&p.chave).max(1)
         };
         let tam = if t.pasta() { crate::arquivos_indice::tamanho_da_pasta(&caminho) } else { Some(t.tamanho) };
-        let mut l = Linha { nome: d.nome(i), tipo: tipo(&ext, t.pasta(), t.ligacao()), data: data(t.data), tamanho: tam.map_or(String::new(), tamanho), fraco: t.oculto(), ligacao: t.ligacao(), icone: Imagem { chave: numero(mini.as_ref().unwrap_or(&p)), ..Default::default() } };
+        let mut l = Linha { nome: d.nome(i), tipo: tipo(&ext, t.pasta(), t.ligacao()), data: data(t.data), tamanho: tam.map_or(String::new(), tamanho), fraco: t.oculto(), ligacao: t.ligacao(), escolhida: self.escolhidos.contains(&(i as u32)), icone: Imagem { chave: numero(mini.as_ref().unwrap_or(&p)), ..Default::default() } };
         if self.painel.pintada(self.pasta_na_tela(), &self.medidas, n, &l) {
             return l;
         }
@@ -1128,6 +1443,13 @@ impl Janela {
         if !self.recado.is_empty() {
             return self.recado.clone();
         }
+        if let Some(e) = &self.edita {
+            let fim = if e.fim.is_empty() { String::new() } else { format!(" (o {} continua)", e.fim) };
+            return format!("{}{fim}: Enter confirma, Esc desiste", if e.de.is_some() { "Escreva o nome novo" } else { "Escreva o nome da pasta" });
+        }
+        if !self.escolhidos.is_empty() {
+            return format!("{} {}", quantos(self.escolhidos.len()), if self.escolhidos.len() == 1 { "escolhido" } else { "escolhidos" });
+        }
         if self.a.erro.is_some() || !self.a.chegou {
             return String::new();
         }
@@ -1152,7 +1474,13 @@ impl Janela {
             return vec![(vec![Button::Accept], "Escolher"), (vec![Button::Back], "Cancelar")];
         }
         use Button::*;
-        let mut v = vec![(vec![Accept], "Abrir"), (vec![Back], "Voltar"), (vec![Alternate], "Ordem"), (vec![Search], "Buscar"), (vec![Menu], "Nova aba")];
+        if self.edita.is_some() {
+            return vec![(vec![Accept], "Confirmar"), (vec![Search], "Teclado"), (vec![Back], "Desistir")];
+        }
+        if !self.escolhidos.is_empty() {
+            return vec![(vec![Accept], "Escolher"), (vec![Menu], "Opções"), (vec![Back], "Largar"), (vec![LeftTrigger, RightTrigger], "Página")];
+        }
+        let mut v = vec![(vec![Accept], "Abrir"), (vec![Back], "Voltar"), (vec![Alternate], "Ordem"), (vec![Search], "Buscar"), (vec![Menu], "Opções")];
         if self.m.abas.len() > 1 {
             v.push((vec![LeftShoulder, RightShoulder], "Aba"));
         }
@@ -1183,7 +1511,8 @@ impl Janela {
             pode: [!a.atras.is_empty(), !a.frente.is_empty(), a.aqui.caminho.parent().is_some()],
             trilha_em: self.painel.medir_trilha(&trilha, &self.medidas),
             trilha,
-            busca: self.busca.clone(),
+            busca: self.edita.as_ref().map_or(&self.busca, |e| &e.texto).clone(),
+            nome_de: self.edita.as_ref().map(|e| if e.de.is_some() { "Nome novo" } else { "Nome da pasta" }),
             lateral: self.lateral(),
             lateral_subiu: 0.,
             ordem: (self.m.ordem as usize, self.m.inverso),
@@ -1196,10 +1525,18 @@ impl Janela {
             dicas: self.dicas(),
             controle: if PLAYSTATION.load(Ordering::Relaxed) { Family::PlayStation } else { Family::Xbox },
             foco: self.foco,
-            pergunta: self.pergunta.as_ref().map(|p| Pergunta {
-                titulo: p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-                texto: "O Matrix pode instalar este sozinho, na pasta de jogos. Se for um repack, as partes já usadas são apagadas enquanto ele instala: para guardar os arquivos, abra no Windows.".into(),
-                botoes: BOTOES.to_vec(),
+            pergunta: self.pergunta.as_ref().map(|q| {
+                let nome = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let (titulo, texto) = match q {
+                    Questao::Instalar(p) => (nome(p), "O Matrix pode instalar este sozinho, na pasta de jogos. Se for um repack, as partes já usadas são apagadas enquanto ele instala: para guardar os arquivos, abra no Windows.".into()),
+                    Questao::Menu(_) => {
+                        // Com a pergunta na frente, o foco é dela: o item é o anotado.
+                        let um = self.m.abas[self.m.aba].aqui.foco.as_ref().map(|n| n.to_string_lossy().into_owned());
+                        (if self.escolhidos.is_empty() { um.unwrap_or_else(|| nome_da(self.aqui())) } else { quantos(self.escolhidos.len()) }, String::new())
+                    }
+                    Questao::Lixeira(v) => (if let [p] = &v[..] { nome(p) } else { quantos(v.len()) }, "Vai para a Lixeira do Windows, de onde dá para restaurar. O que não couber nela o Windows pergunta antes de apagar.".into()),
+                };
+                Pergunta { titulo, texto, botoes: self.botoes() }
             }),
         };
         self.lateral_subiu = self.lateral_subiu.clamp(0., (cena.lateral_alta() - self.medidas.lateral.h).max(0.));
@@ -1280,6 +1617,11 @@ impl Janela {
                 pintar = true;
                 continue;
             }
+            if let Volta::Fez(fazer, n, area, fim) = v {
+                self.fez(fazer, n, area, fim);
+                pintar = true;
+                continue;
+            }
             if vez != self.a.vez {
                 continue;
             }
@@ -1344,11 +1686,9 @@ impl Janela {
                 Volta::Decidido(Decisao::Entrar(p)) => self.ir(p, true),
                 Volta::Decidido(Decisao::Abrir(p)) => feito = self.abrir_arquivo(p),
                 Volta::Decidido(Decisao::Oferecer(p)) => {
-                    self.anotar();
-                    self.pergunta = Some(p);
-                    self.foco = Some(Onde::Botao(0));
+                    self.perguntar(Questao::Instalar(p), 0);
                 }
-                Volta::Lugares(_) => {}
+                Volta::Lugares(_) | Volta::Fez(..) => {}
             }
         }
         if pintar {
@@ -1441,7 +1781,17 @@ pub fn entrada(kind: crate::input::Kind) -> Vec<Acao> {
         j.controle = true;
         let mut f = Feito::default();
         let livre = j.pergunta.is_none();
+        if j.edita.is_some() && !matches!(kind, Kind::Accept | Kind::Back | Kind::Search) {
+            return f;
+        }
         match kind {
+            Kind::Accept if j.edita.is_some() => j.confirmar_o_nome(),
+            // Escolhendo vários, o A marca; abrir é de um só.
+            Kind::Accept if livre && !j.escolhidos.is_empty() && matches!(j.foco, Some(Onde::Item(_))) => {
+                if let Some(Onde::Item(i)) = j.foco {
+                    j.alternar_escolha(i);
+                }
+            }
             Kind::Move(d) => {
                 let (dx, dy) = match d { Direction::Left => (-1, 0), Direction::Right => (1, 0), Direction::Up => (0, -1), Direction::Down => (0, 1) };
                 j.andar(dx, dy);
@@ -1457,7 +1807,7 @@ pub fn entrada(kind: crate::input::Kind) -> Vec<Acao> {
             Kind::Back => f.fecha = j.voltar(),
             Kind::Search if livre => pedir_teclado(j),
             Kind::Alternate if livre => j.ordenar(j.m.ordem.seguinte(), false),
-            Kind::Menu if livre => j.nova_aba(None),
+            Kind::Menu if livre => j.abrir_menu(),
             Kind::TabPrev | Kind::TabNext if livre && j.m.abas.len() > 1 => {
                 let n = j.m.abas.len();
                 j.trocar_aba((j.m.aba + if kind == Kind::TabNext { 1 } else { n - 1 }) % n);
@@ -1497,8 +1847,40 @@ fn tecla(j: &mut Janela, k: VIRTUAL_KEY, ctrl: bool, alt: bool, shift: bool) -> 
         j.repintar();
         return f;
     }
+    if j.edita.is_some() {
+        match k {
+            VK_RETURN => j.confirmar_o_nome(),
+            VK_ESCAPE => j.largar_o_nome(),
+            _ => return f,
+        }
+        j.repintar();
+        return f;
+    }
     let ultimo = j.total().max(1) - 1;
+    // Andar com o Shift estica a escolha, com o Ctrl a deixa como está, e sozinho a larga.
+    let anda = !alt && matches!(k, VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT | VK_HOME | VK_END);
+    if let (true, true, None, Some(Onde::Item(i))) = (anda, shift, j.desde, j.foco) {
+        j.desde = Some(i);
+    }
     match k {
+        VK_APPS => j.abrir_menu(),
+        VK_F10 if shift => j.abrir_menu(),
+        VK_F2 => j.mudar_o_nome(),
+        // O Shift+Delete do Explorer apaga de vez: aqui não há isso.
+        VK_DELETE if !digitando() => j.perguntar_da_lixeira(),
+        VK_C if ctrl => j.para_a_area(false),
+        VK_X if ctrl => j.para_a_area(true),
+        VK_V if ctrl => j.colar(),
+        VK_A if ctrl && j.pode_mexer() => {
+            j.escolhidos = j.a.vistos.iter().copied().collect();
+            j.desde = None;
+        }
+        VK_N if ctrl && shift => f = j.opcao(Opcao::NovaPasta),
+        VK_SPACE if ctrl => {
+            if let Some(Onde::Item(i)) = j.foco {
+                j.alternar_escolha(i);
+            }
+        }
         VK_LEFT if alt => drop(j.historico(true)),
         VK_RIGHT if alt => drop(j.historico(false)),
         VK_UP if alt => j.subir(),
@@ -1515,7 +1897,7 @@ fn tecla(j: &mut Janela, k: VIRTUAL_KEY, ctrl: bool, alt: bool, shift: bool) -> 
         // Digitando pelo controle, Enter leva ao que se achou: quem abre é o A.
         VK_RETURN if digitando() && caminho_digitado(&j.busca).is_none() => j.foco = (j.total() > 0).then_some(Onde::Item(0)),
         VK_RETURN => f = j.enter(),
-        VK_ESCAPE => f.fecha = j.pergunta.is_none() && j.busca.is_empty() || j.voltar(),
+        VK_ESCAPE => f.fecha = j.pergunta.is_none() && j.busca.is_empty() && j.escolhidos.is_empty() || j.voltar(),
         VK_TAB if ctrl => {
             let n = j.m.abas.len();
             j.trocar_aba((j.m.aba + if shift { n - 1 } else { 1 }) % n);
@@ -1531,6 +1913,13 @@ fn tecla(j: &mut Janela, k: VIRTUAL_KEY, ctrl: bool, alt: bool, shift: bool) -> 
         }
         _ => return f,
     }
+    if anda {
+        match j.foco {
+            Some(Onde::Item(i)) if shift => j.esticar(i),
+            _ if ctrl => {}
+            _ => j.largar_a_escolha(),
+        }
+    }
     j.repintar();
     f
 }
@@ -1541,15 +1930,41 @@ fn soltou(j: &mut Janela, onde: (f32, f32)) -> Feito {
     let fora = !j.painel.cena.as_ref().is_some_and(|c| c.no_painel(onde));
     // Só vale o que desceu e subiu no mesmo lugar.
     let Some(o) = agora.filter(|o| Some(*o) == apertou) else {
+        // Fora do menu, ele sai; fora de um nome sendo escrito, também.
+        if apertou.is_none() && !fora && (matches!(j.pergunta, Some(Questao::Menu(_))) || j.edita.is_some()) {
+            j.voltar();
+            j.repintar();
+            return Feito::default();
+        }
         // A sombra em volta também é da janela dele.
         return Feito { fecha: apertou.is_none() && fora, ..Default::default() };
     };
     let mut f = Feito::default();
+    if o == Onde::Busca && j.edita.is_some() {
+        return f;
+    }
+    j.largar_o_nome();
     match o {
+        Onde::Item(i) if apertada(VK_SHIFT) || apertada(VK_CONTROL) => {
+            j.clicou_em = None;
+            let era = if let Some(Onde::Item(e)) = j.foco { Some(e) } else { None };
+            j.foco = Some(o);
+            if apertada(VK_SHIFT) {
+                j.desde = j.desde.or(era);
+                j.esticar(i);
+            } else {
+                // O que só estava em foco entra na escolha, como no Explorer.
+                if let Some(e) = era.filter(|e| j.escolhidos.is_empty() && *e != i) {
+                    j.alternar_escolha(e);
+                }
+                j.alternar_escolha(i);
+            }
+        }
         Onde::Item(i) => {
             // Um clique escolhe, dois abrem.
             let duplo = j.clicou_em.take().is_some_and(|(q, t)| q == i && t.elapsed() < DUPLO);
             j.foco = Some(o);
+            j.largar_a_escolha();
             if duplo {
                 f = j.usar(o);
             } else {
@@ -1610,6 +2025,11 @@ unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 let entrou = j.ponto.replace(p).is_none();
                 j.sobre = j.em(p);
+                // Na pergunta, o cursor leva o foco.
+                if let Some(b @ Onde::Botao(_)) = j.sobre.filter(|b| !entrou && j.foco != Some(*b)) {
+                    j.foco = Some(b);
+                    j.repintar();
+                }
                 if j.apertou == Some(Onde::Rolagem) {
                     let r = j.medidas.rolagem_em(j.total(), p.1);
                     if r != j.rolagem() {
@@ -1668,6 +2088,34 @@ unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
                 let _ = ReleaseCapture();
             }
             pedir(f);
+            return LRESULT(0);
+        }
+        // O menu do item, ou o da pasta.
+        WM_RBUTTONUP => {
+            com(|j| {
+                j.controle = false;
+                if j.pergunta.is_some() {
+                    return;
+                }
+                j.largar_o_nome();
+                match j.em(ponto(j, lp)) {
+                    Some(Onde::Item(i)) => {
+                        // Num dos escolhidos, vale para todos.
+                        if j.a.vistos.get(i).is_none_or(|n| !j.escolhidos.contains(n)) {
+                            j.largar_a_escolha();
+                        }
+                        j.foco = Some(Onde::Item(i));
+                    }
+                    Some(_) => return,
+                    None if !j.painel.cena.as_ref().is_some_and(|c| c.no_painel(ponto(j, lp))) => return,
+                    None => {
+                        j.largar_a_escolha();
+                        j.foco = None;
+                    }
+                }
+                j.abrir_menu();
+                j.repintar();
+            });
             return LRESULT(0);
         }
         WM_MBUTTONUP => {
