@@ -17,7 +17,7 @@ use windows::core::*;
 use windows::Foundation::{IReference, PropertyValue, TimeSpan};
 use windows::Graphics::Effects::IGraphicsEffectSource;
 use windows::UI::Composition::*;
-use windows::Foundation::Numerics::{Vector2, Vector3};
+use windows::Foundation::Numerics::{Vector2, Vector3, Vector4};
 
 pub fn ui_color(c: Color) -> windows::UI::Color {
     let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -467,7 +467,12 @@ pub fn zoom(v: &impl Interface, from: Option<f32>, to: f32, time: Duration) -> R
     }
     a.InsertKeyFrameWithEasingFunction(1.0, to, &ease(&c)?)?;
     a.SetDuration(span(time.max(Duration::from_millis(1))))?;
-    SIDES.iter().try_for_each(|n| v.StartAnimation(n, &a))
+    SIDES.iter().try_for_each(|n| {
+        let de = from.or_else(|| valor_agora(&v, n)).unwrap_or(1.);
+        v.StartAnimation(n, &a)?;
+        rastrear_chaves(&v, n, time, vec![(0., de, None), (1., to, Some(CHEGA))]);
+        Ok(())
+    })
 }
 
 /// Set one number of something that may be moving, at once. An animation surely takes the place of
@@ -479,13 +484,17 @@ pub fn put(o: &impl Interface, name: &HSTRING, v: f32) -> Result<()> {
     a.InsertKeyFrame(0.0, v)?;
     a.InsertKeyFrame(1.0, v)?;
     a.SetDuration(span(Duration::from_millis(1)))?;
-    o.StartAnimation(name, &a)
+    o.StartAnimation(name, &a)?;
+    rastrear(&o, name, Curso::Mola(Animated::new(v)));
+    Ok(())
 }
 
 /* A MOLA QUE DERRUBAVA O COMPOSITOR DO WINDOWS (28/12/2026). Sem valor inicial, quem o lê é o dwm.exe, no quadro
  * seguinte, e ele não confere se o dono do número ainda existe (`SampleInitialValueAndFinalValueIfNecessary`,
  * em dwmcore.dll): uma janela fechada logo depois de começar uma mola derrubava a tela inteira por um instante.
- * O dono fica vivo aqui até bem depois desse quadro. */
+ * Segurar o dono não basta, porque o programa pode acabar com ele junto. Com os DOIS valores dados, a mesma
+ * função sai na primeira linha e não lê nada: `go` manda sempre os dois. Para isso é preciso saber onde a coisa
+ * está no meio do caminho, e é o que o RASTRO guarda. Segurar ficou só para o número que não se sabe ler. */
 const SEGURAR: Duration = Duration::from_millis(500);
 /// Em quanto tempo, com certeza, nada mais está seguro aqui.
 pub const SEGUROU_MS: u32 = 2 * SEGURAR.as_millis() as u32 + 50;
@@ -522,43 +531,211 @@ unsafe extern "system" fn soltar_seguros(_: windows::Win32::Foundation::HWND, _:
     drop(velhos);
 }
 
+/* O RASTRO: o que está em movimento, para saber onde está sem perguntar ao compositor. São oito números guardados no
+ * PRÓPRIO OBJETO (`Properties`, 0,2 µs cada escrita): nascem e somem com ele, sem lista daqui para limpar. Estes
+ * objetos não têm referência fraca (0x80004002), e uma forte os deixaria vivos. */
+enum Curso {
+    Mola(Animated),
+    /// Quadros-chave: desde quando, quanto dura, e os quadros.
+    Chaves(Instant, Duration, Vec<Chave>),
+}
+/// Quando (0 a 1), o valor, e a curva que chega ali (sem ela, reta).
+pub type Chave = (f32, f32, Option<[f32; 4]>);
+thread_local! {
+    /// Os quadros-chave em andamento, pelo número anotado no objeto. Saem quando acabam: dali em diante vale o fim.
+    static CHAVES: RefCell<(u32, Vec<(u32, Curso)>)> = const { RefCell::new((0, Vec::new())) };
+}
+fn inicio() -> Instant {
+    static I: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *I.get_or_init(Instant::now)
+}
+
+/// `CreateCubicBezierEasingFunction`, no instante `t` (0 a 1).
+fn curva([x1, y1, x2, y2]: [f32; 4], t: f32) -> f32 {
+    let em = |a: f32, b: f32, s: f32| 3. * (1. - s) * (1. - s) * s * a + 3. * (1. - s) * s * s * b + s * s * s;
+    let (mut de, mut ate) = (0f32, 1f32);
+    for _ in 0..20 {
+        let m = (de + ate) / 2.;
+        if em(x1, x2, m) < t { de = m } else { ate = m }
+    }
+    em(y1, y2, (de + ate) / 2.)
+}
+
+impl Curso {
+    /// Onde está, e com que velocidade (só as molas a passam adiante).
+    fn em(&self, agora: Instant) -> (f32, f32) {
+        match self {
+            Curso::Mola(a) => a.at(agora),
+            Curso::Chaves(desde, dura, v) => {
+                let t = agora.saturating_duration_since(*desde).as_secs_f32() / dura.as_secs_f32().max(1e-6);
+                let i = v.iter().position(|c| c.0 > t).unwrap_or(v.len());
+                match (i.checked_sub(1).map(|a| v[a]), v.get(i)) {
+                    (Some(a), Some(b)) => {
+                        let k = (t - a.0) / (b.0 - a.0).max(1e-6);
+                        (a.1 + (b.1 - a.1) * b.2.map_or(k, |c| curva(c, k)), 0.)
+                    }
+                    (Some(a), None) => (a.1, 0.),
+                    (None, b) => (b.map_or(0., |b| b.1), 0.),
+                }
+            }
+        }
+    }
+}
+
+/// O número que o programa pôs ali por último, sem o que está em movimento.
+fn ler(o: &CompositionObject, nome: &HSTRING) -> Option<f32> {
+    if let Ok(p) = o.cast::<CompositionPropertySet>() {
+        let mut v = 0.;
+        return (p.TryGetScalar(nome, &mut v).ok()? == CompositionGetValueStatus::Succeeded).then_some(v);
+    }
+    let nome = nome.to_string_lossy();
+    let (parte, eixo) = nome.split_once('.').unwrap_or((&nome, ""));
+    let v2 = |v: Vector2| match eixo { "X" => Some(v.X), "Y" => Some(v.Y), _ => None };
+    let v3 = |v: Vector3| v2(Vector2 { X: v.X, Y: v.Y });
+    if let Ok(v) = o.cast::<Visual>() {
+        return match parte {
+            "Offset" => v3(v.Offset().ok()?),
+            "Scale" => v3(v.Scale().ok()?),
+            "Size" => v2(v.Size().ok()?),
+            "Opacity" => v.Opacity().ok(),
+            _ => None,
+        };
+    }
+    if let Ok(g) = o.cast::<CompositionRoundedRectangleGeometry>() {
+        return match parte {
+            "Offset" => v2(g.Offset().ok()?),
+            "Size" => v2(g.Size().ok()?),
+            "CornerRadius" => v2(g.CornerRadius().ok()?),
+            _ => None,
+        };
+    }
+    let b = o.cast::<CompositionSurfaceBrush>().ok()?;
+    match parte {
+        "Offset" => v2(b.Offset().ok()?),
+        "Scale" => v2(b.Scale().ok()?),
+        _ => None,
+    }
+}
+fn nomes(nome: &HSTRING) -> [HSTRING; 2] {
+    // Só letras, números e `_`: com um ponto o Windows recusa.
+    let n = nome.to_string_lossy().replace('.', "_");
+    ["a", "b"].map(|f| HSTRING::from(format!("rastro_{n}_{f}")))
+}
+
+/// Onde este número está agora, e com que velocidade. `None`: não se sabe ler.
+fn onde(o: &CompositionObject, nome: &HSTRING, agora: Instant) -> Option<(f32, f32)> {
+    let lido = ler(o, nome)?;
+    let visto = || {
+        let (p, [na, nb]) = (o.Properties().ok()?, nomes(nome));
+        let (mut a, mut b) = (Vector4::default(), Vector4::default());
+        let achou = |r: Result<CompositionGetValueStatus>| r.is_ok_and(|s| s == CompositionGetValueStatus::Succeeded);
+        // O que o programa lia ali ao começar. Se mudou, alguém pôs outro valor direto, e vale o dele.
+        if !achou(p.TryGetVector4(&na, &mut a)) || !achou(p.TryGetVector4(&nb, &mut b)) || b.Y != lido {
+            return None;
+        }
+        if a.W < 0. {
+            return Some(CHAVES.with(|c| c.borrow().1.iter().find(|c| c.0 == -a.W as u32).map(|c| c.1.em(agora))).unwrap_or((a.Z, 0.)));
+        }
+        let desde = inicio() + Duration::from_micros(((b.Z as u64) << 20) + b.W as u64);
+        Some(Animated::partindo(a.X, a.Y, a.Z, Spring::new(a.W, b.X), desde).at(agora))
+    };
+    Some(visto().unwrap_or((lido, 0.)))
+}
+fn rastrear(o: &CompositionObject, nome: &HSTRING, curso: Curso) {
+    let (Some(lido), Ok(p)) = (ler(o, nome), o.Properties()) else { return };
+    let (a, b) = match curso {
+        Curso::Mola(m) => {
+            let (de, v, para, s, desde) = m.partes();
+            // Em dois números, porque um só não guarda os microssegundos de um dia inteiro.
+            let t = desde.saturating_duration_since(inicio()).as_micros() as u64;
+            (Vector4 { X: de, Y: v, Z: para, W: s.omega }, Vector4 { X: s.zeta, Y: lido, Z: (t >> 20) as f32, W: (t & 0xF_FFFF) as f32 })
+        }
+        Curso::Chaves(desde, dura, v) => {
+            let fim = v.last().map_or(lido, |c| c.1);
+            let n = CHAVES.with(|c| {
+                let mut c = c.borrow_mut();
+                c.1.retain(|c| matches!(&c.1, Curso::Chaves(d, q, _) if d.elapsed() < *q));
+                // Cabe exato num número destes.
+                c.0 = c.0 % 0xFF_FFFF + 1;
+                let n = c.0;
+                c.1.push((n, Curso::Chaves(desde, dura, v)));
+                n
+            });
+            (Vector4 { X: 0., Y: 0., Z: fim, W: -(n as f32) }, Vector4 { X: 0., Y: lido, Z: 0., W: 0. })
+        }
+    };
+    let [na, nb] = nomes(nome);
+    let r = p.InsertVector4(&na, a).and_then(|()| p.InsertVector4(&nb, b));
+    assert!(!cfg!(test) || r.is_ok(), "{nome}: {r:?}");
+}
+/// Um movimento por quadros-chave que uma mola pode interromper.
+pub fn rastrear_chaves(o: &impl Interface, nome: &HSTRING, dura: Duration, chaves: Vec<Chave>) {
+    if let Ok(o) = o.cast::<CompositionObject>() {
+        rastrear(&o, nome, Curso::Chaves(Instant::now(), dura, chaves));
+    }
+}
+/// Onde está, para quem começa outro movimento dali.
+pub fn valor_agora(o: &impl Interface, nome: &HSTRING) -> Option<f32> {
+    onde(&o.cast().ok()?, nome, Instant::now()).map(|v| v.0)
+}
+
 /// Send one number of something to a value: on a spring that starts from where it is, as fast as it
 /// moves, or from `from`; without a spring at once. It sets out `after` a while.
 pub fn go(o: &impl Interface, name: &HSTRING, from: Option<f32>, to: f32, on: Option<Spring>, after: Duration) -> Result<()> {
+    mola(o, name, from, 0., to, on, after)
+}
+/// O mesmo, com um empurrão: `mais`, se houver, é a velocidade com que parte, no lugar da que já tinha.
+pub fn mola(o: &impl Interface, name: &HSTRING, from: Option<f32>, mais: f32, to: f32, on: Option<Spring>, after: Duration) -> Result<()> {
     let o: CompositionObject = o.cast()?;
     let c = o.Compositor()?;
+    let agora = Instant::now();
+    let Some(s) = on else { return put(&o, name, to) };
+    let de = from.map(|f| (f, 0.)).or_else(|| onde(&o, name, agora)).map(|(x, v)| (x, if mais == 0. { v } else { mais }));
     // A spring without a way to go would not even start, and leave everything as it is.
-    let Some(s) = on.filter(|_| from != Some(to)) else {
+    if de.is_some_and(|(x, v)| (x - to).abs() < 1e-4 && v.abs() < 1e-3) {
         return put(&o, name, to);
-    };
+    }
     let a = c.CreateSpringScalarAnimation()?;
     a.SetDampingRatio(s.zeta)?;
     a.SetPeriod(span(s.period()))?;
     a.SetFinalValue(&single(to)?)?;
-    match from {
-        Some(f) => a.SetInitialValue(&single(f)?)?,
-        None => segurar(&o),
+    match de {
+        Some((x, v)) => {
+            a.SetInitialValue(&single(x)?)?;
+            a.SetInitialVelocity(v)?;
+        }
+        None => {
+            assert!(!cfg!(test), "não se sabe ler {name}");
+            a.SetInitialVelocity(mais)?;
+            segurar(&o);
+        }
     }
     if !after.is_zero() {
         a.SetDelayTime(span(after))?;
         a.SetDelayBehavior(AnimationDelayBehavior::SetInitialValueBeforeDelay)?;
     }
-    o.StartAnimation(name, &a)
+    o.StartAnimation(name, &a)?;
+    if let Some((x, v)) = de {
+        rastrear(&o, name, Curso::Mola(Animated::partindo(x, v, to, s, agora + after)));
+    }
+    Ok(())
 }
 pub fn scale(v: &impl Interface, from: Option<f32>, to: f32, on: Option<Spring>, after: Duration) -> Result<()> {
     SIDES.iter().try_for_each(|n| go(v, n, from, to, on, after))
 }
 
 /// Quick start, long soft landing.
+const CHEGA: [f32; 4] = [0.16, 1.0, 0.3, 1.0];
 pub fn ease(c: &Compositor) -> Result<CubicBezierEasingFunction> {
-    c.CreateCubicBezierEasingFunction(Vector2 { X: 0.16, Y: 1.0 }, Vector2 { X: 0.3, Y: 1.0 })
+    let [x1, y1, x2, y2] = CHEGA;
+    c.CreateCubicBezierEasingFunction(Vector2 { X: x1, Y: y1 }, Vector2 { X: x2, Y: y2 })
 }
 
 #[cfg(test)]
 mod testes_da_mola {
     use super::*;
 
-    /// O dono de uma mola sem valor inicial sobrevive a quem o largou, e só por um instante.
+    /// Quem se segura sobrevive a quem o largou, e só por um instante.
     #[test]
     fn o_dono_da_mola_fica_ate_o_quadro_seguinte() {
         use windows::Win32::UI::WindowsAndMessaging::*;
@@ -571,8 +748,8 @@ mod testes_da_mola {
             (u.vtable().Release)(u.as_raw())
         };
         let antes = donos(&v);
-        go(&v, h!("Offset.X"), None, 50., Some(Spring::new(20., 1.)), Duration::ZERO).unwrap();
-        go(&v, h!("Offset.Y"), None, 50., Some(Spring::new(20., 1.)), Duration::ZERO).unwrap();
+        segurar(&v.cast().unwrap());
+        segurar(&v.cast().unwrap());
         assert_eq!(SEGUROS.with(|s| s.borrow().len()), 1, "as duas molas são do mesmo dono");
         assert_eq!(donos(&v), antes + 1, "seguro");
         let ate = Instant::now() + Duration::from_millis(SEGUROU_MS as u64 + 100);
@@ -587,5 +764,95 @@ mod testes_da_mola {
         }
         assert_eq!(donos(&v), antes, "e depois se solta");
         assert_eq!(SEGUROS.with(|s| s.borrow().len()), 0);
+    }
+
+    fn visual() -> (ContainerVisual, CompositionObject) {
+        let v = crate::barra_vidro::compositor().expect("o compositor").compositor.CreateContainerVisual().unwrap();
+        (v.clone(), v.cast().unwrap())
+    }
+    const S: Spring = Spring::new(15., 0.6);
+
+    /// O número de partida sai certo no meio do caminho, com a velocidade, e vale o que se pôs direto.
+    #[test]
+    fn a_mola_sabe_de_onde_parte() {
+        let (v, o) = visual();
+        let n = h!("Offset.X");
+        v.SetOffset(Vector3 { X: 7., Y: 0., Z: 0. }).unwrap();
+        assert_eq!(onde(&o, n, Instant::now()), Some((7., 0.)), "nunca se mexeu");
+        let t = Instant::now();
+        go(&v, n, None, 107., Some(S), Duration::ZERO).unwrap();
+        let (x, vel) = onde(&o, n, t + Duration::from_millis(60)).unwrap();
+        let (cx, cv) = S.sample(7., 0., 107., 0.06);
+        assert!((x - cx).abs() < 3. && (vel - cv).abs() < 60., "{x} {cx} {vel} {cv}");
+        assert_eq!(onde(&o, n, t + Duration::from_secs(5)), Some((107., 0.)), "chegou");
+        // De volta antes de chegar: não salta.
+        std::thread::sleep(Duration::from_millis(60));
+        let antes = onde(&o, n, Instant::now()).unwrap();
+        go(&v, n, None, 7., Some(S), Duration::ZERO).unwrap();
+        let depois = onde(&o, n, Instant::now()).unwrap();
+        assert!(antes.0 > 20. && (antes.0 - depois.0).abs() < 8. && depois.1 > 0., "{antes:?} {depois:?}");
+        v.SetOffset(Vector3 { X: 40., Y: 0., Z: 0. }).unwrap();
+        assert_eq!(onde(&o, n, Instant::now()), Some((40., 0.)), "posto direto");
+        put(&v, n, 3.).unwrap();
+        assert_eq!(onde(&o, n, Instant::now()), Some((3., 0.)));
+    }
+
+    #[test]
+    fn os_quadros_chave_tambem() {
+        let (v, o) = visual();
+        zoom(&v, Some(0.5), 1., Duration::from_millis(100)).unwrap();
+        let t = Instant::now();
+        let meio = onde(&o, h!("Scale.X"), t + Duration::from_millis(30)).unwrap().0;
+        assert!((0.75..0.99).contains(&meio), "a curva começa rápida: {meio}");
+        assert_eq!(onde(&o, h!("Scale.Y"), t + Duration::from_secs(1)), Some((1., 0.)));
+        assert!((curva([0., 0., 1., 1.], 0.3) - 0.3).abs() < 1e-3 && curva(CHEGA, 1.) > 0.999);
+    }
+
+    /// Todos os que se movem no Matrix se sabem ler, e os quadros-chave que acabaram saem.
+    #[test]
+    fn todo_dono_se_le_e_o_que_acabou_sai() {
+        let c = crate::barra_vidro::compositor().expect("o compositor").compositor.clone();
+        let p = c.CreatePropertySet().unwrap();
+        assert_eq!(ler(&p.cast().unwrap(), h!("k")), None);
+        p.InsertScalar(h!("k"), 2.).unwrap();
+        assert_eq!(ler(&p.cast().unwrap(), h!("k")), Some(2.));
+        let g = c.CreateRoundedRectangleGeometry().unwrap();
+        g.SetSize(Vector2 { X: 5., Y: 6. }).unwrap();
+        assert_eq!([h!("Size.X"), h!("Size.Y"), h!("Offset.Y")].map(|n| ler(&g.cast().unwrap(), n)), [Some(5.), Some(6.), Some(0.)]);
+        let b = c.CreateSurfaceBrush().unwrap();
+        assert_eq!([h!("Scale.X"), h!("Offset.Y")].map(|n| ler(&b.cast().unwrap(), n)), [Some(1.), Some(0.)]);
+        for i in 0..200 {
+            let (v, o) = visual();
+            assert_eq!(onde(&o, h!("Scale.X"), Instant::now()), Some((1., 0.)), "um novo no lugar de outro");
+            zoom(&v, None, i as f32 + 2., Duration::from_millis(1)).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+            assert_eq!(onde(&o, h!("Scale.X"), Instant::now()), Some((i as f32 + 2., 0.)));
+        }
+        assert!(CHAVES.with(|c| c.borrow().1.len()) <= 2);
+        // Num dia de uso, ainda ao milésimo.
+        let (v, o) = visual();
+        let t = inicio() + Duration::from_secs(100_000);
+        rastrear(&o, h!("Offset.X"), Curso::Mola(Animated::partindo(0., 0., 100., S, t)));
+        let (x, _) = onde(&o, h!("Offset.X"), t + Duration::from_millis(50)).unwrap();
+        assert!((x - S.sample(0., 0., 100., 0.05).0).abs() < 0.05, "{x}");
+        drop(v);
+    }
+
+    /// Nenhuma mola nasce por fora: a que nascer sem o valor inicial derruba o dwm.exe.
+    #[test]
+    fn molas_so_por_aqui() {
+        fn ver(d: &std::path::Path, achou: &mut Vec<String>) {
+            for f in std::fs::read_dir(d).unwrap().flatten().map(|f| f.path()) {
+                if f.is_dir() {
+                    ver(&f, achou);
+                } else if f.extension().is_some_and(|e| e == "rs") {
+                    let n = std::fs::read_to_string(&f).unwrap().matches(concat!("CreateSpring", "ScalarAnimation()")).count();
+                    achou.extend((n > 0).then(|| format!("{} {n}", f.file_name().unwrap().to_string_lossy())));
+                }
+            }
+        }
+        let mut v = Vec::new();
+        ver(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut v);
+        assert_eq!(v, ["vidro.rs 2"]);
     }
 }

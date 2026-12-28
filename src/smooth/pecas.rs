@@ -160,15 +160,20 @@ pub fn hop(v: &Visual, up: f32, time: Duration) -> Result<()> {
         return Ok(());
     }
     let c = v.Compositor()?;
-    let rise = c.CreateCubicBezierEasingFunction(Vector2 { X: 0.2, Y: 0.75 }, Vector2 { X: 0.45, Y: 1.0 })?;
-    let fall = c.CreateCubicBezierEasingFunction(Vector2 { X: 0.55, Y: 0.0 }, Vector2 { X: 0.8, Y: 0.25 })?;
-    let move_through = |name: &HSTRING, keys: &[(f32, f32, &CubicBezierEasingFunction)]| -> Result<()> {
+    const RISE: [f32; 4] = [0.2, 0.75, 0.45, 1.0];
+    const FALL: [f32; 4] = [0.55, 0.0, 0.8, 0.25];
+    let easing = |[x1, y1, x2, y2]: [f32; 4]| c.CreateCubicBezierEasingFunction(v2(x1, y1), v2(x2, y2));
+    let ((rise, fall), at_rest) = ((RISE, FALL), |name: &HSTRING| super::vidro::valor_agora(v, name).unwrap_or(0.0));
+    let move_through = |name: &HSTRING, keys: &[(f32, f32, &[f32; 4])]| -> Result<()> {
+        let was = at_rest(name);
         let a = c.CreateScalarKeyFrameAnimation()?;
         for (t, x, e) in keys {
-            a.InsertKeyFrameWithEasingFunction(*t, *x, *e)?;
+            a.InsertKeyFrameWithEasingFunction(*t, *x, &easing(**e)?)?;
         }
         a.SetDuration(span(time))?;
-        v.StartAnimation(name, &a)
+        v.StartAnimation(name, &a)?;
+        super::vidro::rastrear_chaves(v, name, time, std::iter::once((0.0, was, None)).chain(keys.iter().map(|(t, x, e)| (*t, *x, Some(**e)))).collect());
+        Ok(())
     };
     move_through(h!("Offset.Y"), &[(0.08, 0.0, &fall), (0.36, -up, &rise), (0.64, 0.0, &fall), (0.80, -up * 0.16, &rise), (1.0, 0.0, &fall)])?;
     move_through(h!("Scale.X"), &[(0.08, 1.08, &fall), (0.24, 0.95, &rise), (0.60, 0.98, &fall), (0.70, 1.10, &rise), (1.0, 1.0, &rise)])?;
@@ -177,12 +182,7 @@ pub fn hop(v: &Visual, up: f32, time: Duration) -> Result<()> {
 /// Sink by about `down` pixels and come back up: what it stands for went away.
 pub fn dip(v: &Visual, down: f32, on: Option<Spring>) -> Result<()> {
     let Some(s) = on else { return Ok(()) };
-    let a = v.Compositor()?.CreateSpringScalarAnimation()?;
-    a.SetDampingRatio(s.zeta)?;
-    a.SetPeriod(span(s.period()))?;
-    a.SetFinalValue(&single(0.0)?)?;
-    a.SetInitialVelocity(down * s.omega * 1.7)?;
-    v.StartAnimation(h!("Offset.Y"), &a)?;
+    super::vidro::mola(v, h!("Offset.Y"), None, down * s.omega * 1.7, 0.0, on, Duration::ZERO)?;
     scale(v, None, 1.0, on, Duration::ZERO)
 }
 

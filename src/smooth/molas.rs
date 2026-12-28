@@ -83,6 +83,13 @@ impl Animated {
     pub fn new(value: f32) -> Self {
         Self { spring: Spring::new(15.0, 1.0), from: value, velocity: 0.0, target: value, start: Instant::now(), instant: true }
     }
+    /// A que já parte de `from` com esta velocidade.
+    pub fn partindo(from: f32, velocity: f32, target: f32, spring: Spring, start: Instant) -> Self {
+        Self { spring, from, velocity, target, start, instant: false }
+    }
+    pub fn partes(&self) -> (f32, f32, f32, Spring, Instant) {
+        (self.from, self.velocity, self.target, self.spring, self.start)
+    }
     pub fn target(&self) -> f32 {
         self.target
     }
