@@ -251,27 +251,13 @@ fn system32(nome: &str) -> PathBuf {
     PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("System32").join(nome)
 }
 
-/// O COM valendo em qualquer thread deste processo, sem mexer nas que já escolheram o seu.
-pub fn mta() {
-    static UMA_VEZ: std::sync::Once = std::sync::Once::new();
-    UMA_VEZ.call_once(|| unsafe { let _ = windows::Win32::System::Com::CoIncrementMTAUsage(); });
-}
+pub use crate::agendador::mta;
+use crate::agendador::raiz as agendador;
 
-/// A raiz do Agendador do Windows, pela API dele: o `schtasks.exe` é um programa a mais para abrir.
-fn agendador() -> windows::core::Result<windows::Win32::System::TaskScheduler::ITaskFolder> {
-    use windows::core::{BSTR, VARIANT};
-    use windows::Win32::System::{Com::*, TaskScheduler::*};
-    mta();
-    unsafe {
-        let servico: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)?;
-        servico.Connect(&VARIANT::default(), &VARIANT::default(), &VARIANT::default(), &VARIANT::default())?;
-        servico.GetFolder(&BSTR::from("\\"))
-    }
-}
 /// Uma tarefa daqui, da raiz: `Vitrine\Login`.
-fn caminho(tarefa: &str) -> windows::core::BSTR { format!("{}\\{tarefa}", TAREFA_PASTA.trim_start_matches('\\')).into() }
-fn tem(tarefa: &str) -> bool { agendador().and_then(|a| unsafe { a.GetTask(&caminho(tarefa)) }).is_ok() }
-fn apagar(tarefa: &str) -> Result<(), String> { agendador().and_then(|a| unsafe { a.DeleteTask(&caminho(tarefa), 0) }).map_err(|e| e.message()) }
+fn caminho(tarefa: &str) -> String { format!("{}\\{tarefa}", TAREFA_PASTA.trim_start_matches('\\')) }
+fn tem(tarefa: &str) -> bool { agendador().and_then(|a| unsafe { a.GetTask(&caminho(tarefa).into()) }).is_ok() }
+fn apagar(tarefa: &str) -> Result<(), String> { crate::agendador::apagar(&caminho(tarefa)) }
 /// Roda agora uma tarefa, pelo caminho inteiro dela.
 pub fn rodar_tarefa(tarefa: &str) -> Result<(), String> {
     agendador().and_then(|a| unsafe { a.GetTask(&tarefa.trim_start_matches('\\').into())?.Run(&windows::core::VARIANT::default()) }).map(|_| ()).map_err(|e| e.message())
@@ -301,7 +287,7 @@ pub fn registrar_celular(exe: &Path, shell: &Path) -> Result<(), String> {
     criar(exe, TAREFA_CELULAR, |sid, exe| xml_do_celular(sid, exe, shell))
 }
 /// Abre o serviço agora, pela tarefa: nasce sem administrador, mesmo pedido daqui.
-pub fn rodar_celular() -> Result<(), String> { rodar_tarefa(&caminho(TAREFA_CELULAR).to_string()) }
+pub fn rodar_celular() -> Result<(), String> { rodar_tarefa(&caminho(TAREFA_CELULAR)) }
 pub fn tem_celular() -> bool { tem(TAREFA_CELULAR) }
 pub fn remover_celular() { let _ = apagar(TAREFA_CELULAR); }
 
@@ -312,14 +298,7 @@ fn criar(shell: &Path, tarefa: &str, montar: impl Fn(&str, &Path) -> String) -> 
     gravar(tarefa, &montar(&sid, shell))
 }
 
-fn gravar(tarefa: &str, xml: &str) -> Result<(), String> {
-    use windows::core::{BSTR, VARIANT};
-    use windows::Win32::System::TaskScheduler::*;
-    // A conta e o tipo de logon já estão no XML.
-    agendador().and_then(|a| unsafe {
-        a.RegisterTask(&caminho(tarefa), &BSTR::from(xml), TASK_CREATE_OR_UPDATE.0, &VARIANT::default(), &VARIANT::default(), TASK_LOGON_INTERACTIVE_TOKEN, &VARIANT::default())
-    }).map(|_| ()).map_err(|e| e.message())
-}
+fn gravar(tarefa: &str, xml: &str) -> Result<(), String> { crate::agendador::gravar(&caminho(tarefa), xml) }
 
 /// Remove a tarefa (pelo desinstalador).
 pub fn remover() {

@@ -25,6 +25,8 @@
 mod shared;
 #[path = "../fan_nct.rs"]
 mod fan_nct;
+#[path = "../agendador.rs"]
+mod agendador;
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
@@ -159,39 +161,15 @@ fn install(sid: Option<&str>) -> Result<(), String> {
         log("PawnIO ja instalado");
     }
 
-    let xml = task_xml(&sid, &target);
-    let xml_path = dir.join("tarefa.xml");
-    let mut bytes = vec![0xff, 0xfe];
-    for unit in xml.encode_utf16() { bytes.extend(unit.to_le_bytes()); }
-    std::fs::write(&xml_path, bytes).map_err(|e| format!("gravar a tarefa: {e}"))?;
-    let out = std::process::Command::new(system32("schtasks.exe"))
-        .args(["/Create", "/TN", shared::TASK_NAME, "/XML"]).arg(&xml_path).arg("/F")
-        .creation_flags_no_window().output().map_err(|e| format!("schtasks: {e}"))?;
-    let _ = std::fs::remove_file(&xml_path);
-    if !out.status.success() {
-        return Err(format!("schtasks recusou a tarefa: {}", String::from_utf8_lossy(&out.stderr).trim()));
-    }
+    agendador::gravar(shared::TASK_NAME, &task_xml(&sid, &target)).map_err(|e| format!("o Agendador recusou a tarefa: {e}"))?;
     log("tarefa registrada");
     Ok(())
 }
 
 fn uninstall() {
     stop_running_helper();
-    let _ = std::process::Command::new(system32("schtasks.exe")).args(["/Delete", "/TN", shared::TASK_NAME, "/F"]).creation_flags_no_window().status();
+    let _ = agendador::apagar(shared::TASK_NAME);
     let _ = std::fs::remove_dir_all(install_dir());
-}
-
-trait NoWindow { fn creation_flags_no_window(&mut self) -> &mut Self; }
-impl NoWindow for std::process::Command {
-    fn creation_flags_no_window(&mut self) -> &mut Self {
-        use std::os::windows::process::CommandExt;
-        self.creation_flags(0x0800_0000)
-    }
-}
-
-fn system32(name: &str) -> PathBuf {
-    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
-    PathBuf::from(root).join("System32").join(name)
 }
 
 fn xml_escape(text: &str) -> String {
@@ -921,6 +899,60 @@ fn test_once(output: Option<PathBuf>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tarefa gravada pela API sai igual à do `schtasks` (o XML e quem pode mexer nela), e quanto
+    /// cada um leva. Com nome próprio: a de verdade não é tocada.
+    #[test]
+    #[ignore = "precisa de administrador; cria e apaga uma tarefa de teste"]
+    fn a_tarefa_nasce_igual_a_do_schtasks() {
+        use std::os::windows::process::CommandExt;
+        use windows::core::BSTR;
+        let nome = format!("Vitrine\\TesteSensor{}", std::process::id());
+        struct Limpa(String);
+        impl Drop for Limpa { fn drop(&mut self) { let _ = agendador::apagar(&self.0); } }
+        let _limpa = Limpa(nome.clone());
+        let roda = |args: &[&str]| {
+            let t = Instant::now();
+            let s = std::process::Command::new("schtasks.exe").args(args).creation_flags(0x0800_0000).output().unwrap();
+            assert!(s.status.success(), "{args:?}: {}", String::from_utf8_lossy(&s.stderr));
+            t.elapsed().as_secs_f64() * 1e3
+        };
+        let ver = || unsafe {
+            let t = agendador::raiz().unwrap().GetTask(&BSTR::from(nome.as_str())).unwrap();
+            // Dono, grupo e lista de acesso.
+            (t.Xml().unwrap().to_string(), t.GetSecurityDescriptor(7).unwrap().to_string(), t.Enabled().unwrap().as_bool())
+        };
+        let eu = current_sid().unwrap();
+        // A conta que abriu o Matrix pode não ser a que deu a senha no aviso: outra conta desta máquina.
+        let outra = format!("{}-500", eu.rsplit_once('-').unwrap().0);
+        let arquivo = std::env::temp_dir().join(format!("matrix-sensor-{}.xml", std::process::id()));
+        for sid in [&eu, &outra] {
+            // Nunca roda: sem gatilho, e o programa não existe.
+            let xml = task_xml(sid, Path::new(r"C:\nao-existe\João & Cia\x.exe"));
+            let (mut a, mut b, mut c, mut d) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            for _ in 0..10 {
+                let t = Instant::now();
+                std::fs::write(&arquivo, [0xff, 0xfe].into_iter().chain(xml.encode_utf16().flat_map(u16::to_le_bytes)).collect::<Vec<u8>>()).unwrap();
+                roda(&["/Create", "/TN", &nome, "/XML", arquivo.to_str().unwrap(), "/F"]);
+                a.push(t.elapsed().as_secs_f64() * 1e3);
+                let deles = ver();
+                b.push(roda(&["/Delete", "/TN", &nome, "/F"]));
+                let t = Instant::now(); agendador::gravar(&nome, &xml).unwrap(); c.push(t.elapsed().as_secs_f64() * 1e3);
+                assert_eq!(deles, ver());
+                // Refazer por cima, como numa reinstalação.
+                agendador::gravar(&nome, &xml).unwrap();
+                assert_eq!(deles, ver());
+                let t = Instant::now(); agendador::apagar(&nome).unwrap(); d.push(t.elapsed().as_secs_f64() * 1e3);
+                assert!(agendador::apagar(&nome).is_err());
+            }
+            for (n, v) in [("criar, schtasks", &mut a), ("criar, API", &mut c), ("apagar, schtasks", &mut b), ("apagar, API", &mut d)] {
+                v.sort_by(f64::total_cmp);
+                println!("{n}: mediana {:.1} ms, pior {:.1} ms ({} rodadas)", v[v.len() / 2], v[v.len() - 1], v.len());
+            }
+        }
+        let _ = std::fs::remove_file(&arquivo);
+        assert!(agendador::gravar(&nome, "<isto não é uma tarefa/>").is_err());
+    }
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use windows::Win32::Graphics::{Direct3D::*, Direct3D11::*, Dxgi::Common::*, Dxgi::*};
