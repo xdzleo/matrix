@@ -5,9 +5,9 @@
 //! Razor1911) que grava as conquistas num arquivo próprio, numa pasta por
 //! appid. Os caminhos e os formatos são os do Hydra
 //! (`services/achievements/find-achievement-files.ts` e
-//! `parse-achievement-formats.ts`). Enquanto há jogo aberto, a Vitrine olha a
-//! data desses arquivos a cada 1,5 s; mudou, relê, e o que apareceu de novo
-//! vira notificação. O que já estava lá na abertura é a linha de base: nunca
+//! `parse-achievement-formats.ts`). Enquanto há jogo aberto, o Windows avisa
+//! quando um deles muda (`vigia_arquivos`); a Vitrine relê, e o que apareceu de
+//! novo vira notificação. O que já estava lá na abertura é a linha de base: nunca
 //! se notifica o histórico.
 //!
 //! O NOME, A DESCRIÇÃO E O ÍCONE vêm da página pública de conquistas da
@@ -22,12 +22,9 @@
 use crate::achievement_watch::Earned;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
-use std::time::{Duration, SystemTime};
+use std::sync::{mpsc, Arc};
+use crate::vigia_arquivos::{marca, Log, Lugar, Marca, Parar, Ritmo, Vigia, Volta};
+use std::time::{Duration, Instant, SystemTime};
 
 pub(crate) fn http_get(url: &str) -> Option<Vec<u8>> {
     http_get_com(url, &[])
@@ -143,6 +140,9 @@ fn locations() -> Vec<(PathBuf, &'static [&'static str], Format)> {
     ]
 }
 
+/// O nome de todo arquivo que algum crack grava (ver `locations` e `NoJogo::arquivos`).
+const NOMES: &[&str] = &["achievements.ini", "achievements.json", "achiev.ini", "stats.ini", "creamapi.achievements.cfg", "stats.bin", "achievement", "user_stats.ini", "achievements.bin"];
+
 /// Todos os arquivos de conquistas que existem agora: (caminho, appid, formato).
 fn achievement_files() -> Vec<(PathBuf, u32, Format)> {
     arquivos_em(locations())
@@ -208,7 +208,19 @@ impl NoJogo {
         Self { appid, bases, apontados }
     }
 
-    /// Os que existem agora. Barato: chamado a cada volta do vigia.
+    /// Onde eles podem nascer ou mudar, para o Windows avisar.
+    fn lugares(&self) -> Vec<Lugar> {
+        let mut v = Vec::new();
+        for b in &self.bases {
+            // A pasta do jogo não é vigiada por dentro: o jogo grava nela o tempo todo.
+            v.push(Lugar { pasta: b.clone(), fundo: false, grava: b.join("user_stats.ini").is_file(), nomes: NOMES });
+            for p in ["SteamEmu", "SteamData", "steam_settings", "3DMGAME", "Profile"] { v.push(Lugar { pasta: b.join(p), fundo: true, grava: true, nomes: NOMES }); }
+        }
+        for p in self.apontados.iter().filter_map(|p| p.parent()) { v.push(Lugar { pasta: p.to_path_buf(), fundo: false, grava: true, nomes: NOMES }); }
+        v
+    }
+
+    /// Os que existem agora. Só se lista quando o Windows diz que nasceu ou sumiu algum.
     fn arquivos(&self) -> Vec<(PathBuf, u32, Format)> {
         let mut out: Vec<(PathBuf, u32, Format)> = Vec::new();
         let mut por = |p: PathBuf, f: Format| if p.is_file() && !out.iter().any(|(o, _, _)| *o == p) { out.push((p, self.appid, f)) };
@@ -334,17 +346,37 @@ fn ler_obtidas(path: &Path, format: Format) -> Option<HashSet<String>> {
 /// O ARQUIVO QUE COMEÇA VAZIO: o repack do SKIDROW traz o `stats.ini` com 0 bytes. Como "vazio"
 /// é "não li", ele ficava sem linha de base, e a primeira conquista do jogo virava a base em vez
 /// de aviso. Vazio e parado há mais de dez segundos não é gravação no meio: é nenhuma obtida.
-fn ler_estavel(path: &Path, format: Format) -> Option<(Option<SystemTime>, HashSet<String>)> {
-    let data = |p: &Path| p.metadata().and_then(|m| m.modified()).ok();
-    let antes = data(path);
-    if path.metadata().is_ok_and(|m| m.len() == 0) && antes.and_then(|a| a.elapsed().ok()).is_some_and(|t| t > Duration::from_secs(10)) {
-        return Some((antes, HashSet::new()));
-    }
-    let primeira = ler_obtidas(path, format)?;
-    std::thread::sleep(Duration::from_millis(120));
-    let depois = data(path);
-    let segunda = ler_obtidas(path, format)?;
-    (antes == depois && antes.is_some() && primeira == segunda).then_some((depois, segunda))
+fn ler_firme(path: &Path, ler: impl Fn(&Path) -> Option<HashSet<String>>) -> Option<(Option<Marca>, HashSet<String>)> {
+    if let Some(antes) = vazio_e_parado(path) { return Some((Some(antes), HashSet::new())); }
+    let antes = marca(path);
+    let primeira = ler(path)?;
+    std::thread::sleep(FIRME);
+    confere(path, antes, primeira, ler)
+}
+const FIRME: Duration = Duration::from_millis(120);
+fn vazio_e_parado(path: &Path) -> Option<Marca> {
+    marca(path).filter(|m| m.1 == 0 && m.0.elapsed().is_ok_and(|t| t > Duration::from_secs(10)))
+}
+fn confere(path: &Path, antes: Option<Marca>, primeira: HashSet<String>, ler: impl Fn(&Path) -> Option<HashSet<String>>) -> Option<(Option<Marca>, HashSet<String>)> {
+    let segunda = ler(path)?;
+    (antes.is_some() && antes == marca(path) && primeira == segunda).then_some((antes, segunda))
+}
+#[cfg(test)]
+fn ler_estavel(path: &Path, format: Format) -> Option<(Option<Marca>, HashSet<String>)> { ler_firme(path, |p| ler_obtidas(p, format)) }
+
+/// A linha de base de todos de uma vez. Um por um, cada arquivo de outro jogo custava os 120 ms, e com
+/// trinta deles a conquista dos primeiros segundos caía na linha de base em vez de avisar.
+fn linhas_de_base<T: Copy>(lista: &[(PathBuf, T)], ler: impl Fn(&Path, T) -> Option<HashSet<String>>) -> HashMap<PathBuf, Base> {
+    let primeira: Vec<_> = lista.iter().map(|(p, t)| (marca(p), ler(p, *t))).collect();
+    if primeira.iter().any(|(_, l)| l.is_some()) { std::thread::sleep(FIRME); }
+    lista.iter().zip(primeira).map(|((p, t), (antes, lido))| {
+        // Sem leitura firme, fica sem linha de base: tenta de novo logo.
+        let firme = match lido {
+            Some(l) => confere(p, antes, l, |p| ler(p, *t)),
+            None => vazio_e_parado(p).map(|m| (Some(m), HashSet::new())),
+        };
+        (p.clone(), firme.map_or_else(Base::default, |(stamp, obtidas)| Base { stamp, lida: true, obtidas }))
+    }).collect()
 }
 
 fn obtidas_do_texto(text: &str, format: Format) -> HashSet<String> {
@@ -1035,7 +1067,7 @@ fn juntar(esquema: &HashMap<String, Info>, obtidas: &HashSet<String>) -> Vec<Lin
 /// O que se sabe de um arquivo de conquistas enquanto o jogo roda.
 #[derive(Default)]
 struct Base {
-    stamp: Option<SystemTime>,
+    stamp: Option<Marca>,
     /// Tudo o que já foi visto como obtido. SÓ CRESCE: ver `novas`.
     obtidas: HashSet<String>,
     /// A linha de base foi lida de verdade. Um arquivo que existia e não pôde ser lido
@@ -1057,7 +1089,7 @@ impl Base {
     /// Por isso: sem leitura não se muda nada (a data fica a antiga, e a próxima volta
     /// tenta de novo); a primeira leitura boa de um arquivo que já existia é a linha
     /// de base; e o que já foi visto obtido nunca mais é novidade.
-    fn novas(&mut self, stamp: Option<SystemTime>, lido: Option<HashSet<String>>) -> Vec<String> {
+    fn novas(&mut self, stamp: Option<Marca>, lido: Option<HashSet<String>>) -> Vec<String> {
         let Some(agora) = lido else { return Vec::new() };
         self.stamp = stamp;
         if !self.lida {
@@ -1072,83 +1104,134 @@ impl Base {
     }
 }
 
+/// Uma leitura com novidade só vale repetida depois disto. Quem regrava por cima, sem esvaziar o
+/// arquivo antes, deixa por um instante o começo novo com o fim velho: texto válido, e errado. Antes,
+/// olhando a cada 1,5 s, quase nunca se caía nesse instante; avisado na hora da escrita, cai-se sempre.
+const CONFIRMA: Duration = Duration::from_millis(12);
+
+/// O laço de quem vigia arquivos de conquista (os cracks, o RPCS3 e o Xenia), até pedirem para parar.
+///
+/// `known` é a linha de base. `a_parte` roda a cada volta e diz em quanto tempo quer rodar de novo;
+/// `avisar` recebe cada conquista nova e devolve `false` quando não há mais quem ouça.
+fn vigiar<T: Copy>(
+    parar: Arc<Parar>,
+    mut known: HashMap<PathBuf, Base>,
+    lugares: impl Fn() -> Vec<Lugar>,
+    listar: impl Fn() -> Vec<(PathBuf, T)>,
+    ler: impl Fn(&Path, T) -> Option<HashSet<String>>,
+    mut a_parte: impl FnMut(&mut HashMap<PathBuf, Base>) -> Option<Duration>,
+    mut avisar: impl FnMut(&Path, T, String) -> bool,
+) {
+    let mut ritmo = Ritmo::novo(parar);
+    let (mut lista, mut caminhos) = (Vec::new(), Vec::new());
+    let (mut relistar, mut olhar, mut so_sujos) = (true, true, false);
+    loop {
+        if relistar {
+            // Primeiro o Windows passa a avisar, depois se lista: nada cai entre uma coisa e outra.
+            ritmo.vigia.pastas(&lugares());
+            lista = listar();
+            caminhos = lista.iter().map(|(p, _)| p.clone()).collect();
+        }
+        let mut falta = false;
+        if olhar {
+            for (path, t) in &lista {
+                // O aviso já diz qual: perguntar a data de todos os outros jogos custava mais que a leitura.
+                if so_sujos && !ritmo.vigia.sujo(path) && known.get(path).is_some_and(|b| b.stamp.is_some()) { continue; }
+                let Some(stamp) = marca(path) else { continue };
+                // Arquivo que surgiu depois da abertura: tudo nele é novo.
+                let base = known.entry(path.clone()).or_insert_with(|| Base { lida: true, ..Default::default() });
+                if base.stamp == Some(stamp) && !ritmo.vigia.sujo(path) { continue; }
+                // Ainda sem linha de base (não deu para ler na abertura): só uma leitura firme serve.
+                if !base.lida {
+                    match ler_firme(path, |p| ler(p, *t)) {
+                        Some((stamp, obtidas)) => { base.novas(stamp, Some(obtidas)); }
+                        None => falta = true,
+                    }
+                    continue;
+                }
+                let mut lido = ler(path, *t);
+                if lido.as_ref().is_some_and(|l| !l.is_subset(&base.obtidas)) {
+                    std::thread::sleep(CONFIRMA);
+                    if marca(path) != Some(stamp) || ler(path, *t) != lido { lido = None; }
+                }
+                // Pela metade ou trancado: a data fica vazia, e tenta-se de novo logo.
+                if lido.is_none() { base.stamp = None; falta = true; continue; }
+                for id in base.novas(Some(stamp), lido) {
+                    if !avisar(path, *t, id) { return; }
+                }
+            }
+        }
+        let maximo = a_parte(&mut known);
+        (relistar, olhar) = match ritmo.esperar(&caminhos, falta, maximo) {
+            Volta::Parou => return,
+            Volta::Mudou { listar } => (listar, true),
+            Volta::Prazo => (false, falta),
+        };
+        so_sujos = !relistar;
+    }
+}
+
 pub struct RepackWatch {
     /// A conquista e se o aviso é silencioso (o GTA VI com o mod mostrando o dele).
     rx: mpsc::Receiver<(Earned, bool)>,
-    stop: Arc<AtomicBool>,
+    stop: Arc<Parar>,
 }
 
 impl RepackWatch {
     /// `alvo`: o que a Biblioteca abre. Sendo um `.exe`, a pasta dele também é vigiada.
     pub fn start(alvo: &str) -> Self {
         let (tx, rx) = mpsc::channel();
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Parar::novo();
         let quit = stop.clone();
         let exe = PathBuf::from(alvo);
         let _ = std::thread::Builder::new().name("vitrine-conquistas-repack".into()).spawn(move || {
             let no_jogo = if exe.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) { NoJogo::de(&exe) } else { NoJogo::default() };
-            let todos = || { let mut t = achievement_files(); t.extend(no_jogo.arquivos()); t };
+            let todos = || achievement_files().into_iter().chain(no_jogo.arquivos()).map(|(p, id, f)| (p, (id, f))).collect::<Vec<_>>();
+            let lugares = || locations().into_iter().map(|(pasta, ..)| Lugar { pasta, fundo: true, grava: true, nomes: NOMES }).chain(no_jogo.lugares()).collect::<Vec<_>>();
             // O que o jogo da EA pede vai para um arquivo, que já existe quando a linha de base é lida.
             let mut da_ea = crate::conquistas_ea::Vigia::de(&exe);
             // A mesma conquista em dois arquivos do mesmo crack é um aviso só.
             let mut avisadas: HashSet<(u32, String)> = HashSet::new();
             // A linha de base: o que já estava obtido quando o jogo abriu.
-            let mut known: HashMap<PathBuf, Base> = HashMap::new();
-            for (path, _, format) in todos() {
-                // Sem leitura firme, a data fica vazia: a próxima volta tenta de novo.
-                let base = match ler_estavel(&path, format) {
-                    Some((stamp, obtidas)) => Base { stamp, lida: true, obtidas },
-                    None => Base::default(),
-                };
-                known.insert(path.clone(), base);
-            }
+            let lista = todos();
+            let known = linhas_de_base(&lista, |p, (_, f)| ler_obtidas(p, f));
+            // Os nomes deste jogo já ficam no disco: buscá-los na hora atrasava o primeiro aviso.
+            let deste = no_jogo.appid;
+            if deste != 0 && lista.iter().any(|(_, (id, _))| *id == deste) { std::thread::spawn(move || steam_schema(deste)); }
             let mut schemas: HashMap<u32, HashMap<String, Info>> = HashMap::new();
-            while !quit.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(1500));
-                if let Some((arquivo, antigas)) = da_ea.as_mut().and_then(|v| v.volta()) {
-                    known.entry(arquivo).or_insert(Base { lida: true, ..Default::default() }).obtidas.extend(antigas);
-                }
-                for (path, appid, format) in todos() {
-                    let stamp = path.metadata().and_then(|m| m.modified()).ok();
-                    // Arquivo que surgiu depois da abertura: tudo nele é novo.
-                    let entry = known.entry(path.clone()).or_insert(Base { lida: true, ..Default::default() });
-                    if entry.stamp == stamp && stamp.is_some() {
-                        continue;
+            vigiar(
+                quit, known, lugares, todos, |p, (_, f)| ler_obtidas(p, f),
+                |known| {
+                    let v = da_ea.as_mut()?;
+                    if let Some((arquivo, antigas)) = v.volta() {
+                        known.entry(arquivo).or_insert_with(|| Base { lida: true, ..Default::default() }).obtidas.extend(antigas);
                     }
-                    // Ainda sem linha de base (não deu para ler na abertura): só uma leitura firme serve.
-                    if !entry.lida {
-                        if let Some((stamp, obtidas)) = ler_estavel(&path, format) {
-                            entry.novas(stamp, Some(obtidas));
-                        }
-                        continue;
+                    Some(v.de_novo_em())
+                },
+                |_, (appid, _), api| {
+                    let conhecida = |s: &HashMap<u32, HashMap<String, Info>>| s.get(&appid).is_some_and(|m| nome_certo(m, &api).is_some_and(|n| info_de(m, &n).is_some()));
+                    if appid != 0 && !conhecida(&schemas) {
+                        schemas.insert(appid, steam_schema(appid));
                     }
-                    let fresh = entry.novas(stamp, ler_obtidas(&path, format));
-                    for api in fresh {
-                        let conhecida = |s: &HashMap<u32, HashMap<String, Info>>| s.get(&appid).is_some_and(|m| nome_certo(m, &api).is_some_and(|n| info_de(m, &n).is_some()));
-                        if appid != 0 && !conhecida(&schemas) {
-                            schemas.insert(appid, steam_schema(appid));
-                        }
-                        let vazio = HashMap::new();
-                        let Some(api) = nome_certo(schemas.get(&appid).unwrap_or(&vazio), &api) else { continue };
-                        if !avisadas.insert((appid, api.to_lowercase())) { continue; }
-                        let info = schemas.get(&appid).and_then(|m| info_de(m, &api)).cloned().unwrap_or_default();
-                        let event = Earned {
-                            key: format!("repack:{appid}:{api}"),
-                            title: if info.title.is_empty() { pretty(&api) } else { info.title },
-                            description: info.description,
-                            icon_url: info.icon,
-                            xbox_title: None,
-                            xbox_account: String::new(),
-                            xbox_confirmed: false,
-                            gamerscore: 0,
-                        };
-                        if tx.send((event, false)).is_err() {
-                            return;
-                        }
-                        crate::wake::notify();
-                    }
-                }
-            }
+                    let vazio = HashMap::new();
+                    let Some(api) = nome_certo(schemas.get(&appid).unwrap_or(&vazio), &api) else { return true };
+                    if !avisadas.insert((appid, api.to_lowercase())) { return true; }
+                    let info = schemas.get(&appid).and_then(|m| info_de(m, &api)).cloned().unwrap_or_default();
+                    let event = Earned {
+                        key: format!("repack:{appid}:{api}"),
+                        title: if info.title.is_empty() { pretty(&api) } else { info.title },
+                        description: info.description,
+                        icon_url: info.icon,
+                        xbox_title: None,
+                        xbox_account: String::new(),
+                        xbox_confirmed: false,
+                        gamerscore: 0,
+                    };
+                    let ouvem = tx.send((event, false)).is_ok();
+                    crate::wake::notify();
+                    ouvem
+                },
+            );
         });
         Self { rx, stop }
     }
@@ -1165,7 +1248,7 @@ impl RepackWatch {
 
 impl Drop for RepackWatch {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.parar();
     }
 }
 
@@ -1381,7 +1464,7 @@ impl Linhas {
 
 pub struct RetroWatch {
     rx: mpsc::Receiver<Earned>,
-    stop: Arc<AtomicBool>,
+    stop: Arc<Parar>,
 }
 
 impl RetroWatch {
@@ -1407,7 +1490,7 @@ impl RetroWatch {
         }
         let lista_de = move |game: u32| session.as_ref().map(|s| ra_game(s, game)).unwrap_or_default();
         let (tx, rx) = mpsc::channel();
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Parar::novo();
         let quit = stop.clone();
         let started = SystemTime::now();
         let _ = std::thread::Builder::new().name("vitrine-conquistas-retro".into()).spawn(move || {
@@ -1442,9 +1525,8 @@ impl RetroWatch {
                     if game != 0 { list = lista_de(game); }
                 }
             }
-            while !quit.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(700));
-                let Ok(len) = log.metadata().map(|m| m.len()) else { continue };
+            let mut vivo = Log::novo(quit, log.clone());
+            while let Some(len) = vivo.esperar(pos) {
                 if len < pos {
                     pos = 0;
                     pending.limpar();
@@ -1452,7 +1534,8 @@ impl RetroWatch {
                 if len == pos {
                     continue;
                 }
-                let Ok(mut file) = std::fs::File::open(&log) else { continue };
+                // Trancado por um instante: não fica tentando sem parar.
+                let Ok(mut file) = std::fs::File::open(&log) else { std::thread::sleep(Duration::from_millis(200)); continue };
                 if file.seek(SeekFrom::Start(pos)).is_err() {
                     continue;
                 }
@@ -1524,21 +1607,43 @@ impl RetroWatch {
 impl RetroWatch {
     fn switch(system: crate::emulators::System, dir: PathBuf, nome: String, tempo: crate::trofeus_switch::Tempo) -> Self {
         let (tx, rx) = mpsc::channel();
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Parar::novo();
         let quit = stop.clone();
         let _ = std::thread::Builder::new().name("vitrine-conquistas-switch".into()).spawn(move || {
-            let mut vigia = crate::trofeus_switch::Vigia::abrir(system, dir, &[nome], tempo);
-            // Fechou o jogo: mais uma olhada, que o save de saída é gravado ali.
-            let mut resta = 3;
-            while resta > 0 {
-                std::thread::sleep(Duration::from_secs(2));
-                if quit.load(Ordering::Relaxed) {
-                    resta -= 1;
+            let onde = || [crate::trofeus_switch::lugar(system, &dir)];
+            let mut avisos = Vigia::novo(quit.clone());
+            // Antes da linha de base: o que for gravado enquanto ela é lida já conta como mudança.
+            avisos.pastas(&onde());
+            let mut vigia = crate::trofeus_switch::Vigia::abrir(system, dir.clone(), &[nome], tempo);
+            /* O JOGO GRAVA O SAVE EM VÁRIAS ESCRITAS: espera meio segundo sem nenhuma. Sem o aviso do
+             * Windows, o que valia eram dois retratos iguais com 2 s no meio, e continua valendo. */
+            let (calma, relogio) = (Duration::from_millis(500), Duration::from_secs(2));
+            let mut fim = None;
+            let mut olhar_em = Some(Instant::now() + relogio);
+            loop {
+                let agora = Instant::now();
+                // Fechou o jogo: mais um pouco, que o save de saída é gravado ali.
+                if quit.parou() && fim.is_none() { fim = Some(agora + relogio * 3); }
+                let minuto = agora + vigia.ate_o_minuto();
+                let ate = [Some(minuto), olhar_em, fim].into_iter().flatten().min().unwrap_or(minuto);
+                if avisos.esperar(Some(ate.saturating_duration_since(agora))) {
+                    if avisos.listar() { avisos.pastas(&onde()); }
+                    avisos.esquecer();
+                    olhar_em = Some(Instant::now() + calma);
+                    continue;
                 }
-                for e in vigia.volta() {
+                let agora = Instant::now();
+                let acabou = fim.is_some_and(|f| agora >= f);
+                let quieto = avisos.completo() && olhar_em.is_some_and(|o| agora >= o);
+                for e in vigia.volta(quieto) {
                     let _ = tx.send(e);
                     crate::wake::notify();
                 }
+                if acabou { break; }
+                // A volta das de tempo não adia a olhada já marcada.
+                if !quieto && avisos.completo() && olhar_em.is_some_and(|o| o > agora) { continue; }
+                // Não deu para ler, ou não há aviso do Windows ali: a volta de antes.
+                olhar_em = (vigia.falta() || !avisos.completo()).then(|| agora + relogio);
             }
             crate::trofeus_switch::atualizar_listas();
         });
@@ -1548,34 +1653,28 @@ impl RetroWatch {
     fn por_arquivo(system: crate::emulators::System, dir: PathBuf) -> Self {
         use crate::conquistas_emu::{arquivos, aviso, ganhas};
         let (tx, rx) = mpsc::channel();
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Parar::novo();
         let quit = stop.clone();
-        let data = |p: &Path| p.metadata().and_then(|m| m.modified()).ok();
         // Antes de devolver: o que já estava ganho é a linha de base.
         let mut known: HashMap<PathBuf, Base> = HashMap::new();
         for p in arquivos(system, &dir) {
             let mut base = Base::default();
-            base.novas(data(&p), ganhas(system, &p));
+            base.novas(marca(&p), ganhas(system, &p));
             known.insert(p, base);
         }
         let _ = std::thread::Builder::new().name("vitrine-conquistas-emu".into()).spawn(move || {
-            while !quit.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(1500));
-                for p in arquivos(system, &dir) {
-                    let stamp = data(&p);
-                    // Jogo aberto pela primeira vez: o arquivo surge agora, e tudo nele é novo.
-                    let base = known.entry(p.clone()).or_insert_with(|| Base { lida: true, ..Default::default() });
-                    if stamp.is_some() && base.stamp == stamp {
-                        continue;
-                    }
-                    for id in base.novas(stamp, ganhas(system, &p)) {
-                        if tx.send(aviso(system, &p, &id)).is_err() {
-                            return;
-                        }
-                        crate::wake::notify();
-                    }
-                }
-            }
+            vigiar(
+                quit, known,
+                || vec![crate::conquistas_emu::lugar(system, &dir)],
+                || arquivos(system, &dir).into_iter().map(|p| (p, ())).collect(),
+                |p, ()| ganhas(system, p),
+                |_| None,
+                |p, (), id| {
+                    let ouvem = tx.send(aviso(system, p, &id)).is_ok();
+                    crate::wake::notify();
+                    ouvem
+                },
+            );
         });
         Self { rx, stop }
     }
@@ -1583,7 +1682,7 @@ impl RetroWatch {
 
 impl Drop for RetroWatch {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.parar();
     }
 }
 
@@ -1792,6 +1891,94 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// O que sai do vigia deste jogo em `por`, na ordem.
+    fn avisos(vigia: &RepackWatch, por: Duration) -> Vec<String> {
+        let ate = Instant::now() + por;
+        let mut v = Vec::new();
+        while Instant::now() < ate {
+            v.extend(std::iter::from_fn(|| vigia.poll()).map(|(e, _)| e.title));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        v
+    }
+
+    /// Quem regrava por cima sem esvaziar, aos pedaços: no meio, o começo novo com o fim velho diz que a
+    /// conquista B saiu. E a escrita interrompida no meio não vira aviso nem linha de base.
+    #[test]
+    fn gravacao_pela_metade_nao_avisa_errado() {
+        use std::io::{Seek, SeekFrom, Write};
+        let d = temp("metade");
+        std::fs::create_dir_all(d.join("SteamEmu")).unwrap();
+        std::fs::write(d.join("j.exe"), b"MZ").unwrap();
+        let f = d.join("SteamEmu").join("stats.ini");
+        std::fs::write(&f, "[Achievements]\r\nACH_A=1\r\nACH_VELHA=1\r\n").unwrap();
+        let vigia = RepackWatch::start(&d.join("j.exe").to_string_lossy());
+        assert!(avisos(&vigia, Duration::from_millis(900)).is_empty(), "histórico");
+        for _ in 0..10 {
+            let mut a = std::fs::OpenOptions::new().write(true).open(&f).unwrap();
+            a.write_all(b"[Achievements]\r\nACH_A=1\r\nACH_B=1").unwrap();
+            std::thread::sleep(Duration::from_millis(3));
+            a.seek(SeekFrom::Start(0)).unwrap();
+            a.write_all(b"[Achievements]\r\nACH_A=1\r\nACH_B=0\r\nACH_VELHA=1\r\n").unwrap();
+            drop(a);
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        assert!(avisos(&vigia, Duration::from_millis(400)).is_empty(), "o meio da gravação não é conquista");
+        std::fs::write(&f, b"").unwrap();
+        assert!(avisos(&vigia, Duration::from_millis(200)).is_empty());
+        std::fs::write(&f, "[Achievements]\r\nACH_A=1\r\nACH_B=0\r\nACH_VELHA=1\r\nACH_NOVA=1\r\n").unwrap();
+        assert_eq!(avisos(&vigia, Duration::from_millis(700)), ["Nova"], "uma vez, e só a nova");
+        std::fs::write(&f, "[Achievements]\r\nACH_NOVA=1\r\nACH_A=1\r\nACH_VELHA=1\r\n").unwrap();
+        assert!(avisos(&vigia, Duration::from_millis(400)).is_empty(), "nada se repete");
+        drop(vigia);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A pasta do crack só nasce na primeira conquista, e o mesmo desbloqueio em dois arquivos é um aviso.
+    /// Fechado o jogo, a thread acaba na hora e nada mais é lido.
+    #[test]
+    fn pasta_que_nasce_com_a_conquista_e_o_fim_do_jogo() {
+        let d = temp("nasce-depois");
+        std::fs::write(d.join("j.exe"), b"MZ").unwrap();
+        let vigia = RepackWatch::start(&d.join("j.exe").to_string_lossy());
+        assert!(avisos(&vigia, Duration::from_millis(900)).is_empty());
+        std::fs::create_dir_all(d.join("SteamEmu/UserStats")).unwrap();
+        std::fs::write(d.join("SteamEmu/UserStats/achiev.ini"), "[Achievements]\r\nACH_UMA=1\r\n").unwrap();
+        assert_eq!(avisos(&vigia, Duration::from_millis(700)), ["Uma"]);
+        std::fs::write(d.join("SteamEmu/stats.ini"), "[Achievements]\r\nACH_UMA=1\r\nACH_DUAS=1\r\n").unwrap();
+        assert_eq!(avisos(&vigia, Duration::from_millis(700)), ["Duas"]);
+        let RepackWatch { ref stop, ref rx } = vigia;
+        stop.parar();
+        assert!(matches!(rx.recv_timeout(Duration::from_millis(500)), Err(mpsc::RecvTimeoutError::Disconnected)), "a thread acabou");
+        drop(vigia);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// O log do DuckStation mantido aberto: o que já estava é passado, a linha pela metade espera o resto,
+    /// a repetida não avisa de novo, e o recado do serviço não é conquista.
+    #[test]
+    fn log_mantido_aberto_avisa_na_hora() {
+        use std::io::Write;
+        let d = temp("log-aberto");
+        std::fs::write(d.join("portable.txt"), "").unwrap();
+        let mut a = std::fs::File::create(d.join("duckstation.log")).unwrap();
+        a.write_all("Achievement 1 (Velha) for game 34 unlocked\n".as_bytes()).unwrap();
+        let vigia = RetroWatch::start(crate::emulators::System::Ps1, &d.join("j.exe"), "", Default::default(), true).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        a.write_all("Achievement 2 (Coração".as_bytes()).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(vigia.poll().is_none());
+        let t = Instant::now();
+        a.write_all(" de aço) for game 34 unlocked\nAchievement 1 (Velha) for game 34 unlocked\nAchievement 101000001 (Aviso) for game 34 unlocked\n".as_bytes()).unwrap();
+        let primeira = vigia.rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(primeira.title, "Coração de aço");
+        assert!(t.elapsed() < Duration::from_millis(300), "{:?}", t.elapsed());
+        assert!(vigia.rx.recv_timeout(Duration::from_millis(300)).is_err(), "a velha e o recado calados");
+        drop(vigia);
+        drop(a);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// Escreve a lista de verdade numa CÓPIA do crack (`EXE`), para a sonda da DLL conferir.
     #[test]
     #[ignore = "rede; EXE=<executável numa cópia do crack>"]
@@ -1849,7 +2036,7 @@ mod tests {
     #[test]
     fn conquista_antiga_nunca_vira_nova() {
         let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<HashSet<String>>();
-        let t = |n: u64| Some(SystemTime::UNIX_EPOCH + Duration::from_secs(n));
+        let t = |n: u64| Some((SystemTime::UNIX_EPOCH + Duration::from_secs(n), n));
         // O arquivo existia e estava trancado na abertura: sem linha de base.
         let mut b = Base::default();
         assert!(b.novas(t(1), None).is_empty(), "sem leitura, nada muda");

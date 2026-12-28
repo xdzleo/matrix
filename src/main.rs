@@ -160,6 +160,7 @@ mod emulators;
 mod emulador_aberto;
 mod emu_baixar;
 mod emu_config;
+mod vigia_arquivos;
 mod conquistas_ea;
 mod conquistas_emu;
 mod conquistas_gta6;
@@ -219,6 +220,8 @@ mod processo_de_mentira;
 mod loja_windows;
 #[cfg(test)]
 mod scroll_regression_tests;
+#[cfg(test)]
+mod conquistas_medida;
 #[cfg(test)]
 mod fuzz_texto;
 #[cfg(test)]

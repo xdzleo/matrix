@@ -54,6 +54,13 @@ pub(crate) fn raiz_ryujinx(dir: &Path) -> PathBuf {
     std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("Ryujinx")).filter(|p| p.is_dir()).unwrap_or(portatil)
 }
 
+/// Onde os saves nascem e mudam, para o Windows avisar. A pasta de cima, e não a de cada save: o Ryujinx
+/// troca as pastas de nome ao gravar, e uma vigiada não poderia ser trocada.
+pub fn lugar(system: System, dir: &Path) -> crate::vigia_arquivos::Lugar {
+    let pasta = if system == System::Switch { raiz_ryujinx(dir).join("bis/user/save") } else { dir.join("user/nand/user/save/0000000000000000") };
+    crate::vigia_arquivos::Lugar { pasta, fundo: true, grava: true, nomes: &["*"] }
+}
+
 /// Os saves que este emulador guarda. `dir`: a pasta do executável.
 pub fn saves(system: System, dir: &Path) -> Vec<Save> {
     match system {
@@ -446,12 +453,22 @@ impl Vigia {
         novas
     }
 
-    pub fn volta(&mut self) -> Vec<Earned> {
+    /// Quanto falta para a volta das conquistas de tempo.
+    pub fn ate_o_minuto(&self) -> Duration {
+        let passou = self.desde.elapsed();
+        if self.minuto != passou.as_secs() / 60 { Duration::ZERO } else { Duration::from_secs((passou.as_secs() / 60 + 1) * 60) - passou }
+    }
+    /// Algum save mudou e ainda não foi lido.
+    pub fn falta(&self) -> bool { self.saves.values().any(|o| o.visto.is_some() && o.visto != o.lido) }
+
+    /// `quieto`: o Windows já disse que ninguém grava há um instante; sem isso, só vale o retrato que
+    /// se repetiu desde a volta anterior.
+    pub fn volta(&mut self, quieto: bool) -> Vec<Earned> {
         let mut out = Vec::new();
         for s in saves(self.system, &self.dir) {
             let agora = retrato(&s.pasta);
             let olhado = self.saves.entry(s.clone()).or_default();
-            let parou = agora.is_some() && olhado.visto == agora;
+            let parou = agora.is_some() && (quieto || olhado.visto == agora);
             if olhado.visto != agora {
                 olhado.falhas = 0;
             }
@@ -700,16 +717,16 @@ mod tests {
         let nomes = ["Jogo do Vigia".to_string()];
         let titulos = |v: Vec<Earned>| v.into_iter().map(|e| e.title).collect::<Vec<_>>();
         let mut v = Vigia::abrir(System::Switch, d.clone(), &nomes, Tempo { horas: 0.0, vezes: 2 });
-        assert_eq!(titulos(v.volta()), ["De novo"], "a do save antigo não é novidade, a desta abertura é");
-        assert!(v.volta().is_empty());
+        assert_eq!(titulos(v.volta(false)), ["De novo"], "a do save antigo não é novidade, a desta abertura é");
+        assert!(v.volta(false).is_empty());
         std::fs::write(save.join("0/salvo.json"), r#"{"ouro": 1500}"#).unwrap();
-        assert!(v.volta().is_empty(), "o save ainda pode estar sendo gravado");
-        assert_eq!(titulos(v.volta()), ["Rico"]);
-        assert!(v.volta().is_empty());
+        assert!(v.volta(false).is_empty(), "o save ainda pode estar sendo gravado");
+        assert_eq!(titulos(v.volta(false)), ["Rico"]);
+        assert!(v.volta(false).is_empty());
         // Outra abertura, com o save apagado: nada volta a avisar, e nada se perde.
         std::fs::remove_dir_all(&save).unwrap();
         let mut v = Vigia::abrir(System::Switch, d.clone(), &nomes, Tempo { horas: 1.0, vezes: 3 });
-        assert!(v.volta().is_empty());
+        assert!(v.volta(false).is_empty());
         assert_eq!(ganhas(titulo).len(), 3);
         assert_eq!(da_ficha(&nomes, Tempo::default()).unwrap().iter().filter(|l| l.unlocked).count(), 3);
         // O save ilegível na abertura (gravado pela metade): a primeira leitura boa é a linha de
@@ -720,8 +737,8 @@ mod tests {
         std::fs::write(save.join("0/salvo.json"), r#"{"ouro": 15"#).unwrap();
         let mut v = Vigia::abrir(System::Switch, d.clone(), &nomes, Tempo { horas: 0.0, vezes: 1 });
         std::fs::write(save.join("0/salvo.json"), r#"{"ouro": 1500}"#).unwrap();
-        assert!(v.volta().is_empty(), "o save mudou: espera parar");
-        assert!(v.volta().is_empty(), "a primeira leitura boa é a linha de base");
+        assert!(v.volta(false).is_empty(), "o save mudou: espera parar");
+        assert!(v.volta(false).is_empty(), "a primeira leitura boa é a linha de base");
         assert_eq!(ganhas(titulo).len(), 2, "guardadas sem aviso");
         std::fs::remove_file(def).unwrap();
         std::fs::remove_file(arquivo_das_ganhas(titulo)).unwrap();

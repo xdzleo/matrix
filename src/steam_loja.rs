@@ -609,12 +609,17 @@ const VIGIADOS: usize = 12;
 /// A BARRA NÃO É SÓ DO DOWNLOAD QUE A VITRINE PEDIU. O jogo instalado pelo cliente
 /// Steam, a atualização que ele começou sozinho e o download que seguiu depois de a
 /// Vitrine fechar e abrir eram invisíveis: a barra só existia para o `Baixar` da ficha,
-/// e o estado dela morria com o processo. Aqui os `appmanifest` são olhados de tempos em
-/// tempos, e o que estiver em andamento ganha o mesmo acompanhamento (`acompanhar`).
+/// e o estado dela morria com o processo. Aqui os `appmanifest` são olhados quando o
+/// Windows diz que um mudou, e o que estiver em andamento ganha o mesmo acompanhamento (`acompanhar`).
 ///
 /// SÓ COM A STEAM ABERTA: com ela fechada o manifesto de um download interrompido
 /// continua dizendo "em andamento", e a barra ficaria parada para sempre.
 fn vigiar(r: Compartilhado) {
+    use crate::vigia_arquivos::{Chave, Lugar, Parar, Vigia};
+    let acorda = Parar::novo();
+    let mut avisos = Vigia::novo(acorda.clone());
+    // Abriu ou fechou a Steam.
+    let mut ativa = Chave::nova(acorda, windows::core::w!("Software\\Valve\\Steam\\ActiveProcess"));
     let mut lidos: HashMap<PathBuf, (std::time::SystemTime, Option<Manifesto>)> = HashMap::new();
     let mut em_curso: std::collections::HashSet<u32> = Default::default();
     // Os que acabaram de terminar: o manifesto no disco ainda pode dizer "em andamento"
@@ -628,7 +633,14 @@ fn vigiar(r: Compartilhado) {
         }
         recentes.retain(|_, t| t.elapsed() < Duration::from_secs(60));
         em_curso = agora;
-        if let Some(steam) = crate::installed::steam_root().filter(|_| steam_aberta()) {
+        // Primeiro o Windows passa a avisar, depois se olha: nada cai no meio.
+        let raiz = crate::installed::steam_root();
+        let lugares: Vec<Lugar> = raiz.iter().flat_map(|s| crate::installed::steam_libraries(s))
+            .map(|pasta| Lugar { pasta, fundo: false, grava: true, nomes: &["*.acf", "libraryfolders.vdf"] }).collect();
+        avisos.pastas(&lugares);
+        avisos.esquecer();
+        let avisada = ativa.as_mut().is_some_and(Chave::armar) && !lugares.is_empty() && avisos.completo();
+        if let Some(steam) = raiz.filter(|_| steam_aberta()) {
             let achados = varrer(&steam, &mut lidos);
             /* O que foi tirado da tela e acabou de instalar: o cartão tem que virar "Jogar". */
             let sairam: Vec<u32> = dispensados().keys().copied().filter(|id| !achados.iter().any(|m| m.appid == *id)).collect();
@@ -665,7 +677,11 @@ fn vigiar(r: Compartilhado) {
                     .spawn(move || acompanhar(appid, &steam, aux.as_deref(), &r, Origem::Achado));
             }
         }
-        std::thread::sleep(Duration::from_secs(4));
+        /* SÓ COM NADA EM CURSO se espera pelo aviso: um download andando, ou um que acabou de sair, muda
+         * de estado aqui dentro, sem nada mudar no disco. */
+        let parado = avisada && em_curso.is_empty() && recentes.is_empty() && dispensados().is_empty();
+        // Ela grava vários de uma vez: uma olhada só.
+        if avisos.esperar(Some(Duration::from_secs(if parado { 60 } else { 4 }))) { avisos.juntar(Duration::from_millis(300)); }
     }
 }
 
@@ -1525,3 +1541,7 @@ mod barra_ao_vivo {
         ate("e não volta", 1, &|a| a.is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "medida_steam.rs"]
+mod medida;

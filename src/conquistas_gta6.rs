@@ -26,7 +26,7 @@
 use crate::achievement_watch::Earned;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use crate::vigia_arquivos::{marca, Lugar, Marca, Parar, Ritmo, Volta};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, SystemTime};
 
@@ -331,7 +331,7 @@ pub fn linhas(arquivo: &Path) -> Vec<crate::layout::AchievementRow> {
 /// Um arquivo de progresso vigiado.
 struct Vigiado {
     arquivo: PathBuf,
-    carimbo: Option<SystemTime>,
+    carimbo: Option<Marca>,
     /// O que já estava nele foi lido. Um arquivo que existia e não pôde ser lido na abertura
     /// ainda não tem linha de base.
     lido: bool,
@@ -351,12 +351,12 @@ fn data_de(arquivo: &Path) -> Option<SystemTime> {
 /// meio (como `conquistas_extra::ler_estavel`). O ARQUIVO PEGO NO MEIO DA GRAVAÇÃO é texto
 /// válido a que só faltam linhas: como linha de base, as conquistas antigas que faltavam
 /// saíam como novas, na tela e no Xbox, que não tem desfazer.
-fn ler_estavel(arquivo: &Path) -> Option<(Option<SystemTime>, String)> {
-    let antes = data_de(arquivo);
+fn ler_estavel(arquivo: &Path) -> Option<(Option<Marca>, String)> {
+    let antes = marca(arquivo);
     let primeira = ler(arquivo).filter(|t| !t.trim().is_empty())?;
     std::thread::sleep(Duration::from_millis(120));
     let segunda = ler(arquivo)?;
-    (antes.is_some() && antes == data_de(arquivo) && primeira == segunda).then_some((antes, segunda))
+    (antes.is_some() && antes == marca(arquivo) && primeira == segunda).then_some((antes, segunda))
 }
 
 impl Vigia {
@@ -382,46 +382,66 @@ impl Vigia {
     }
 
     /// As que chegaram a 100% desde a última volta, e se o mod já avisa por conta própria.
-    fn volta(&mut self) -> Vec<(u32, bool)> {
+    /// O segundo valor: algum não pôde ser lido, e vale tentar de novo logo. `sujo`: o Windows avisou
+    /// que este mudou, mesmo com a mesma data.
+    fn olhar(&mut self, sujo: impl Fn(&Path) -> bool) -> (Vec<(u32, bool)>, bool) {
+        let mut falta = false;
         let mut novas = Vec::new();
         let mut arquivos = std::mem::take(&mut self.arquivos);
         for um in &mut arquivos {
             if !um.lido {
                 self.linha_de_base(um);
+                falta |= !um.lido && um.arquivo.exists();
                 continue;
             }
             // A data ANTES da leitura: o que for escrito depois dela muda a data, e é lido na próxima.
-            let agora = data_de(&um.arquivo);
-            if agora.is_none() || agora == um.carimbo {
+            let agora = marca(&um.arquivo);
+            if agora.is_none() || (agora == um.carimbo && !sujo(&um.arquivo)) {
                 continue;
             }
-            let Some(texto) = ler(&um.arquivo) else { continue };
+            let mut texto = ler(&um.arquivo);
+            // Regravado por cima, o começo novo com o fim velho é texto válido: novidade só vale repetida.
+            if texto.as_ref().is_some_and(|t| obtidas(t).iter().any(|id| !self.vistas.contains(id))) {
+                std::thread::sleep(Duration::from_millis(12));
+                if marca(&um.arquivo) != agora || ler(&um.arquivo) != texto { texto = None; }
+            }
+            let Some(texto) = texto else { (um.carimbo, falta) = (None, true); continue };
             um.carimbo = agora;
             let silencioso = mod_avisa(&texto);
             novas.extend(obtidas(&texto).into_iter().filter(|id| self.vistas.insert(*id)).map(|id| (id, silencioso)));
         }
         self.arquivos = arquivos;
-        novas
+        (novas, falta)
     }
+    #[cfg(test)]
+    fn volta(&mut self) -> Vec<(u32, bool)> { self.olhar(|_| false).0 }
 }
 
-/// O vigia: lê o progresso a cada 1,5 s e avisa a que chegou a 100% depois da abertura.
+/// O vigia: lê o progresso quando o Windows diz que mudou, e avisa a que chegou a 100% depois da abertura.
 /// Quando o mod mostra o próprio aviso, o do Tungsten vem com `silencioso` (só para o
 /// registro e o celular), para não aparecer dois por cima do jogo.
-pub fn vigiar(arquivos: Vec<PathBuf>) -> (mpsc::Receiver<(Earned, bool)>, Arc<AtomicBool>) {
+pub fn vigiar(arquivos: Vec<PathBuf>) -> (mpsc::Receiver<(Earned, bool)>, Arc<Parar>) {
     let (tx, rx) = mpsc::channel();
-    let parar = Arc::new(AtomicBool::new(false));
+    let parar = Parar::novo();
     let sair = parar.clone();
     let _ = std::thread::Builder::new().name("vitrine-conquistas-gta6".into()).spawn(move || {
         let lista = lista();
-        let mut vigia = Vigia::abrir(arquivos);
-        while !sair.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(1500));
-            for (id, silencioso) in vigia.volta() {
+        let onde: Vec<Lugar> = arquivos.iter().filter_map(|a| a.parent()).map(|p| Lugar { pasta: p.to_path_buf(), fundo: false, grava: true, nomes: &["local_achievements.txt", "achievements.txt"] }).collect();
+        let mut vigia = Vigia::abrir(arquivos.clone());
+        let mut ritmo = Ritmo::novo(sair);
+        ritmo.vigia.pastas(&onde);
+        loop {
+            let (novas, falta) = vigia.olhar(|p| ritmo.vigia.sujo(p));
+            for (id, silencioso) in novas {
                 if tx.send((aviso(id, &lista), silencioso)).is_err() {
                     return;
                 }
                 crate::wake::notify();
+            }
+            match ritmo.esperar(&arquivos, falta, None) {
+                Volta::Parou => return,
+                Volta::Mudou { listar: true } => ritmo.vigia.pastas(&onde),
+                _ => {}
             }
         }
     });

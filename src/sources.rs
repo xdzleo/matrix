@@ -818,6 +818,8 @@ pub enum Command {
 struct Shared {
     version: std::sync::atomic::AtomicU64,
     snapshot: std::sync::Mutex<Snapshot>,
+    /// Alguma coisa foi publicada: acorda o preparo das fichas, que dorme sem ter o que fazer.
+    mudou: tokio::sync::Notify,
 }
 
 impl Shared {
@@ -837,6 +839,7 @@ impl Shared {
         }
         self.version
             .fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.mudou.notify_one();
         crate::wake::notify();
     }
 }
@@ -851,7 +854,7 @@ pub struct Service {
     shared: std::sync::Arc<Shared>,
     details: tokio::sync::mpsc::UnboundedSender<Ficha>,
     /// Os jogos que estão na tela, para a busca ao fundo começar por eles.
-    perto: std::sync::mpsc::Sender<Vec<u32>>,
+    perto: tokio::sync::mpsc::UnboundedSender<Vec<u32>>,
     /// As fichas que a busca ao fundo acabou de trazer.
     aquecidas: std::sync::mpsc::Receiver<GameInfo>,
 }
@@ -860,6 +863,7 @@ impl Service {
     pub fn start() -> Self {
         let (commands, mut inbox) = tokio::sync::mpsc::unbounded_channel();
         let shared = std::sync::Arc::new(Shared {
+            mudou: Default::default(),
             version: std::sync::atomic::AtomicU64::new(0),
             snapshot: std::sync::Mutex::new(Snapshot::default()),
         });
@@ -1260,7 +1264,7 @@ impl Service {
             });
         });
 
-        let (perto, perto_rx) = std::sync::mpsc::channel::<Vec<u32>>();
+        let (perto, perto_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u32>>();
         let (pronta, aquecidas) = std::sync::mpsc::channel::<GameInfo>();
         let todos = shared.clone();
         let _ = std::thread::Builder::new()
@@ -2414,6 +2418,7 @@ fn browser_saved_file_becomes_the_protected_source() {
     let catalogue = Catalogue::at(base.join("perfil"));
     let url = "https://hydralinks.cloud/sources/fitgirl.json".to_string();
     let shared = std::sync::Arc::new(Shared {
+            mudou: Default::default(),
         version: std::sync::atomic::AtomicU64::new(0),
         snapshot: std::sync::Mutex::new(Snapshot { protected: vec![url.clone()], ..Default::default() }),
     });
@@ -2459,6 +2464,7 @@ fn sources_are_validated_before_saving_and_can_be_removed() {
     std::fs::create_dir_all(&base).unwrap();
     let catalogue = Catalogue::at(base.join("perfil"));
     let shared = std::sync::Arc::new(Shared {
+            mudou: Default::default(),
         version: std::sync::atomic::AtomicU64::new(0),
         snapshot: std::sync::Mutex::new(Snapshot::default()),
     });
@@ -3496,7 +3502,7 @@ fn passar_na_frente(fila: &mut std::collections::VecDeque<(u32, bool)>, lista: V
 /// O que a loja não tem fica anotado e não é pedido de novo.
 fn aquecer(
     shared: std::sync::Arc<Shared>,
-    perto: std::sync::mpsc::Receiver<Vec<u32>>,
+    mut perto: tokio::sync::mpsc::UnboundedReceiver<Vec<u32>>,
     prontas: std::sync::mpsc::Sender<GameInfo>,
 ) {
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
@@ -3577,7 +3583,7 @@ fn aquecer(
             }
             conferido = total;
             // A tela manda: o que está nela passa na frente.
-            for lista in perto.try_iter() {
+            while let Ok(lista) = perto.try_recv() {
                 passar_na_frente(&mut fila, lista, &mut da_tela);
             }
             fila.truncate(20_000);
@@ -3588,7 +3594,22 @@ fn aquecer(
                  * tempo todo, enquanto a Vitrine estava aberta). */
                 fila.extend(titulos.iter().map(|e| e.appid).filter(|id| *id > 0 && !feitos.contains(id) && !sem_ficha.contains(id)).map(|id| (id, false)));
                 if fila.is_empty() {
-                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    /* NADA A FAZER: dorme até a tela pedir uma ficha ou o catálogo mudar. Antes acordava a
+                     * cada 3 s para percorrer o catálogo inteiro, e a ficha pedida esperava por isso. */
+                    let vistos = std::sync::Arc::downgrade(&titulos);
+                    drop(titulos);
+                    loop {
+                        tokio::select! {
+                            lista = perto.recv() => match lista {
+                                Some(lista) => { passar_na_frente(&mut fila, lista, &mut da_tela); break; }
+                                None => return,
+                            },
+                            _ = shared.mudou.notified() => {
+                                let s = shared.snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if s.titles.len() + s.nomes_steam.len() != conferido || std::sync::Arc::as_ptr(&s.titles) != vistos.as_ptr() { break; }
+                            }
+                        }
+                    }
                     continue;
                 }
             }
@@ -4142,3 +4163,7 @@ fn a_marca_do_catalogo_muda_so_com_o_disco() {
     assert_eq!(com_fonte, catalogue.marca());
     let _ = std::fs::remove_dir_all(&raiz);
 }
+
+#[cfg(test)]
+#[path = "medida_fichas.rs"]
+mod medida;
