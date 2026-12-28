@@ -181,6 +181,18 @@ impl Vigia {
     }
     pub fn seguro(&self, p: &Path) -> bool { self.do_arquivo(&chave(p)).is_some() }
     pub fn soltar(&mut self, p: &str) { if let Some(k) = self.do_arquivo(p) { self.largar(k); } }
+    /// Alguém mais está com este arquivo aberto? A alça do oplock, só de atributos, não conta. O Windows
+    /// percorre as alças de todos os processos (uns 14 ms, medido): não é para toda hora.
+    fn aberto_por_alguem(&self, c: &str) -> bool {
+        #[link(name = "ntdll")]
+        extern "system" { fn NtQueryInformationFile(h: HANDLE, estado: *mut [usize; 2], em: *mut usize, tam: u32, classe: u32) -> i32; }
+        const QUEM_USA: u32 = 47; // FileProcessIdsUsingFileInformation
+        let Some(p) = self.do_arquivo(c).and_then(|k| self.pedidos.get(&k)) else { return false };
+        let (mut estado, mut quem) = ([0usize; 2], [0usize; 64]);
+        let r = unsafe { NtQueryInformationFile((**p).alca, &mut estado, quem.as_mut_ptr(), std::mem::size_of_val(&quem) as u32, QUEM_USA) };
+        // Mais gente do que cabe também é alguém. Não deu para saber: solta, que é o que nunca estorva.
+        r as u32 == 0xC000_0004 || r as u32 == 0x8000_0005 || (r >= 0 && quem[0] as u32 > 0)
+    }
     fn do_arquivo(&self, c: &str) -> Option<usize> {
         self.pedidos.iter().find(|(_, p)| unsafe { (***p).vivo && matches!(&(***p).tipo, Tipo::Arquivo(a) if chave(a) == c) }).map(|(k, _)| *k)
     }
@@ -396,11 +408,14 @@ pub struct Ritmo {
     de_novo: Option<Instant>,
     ultima: Option<Instant>,
     respiro: Duration,
+    /// A pasta avisou destes, que estão com o oplock: talvez quem os gravava os tenha fechado.
+    duvida: HashSet<String>,
+    perguntei: Option<Instant>,
 }
 
 impl Ritmo {
     pub fn novo(parar: Arc<Parar>) -> Self {
-        Self { vigia: Vigia::novo(parar.clone()), parar, marcas: HashMap::new(), relogio: Instant::now() + RELOGIO, tentou: 0, de_novo: None, ultima: None, respiro: Duration::ZERO }
+        Self { vigia: Vigia::novo(parar.clone()), parar, marcas: HashMap::new(), relogio: Instant::now() + RELOGIO, tentou: 0, de_novo: None, ultima: None, respiro: Duration::ZERO, duvida: HashSet::new(), perguntei: None }
     }
 
     /// Dorme até haver o que ler. `falta`: algum arquivo não pôde ser lido, e tenta-se de novo
@@ -442,13 +457,22 @@ impl Ritmo {
         self.ultima = Some(Instant::now());
     }
 
-    /// O oplock avisa ANTES de a escrita entrar: espera ela aparecer. E quem foi fechado volta a ser
-    /// avisado pela pasta.
+    /// Quem foi fechado volta a ser avisado pela pasta. A PASTA AVISAR NÃO PROVA QUE FECHOU: a nossa
+    /// própria leitura, ao terminar, já faz o Windows acertar a data e o tamanho dele e avisar.
+    fn tirar_duvida(&mut self) {
+        if self.duvida.is_empty() || self.perguntei.is_some_and(|q| q.elapsed() < RELOGIO) { return; }
+        for c in std::mem::take(&mut self.duvida) {
+            if !self.vigia.aberto_por_alguem(&c) { self.vigia.soltar(&c); }
+        }
+        self.perguntei = Some(Instant::now());
+    }
+
+    /// O oplock avisa ANTES de a escrita entrar: espera ela aparecer.
     fn conferir_escrita(&mut self, arquivos: &[PathBuf]) {
         for p in arquivos {
             if !self.vigia.sujo(p) { continue; }
             let c = chave(p);
-            if self.vigia.fechados.contains(&c) { self.vigia.soltar(&c); }
+            if self.vigia.fechados.contains(&c) && self.vigia.seguro(p) { self.duvida.insert(c); }
             let antes = self.marcas.get(p).copied().flatten();
             let mut agora = marca(p);
             for ms in [0, 1, 2, 4, 8, 15, 30, 60] {
@@ -458,10 +482,12 @@ impl Ritmo {
             }
             self.marcas.insert(p.clone(), agora);
         }
+        self.tirar_duvida();
     }
 
     /// O que mudou sem a pasta avisar: alguém o mantém aberto, e daqui em diante o NTFS avisa.
     fn pelo_relogio(&mut self, arquivos: &[PathBuf]) -> bool {
+        self.tirar_duvida();
         let mut mudou = false;
         for p in arquivos {
             let agora = marca(p);
@@ -623,6 +649,10 @@ mod tests {
             assert_eq!(r.esperar(&arquivos, false, Some(Duration::from_secs(3))), Volta::Mudou { listar: false });
             assert!(r.vigia.sujo(&f));
             piores = piores.max(t.elapsed());
+            // Ler também faz a pasta avisar, e isso não é o jogo fechando o arquivo.
+            assert!(std::fs::read(&f).unwrap().ends_with(b"2"));
+            while r.esperar(&arquivos, false, Some(Duration::from_millis(60))) != Volta::Prazo {}
+            assert!(r.vigia.seguro(&f));
         }
         assert!(piores < Duration::from_millis(400), "{piores:?}: veio do relógio, não do NTFS");
         drop(a);

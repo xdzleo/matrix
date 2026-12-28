@@ -190,7 +190,8 @@ fn atraso_do_aviso() {
             }
             _ => std::fs::write(&arquivo, conteudo(formato, n)).unwrap(),
         }
-        let esperado = if nasce { "Conquista 1".to_string() } else { format!("Conquista {n}") };
+        // O do SKIDROW não diz o appid: sai o nome interno.
+        let esperado = if nasce { "Conquista 1".to_string() } else if formato == "skidrow" { n.to_string() } else { format!("Conquista {n}") };
         while quando.elapsed() < Duration::from_secs(12) {
             if let Some(e) = vigia.poll() {
                 if e.title == esperado || matches!(formato, "rpcs3" | "gta6") { ms.push(quando.elapsed().as_secs_f64() * 1000.); break; }

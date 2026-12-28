@@ -1637,6 +1637,8 @@ impl RetroWatch {
                     crate::wake::notify();
                 }
                 if acabou { break; }
+                // A volta das de tempo não adia a olhada já marcada.
+                if !quieto && avisos.completo() && olhar_em.is_some_and(|o| o > agora) { continue; }
                 // Não deu para ler, ou não há aviso do Windows ali: a volta de antes.
                 olhar_em = (vigia.falta() || !avisos.completo()).then(|| agora + relogio);
             }
