@@ -1,15 +1,21 @@
 //! O QUE MUDA OS ARQUIVOS: copiar, mover, mudar o nome, criar pasta e mandar para a Lixeira. Nada aqui apaga de
 //! vez.
 //!
-//! QUEM FAZ É O WINDOWS (`IFileOperation`, o mesmo do Explorer): o andamento, a pergunta de "já existe" e a
-//! volta pelo Ctrl+Z do Explorer são os dele.
+//! QUEM FAZ É O WINDOWS (`IFileOperation`, o mesmo do Explorer): a pergunta de "já existe" e a volta pelo Ctrl+Z
+//! do Explorer são as dele. O andamento ele conta, e quem mostra é o rodapé da nossa janela.
 //!
 //! NUNCA COM OS PODERES DAQUI. O Matrix roda como administrador, e mandar para a Lixeira uma pasta do Windows
-//! passaria calado. O trabalho vai num processo com os direitos comuns da pessoa (`--arquivos-fazer`), e onde
+//! passaria calado. O trabalho vai num processo com os direitos comuns da pessoa (`arquivos_ajudante`), e onde
 //! é preciso mais o Windows pergunta. Sem conseguir esse processo, nada é feito.
-use std::ffi::{OsStr, OsString};
+use crate::arquivos_ajudante::{self as ajudante, Ajudante, Recado};
+use crate::recado;
+use std::cell::{Cell, RefCell};
+use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
@@ -17,7 +23,6 @@ use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::*;
 use windows::Win32::UI::Shell::*;
 
-pub const ARG: &str = "--arquivos-fazer";
 const CF_HDROP: u32 = 15;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -51,18 +56,71 @@ pub enum Fim {
 }
 
 impl Pedido {
-    /// Nomes do Windows podem não ser texto válido: vai em UTF-16 cru, com um zero no fim de cada parte.
-    fn escrever(&self) -> Vec<u8> {
-        let v = OsString::from(TODOS.iter().position(|f| *f == self.fazer).unwrap_or(0).to_string());
-        [v.as_os_str(), self.para.as_os_str(), &self.nome].into_iter().chain(self.itens.iter().map(|i| i.as_os_str())).flat_map(|p| p.encode_wide().chain([0]).collect::<Vec<_>>()).flat_map(u16::to_le_bytes).collect()
+    fn escrever(&self) -> Recado {
+        let fazer = TODOS.iter().position(|f| *f == self.fazer).unwrap_or(0);
+        recado!["fazer", fazer.to_string(), self.para.clone(), self.nome.clone()].into_iter().chain(self.itens.iter().map(|i| i.clone().into())).collect()
     }
-    fn ler(b: &[u8]) -> Option<Pedido> {
-        let v: Vec<u16> = b.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
-        let mut p = v.strip_suffix(&[0])?.split(|c| *c == 0).map(OsString::from_wide);
+    fn ler(r: &Recado) -> Option<Pedido> {
+        let mut p = r.iter().cloned();
+        p.next().filter(|p| p == "fazer")?;
         let fazer = *TODOS.get(p.next()?.to_str()?.parse::<usize>().ok()?)?;
         let (para, nome) = (p.next()?.into(), p.next()?);
         Some(Pedido { fazer, para, nome, itens: p.map(PathBuf::from).collect() })
     }
+}
+
+/// Até onde o trabalho foi.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Andamento {
+    /// De 0 a 1.
+    pub parte: f32,
+    /// O arquivo de agora.
+    pub nome: String,
+}
+
+/// Quem ouve o Windows contar o andamento.
+#[implement(IFileOperationProgressSink)]
+struct Conta {
+    /// `false`: a pessoa mandou parar.
+    dizer: Box<dyn Fn(Andamento) -> bool>,
+    nome: RefCell<String>,
+    disse: Cell<Option<Instant>>,
+}
+impl Conta {
+    fn agora(&self, i: Option<&IShellItem>) -> Result<()> {
+        if let Some(n) = i.and_then(|i| unsafe { i.GetDisplayName(SIGDN_NORMALDISPLAY) }.ok()) {
+            *self.nome.borrow_mut() = unsafe { n.to_string() }.unwrap_or_default();
+            unsafe { CoTaskMemFree(Some(n.0 as *const _)) };
+        }
+        Ok(())
+    }
+}
+#[allow(non_snake_case)]
+impl IFileOperationProgressSink_Impl for Conta_Impl {
+    fn UpdateProgress(&self, tudo: u32, feito: u32) -> Result<()> {
+        // Um arquivo pequeno por vez avisa mil vezes por segundo: dez chegam.
+        if self.disse.get().is_some_and(|t| t.elapsed() < Duration::from_millis(100)) && feito < tudo {
+            return Ok(());
+        }
+        self.disse.set(Some(Instant::now()));
+        let parte = if tudo == 0 { 0. } else { (feito as f32 / tudo as f32).min(1.) };
+        if (self.dizer)(Andamento { parte, nome: self.nome.borrow().clone() }) { Ok(()) } else { Err(Error::from(HRESULT(DESISTIU[0] as i32))) }
+    }
+    fn PreRenameItem(&self, _: u32, i: Option<&IShellItem>, _: &PCWSTR) -> Result<()> { self.agora(i) }
+    fn PreMoveItem(&self, _: u32, i: Option<&IShellItem>, _: Option<&IShellItem>, _: &PCWSTR) -> Result<()> { self.agora(i) }
+    fn PreCopyItem(&self, _: u32, i: Option<&IShellItem>, _: Option<&IShellItem>, _: &PCWSTR) -> Result<()> { self.agora(i) }
+    fn PreDeleteItem(&self, _: u32, i: Option<&IShellItem>) -> Result<()> { self.agora(i) }
+    fn PreNewItem(&self, _: u32, _: Option<&IShellItem>, _: &PCWSTR) -> Result<()> { Ok(()) }
+    fn PostRenameItem(&self, _: u32, _: Option<&IShellItem>, _: &PCWSTR, _: HRESULT, _: Option<&IShellItem>) -> Result<()> { Ok(()) }
+    fn PostMoveItem(&self, _: u32, _: Option<&IShellItem>, _: Option<&IShellItem>, _: &PCWSTR, _: HRESULT, _: Option<&IShellItem>) -> Result<()> { Ok(()) }
+    fn PostCopyItem(&self, _: u32, _: Option<&IShellItem>, _: Option<&IShellItem>, _: &PCWSTR, _: HRESULT, _: Option<&IShellItem>) -> Result<()> { Ok(()) }
+    fn PostDeleteItem(&self, _: u32, _: Option<&IShellItem>, _: HRESULT, _: Option<&IShellItem>) -> Result<()> { Ok(()) }
+    fn PostNewItem(&self, _: u32, _: Option<&IShellItem>, _: &PCWSTR, _: &PCWSTR, _: u32, _: HRESULT, _: Option<&IShellItem>) -> Result<()> { Ok(()) }
+    fn StartOperations(&self) -> Result<()> { Ok(()) }
+    fn FinishOperations(&self, _: HRESULT) -> Result<()> { Ok(()) }
+    fn ResetTimer(&self) -> Result<()> { Ok(()) }
+    fn PauseTimer(&self) -> Result<()> { Ok(()) }
+    fn ResumeTimer(&self) -> Result<()> { Ok(()) }
 }
 
 /// O nome serve? Devolve ele limpo (o Windows não guarda espaço nem ponto no fim), ou o que dizer.
@@ -85,8 +143,11 @@ pub fn nome_serve(s: &str) -> std::result::Result<String, &'static str> {
     Ok(s.into())
 }
 
-/// Faz, nesta thread. As janelas que aparecerem são do Windows.
-unsafe fn executar(p: &Pedido) -> Result<Fim> {
+const DESISTIU: [u32; 2] = [0x8027_0000, 0x8007_04C7];
+
+/// Faz, nesta thread. As perguntas que aparecerem são do Windows; com quem ouça o andamento, a janela dele de
+/// andamento não aparece.
+unsafe fn executar(p: &Pedido, contar: Option<Box<dyn Fn(Andamento) -> bool>>) -> Result<Fim> {
     let item = |c: &Path| SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(c.as_os_str()), None);
     let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
     let mesma = p.itens.iter().all(|i| i.parent() == Some(p.para.as_path()));
@@ -100,6 +161,12 @@ unsafe fn executar(p: &Pedido) -> Result<Fim> {
     }
     if p.fazer == Fazer::Pasta || p.fazer == Fazer::Copiar && mesma {
         jeito |= FOF_RENAMEONCOLLISION | FOFX_PRESERVEFILEEXTENSIONS;
+    }
+    if let Some(dizer) = contar {
+        // Calado, ele ainda pergunta do que já existe e ainda pede o administrador.
+        jeito |= FOF_SILENT | FOFX_SHOWELEVATIONPROMPT;
+        let c: IFileOperationProgressSink = Conta { dizer, nome: RefCell::default(), disse: Cell::new(None) }.into();
+        op.Advise(&c)?;
     }
     op.SetOperationFlags(jeito)?;
     let nome = HSTRING::from(p.nome.as_os_str());
@@ -118,7 +185,6 @@ unsafe fn executar(p: &Pedido) -> Result<Fim> {
             }
         }
     }
-    const DESISTIU: [u32; 2] = [0x8027_0000, 0x8007_04C7];
     match op.PerformOperations() {
         Err(e) if DESISTIU.contains(&(e.code().0 as u32)) => Ok(Fim::Parou),
         Err(e) => Err(e),
@@ -126,13 +192,18 @@ unsafe fn executar(p: &Pedido) -> Result<Fim> {
     }
 }
 
+fn dizer_o_erro(p: &Pedido, r: Result<Fim>) -> Fim {
+    r.unwrap_or_else(|e| {
+        eprintln!("arquivos: {:?} não deu: {e}", p.fazer);
+        Fim::Falhou
+    })
+}
+
+/// Nos testes: aqui mesmo, sem outro processo.
 fn fazer_aqui(p: &Pedido) -> Fim {
     unsafe {
         let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
-        let r = executar(p).unwrap_or_else(|e| {
-            eprintln!("arquivos: {:?} não deu: {e}", p.fazer);
-            Fim::Falhou
-        });
+        let r = dizer_o_erro(p, executar(p, None));
         if com {
             CoUninitialize();
         }
@@ -140,67 +211,78 @@ fn fazer_aqui(p: &Pedido) -> Fim {
     }
 }
 
-/// O processo sem administrador: lê o pedido, faz e sai com a resposta.
-pub fn processo(recado: &Path) -> i32 {
-    // Só um pedido nosso é lido e apagado: o argumento é de quem quiser chamar.
-    let nosso = recado.extension() == Some(OsStr::new("pedido-matrix"));
-    let p = nosso.then(|| std::fs::read(recado).ok()).flatten().and_then(|b| Pedido::ler(&b));
-    if p.is_some() {
-        let _ = std::fs::remove_file(recado);
-    }
-    // Com poderes demais, não.
-    if crate::elevacao::elevado() {
-        return 3;
-    }
-    match p.map_or(Fim::Falhou, |p| fazer_aqui(&p)) {
-        Fim::Feito => 0,
-        Fim::Parou => 1,
-        Fim::Falhou => 2,
-        Fim::SemDireitos => 3,
-    }
-}
+const FINS: [Fim; 4] = [Fim::Feito, Fim::Parou, Fim::Falhou, Fim::SemDireitos];
 
-fn mandar(p: &Pedido) -> Fim {
-    if cfg!(test) {
-        return fazer_aqui(p);
-    }
-    std::env::current_exe().map_or(Fim::Falhou, |eu| mandar_a(&eu, p))
-}
-
-/// Pede a `eu`, noutro processo e sem administrador, e espera.
-fn mandar_a(eu: &Path, p: &Pedido) -> Fim {
-    use std::io::Write;
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static N: AtomicU32 = AtomicU32::new(0);
-    let recado = std::env::temp_dir().join(format!("{}-{}-{}.pedido-matrix", std::process::id(), N.fetch_add(1, Ordering::Relaxed), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())));
-    let gravou = std::fs::File::options().write(true).create_new(true).open(&recado).and_then(|mut f| f.write_all(&p.escrever()));
-    let codigo = gravou.ok().and_then(|()| {
-        let args = [OsString::from(ARG), recado.clone().into()];
-        let pasta = eu.parent()?;
-        if !crate::elevacao::elevado() {
-            return std::process::Command::new(eu).args(&args).current_dir(pasta).status().ok()?.code();
-        }
-        let h = crate::elevacao::Fecha(crate::elevacao::abrir_comum(eu, &args, pasta)?);
-        unsafe {
-            use windows::Win32::System::Threading::*;
-            WaitForSingleObject(h.0, INFINITE);
-            let mut c = 0;
-            GetExitCodeProcess(h.0, &mut c).ok()?;
-            Some(c as i32)
-        }
+/// O ajudante: recebe um pedido, faz, conta o andamento e sai com a resposta. A janela fechar no meio não o
+/// interrompe.
+pub unsafe fn servir() -> i32 {
+    static PARAR: AtomicBool = AtomicBool::new(false);
+    let (manda, chega) = std::sync::mpsc::channel();
+    ajudante::ouvir(HWND::default(), move |r| match r {
+        Some(r) if r[0] == "parar" => PARAR.store(true, Ordering::Release),
+        r => drop(manda.send(r.and_then(Pedido::ler))),
     });
-    let _ = std::fs::remove_file(&recado);
-    match codigo {
-        Some(0) => Fim::Feito,
-        Some(1) => Fim::Parou,
-        None | Some(3) => Fim::SemDireitos,
-        _ => Fim::Falhou,
+    let Some(p) = chega.recv().ok().flatten() else { return 2 };
+    ajudante::vigiar_janelas();
+    let contar = |a: Andamento| {
+        ajudante::dizer(recado!["andou", ((a.parte * 1000.) as i32).to_string(), a.nome]);
+        !PARAR.load(Ordering::Acquire)
+    };
+    let fim = dizer_o_erro(&p, executar(&p, Some(Box::new(contar))));
+    FINS.iter().position(|f| *f == fim).unwrap_or(2) as i32
+}
+
+/// Um trabalho em andamento.
+#[derive(Default)]
+pub struct Obra {
+    ajudante: Mutex<Option<Arc<Ajudante>>>,
+    parar: AtomicBool,
+}
+impl Obra {
+    /// Para onde está: o que já foi feito fica.
+    pub fn parar(&self) {
+        self.parar.store(true, Ordering::Release);
+        if let Some(a) = &*self.ajudante.lock().unwrap_or_else(|e| e.into_inner()) {
+            a.dizer(recado!["parar"]);
+        }
     }
 }
 
-/// Faz numa thread, e depois avisa.
-pub fn fazer(p: Pedido, depois: impl FnOnce(Fim) + Send + 'static) {
-    let _ = std::thread::Builder::new().name("matrix-arquivos-fazer".into()).spawn(move || depois(mandar(&p)));
+/// O que se conta enquanto se faz.
+pub enum Nota {
+    Andou(Andamento),
+    /// Uma pergunta do Windows apareceu, ou sumiu.
+    Pergunta(bool),
+}
+
+/// Pede a `exe`, noutro processo e sem administrador, e espera.
+fn mandar(exe: Option<PathBuf>, p: &Pedido, obra: &Obra, notar: impl Fn(Nota) + Send + 'static) -> Fim {
+    let ouvir = move |r: Option<Recado>| match r {
+        Some(r) if r[0] == "andou" => notar(Nota::Andou(Andamento { parte: ajudante::numero(&r, 1) as f32 / 1000., nome: ajudante::dito(&r, 2) })),
+        Some(r) if r[0] == "janela" => notar(Nota::Pergunta(ajudante::dito(&r, 1) != "0")),
+        _ => {}
+    };
+    let Some(a) = exe.and_then(|e| Ajudante::de(&e, "fazer", ouvir)) else { return Fim::SemDireitos };
+    // O Matrix pode fechar, e o que começou vai até o fim.
+    a.soltar();
+    a.deixar_na_frente();
+    a.dizer(p.escrever());
+    *obra.ajudante.lock().unwrap_or_else(|e| e.into_inner()) = Some(a.clone());
+    if obra.parar.load(Ordering::Acquire) {
+        a.dizer(recado!["parar"]);
+    }
+    a.esperar().and_then(|c| FINS.get(c as usize).copied()).unwrap_or(Fim::Falhou)
+}
+
+/// Faz numa thread, conta o andamento, e depois avisa.
+pub fn fazer(p: Pedido, notar: impl Fn(Nota) + Send + 'static, depois: impl FnOnce(Fim) + Send + 'static) -> Arc<Obra> {
+    let obra = Arc::new(Obra::default());
+    let o = obra.clone();
+    let _ = std::thread::Builder::new().name("matrix-arquivos-fazer".into()).spawn(move || {
+        let exe = ajudante::quem();
+        depois(if cfg!(test) && exe.is_none() { fazer_aqui(&p) } else { mandar(exe, &p, &o, notar) });
+    });
+    obra
 }
 
 /* ---------------- a área de transferência, a mesma do Explorer ---------------- */
@@ -321,7 +403,7 @@ mod testes {
         }
         let vazio = Pedido { fazer: Fazer::Pasta, itens: vec![], para: r"C:\".into(), nome: "x".into() };
         assert_eq!(Pedido::ler(&vazio.escrever()), Some(vazio));
-        assert!([&b""[..], b"9\0\0\0", b"0"].iter().all(|b| Pedido::ler(b).is_none()));
+        assert!([recado![""], recado!["fazer", "9", "", ""], recado!["fazer", "0"], recado!["parar"]].iter().all(|r| Pedido::ler(r).is_none()));
     }
 
     #[test]
@@ -388,28 +470,43 @@ mod testes {
         let p = pasta("ajudante");
         let (de, para) = (p.0.join("de"), p.0.join("para"));
         std::fs::write(de.join("um ç.txt"), "um").unwrap();
+        let mandar = |p: Pedido| super::mandar(Some(exe.clone()), &p, &Obra::default(), |_| ());
         let mut t = Vec::new();
         for n in 0..10 {
-            let i = std::time::Instant::now();
+            let i = Instant::now();
             let nome = format!("Pasta {n}");
-            assert_eq!(mandar_a(&exe, &Pedido { fazer: Fazer::Pasta, itens: vec![], para: para.clone(), nome: nome.clone().into() }), Fim::Feito);
+            assert_eq!(mandar(Pedido { fazer: Fazer::Pasta, itens: vec![], para: para.clone(), nome: nome.clone().into() }), Fim::Feito);
             t.push(i.elapsed().as_secs_f64() * 1e3);
             assert!(para.join(nome).is_dir());
         }
         t.sort_by(f64::total_cmp);
         println!("criar uma pasta pelo ajudante: mediana {:.0} ms, pior {:.0}", t[5], t[9]);
-        assert_eq!(mandar_a(&exe, &Pedido { fazer: Fazer::Copiar, itens: vec![de.join("um ç.txt")], para: para.clone(), nome: "".into() }), Fim::Feito);
+        assert_eq!(mandar(Pedido { fazer: Fazer::Copiar, itens: vec![de.join("um ç.txt")], para: para.clone(), nome: "".into() }), Fim::Feito);
         assert_eq!(std::fs::read_to_string(para.join("um ç.txt")).unwrap(), "um");
+
+        // O andamento chega, só cresce, e parar no meio para mesmo.
+        let grande = de.join("grande.bin");
+        std::fs::write(&grande, vec![7u8; 600 << 20]).unwrap();
+        let copiar = Pedido { fazer: Fazer::Copiar, itens: vec![grande.clone()], para: para.clone(), nome: "".into() };
+        let v = Arc::new(Mutex::new(Vec::new()));
+        let i = Instant::now();
+        let r = super::mandar(Some(exe.clone()), &copiar, &Obra::default(), {
+            let v = v.clone();
+            move |n| if let Nota::Andou(a) = n { v.lock().unwrap().push((i.elapsed().as_millis(), a)) }
+        });
+        let andou = v.lock().unwrap().clone();
+        println!("600 MB em {:.0} ms, {} avisos: {:?}", i.elapsed().as_secs_f64() * 1e3, andou.len(), andou.iter().map(|a| (a.0, a.1.parte)).collect::<Vec<_>>());
+        assert_eq!(r, Fim::Feito);
+        assert!(andou.windows(2).all(|w| w[0].1.parte <= w[1].1.parte) && andou.last().unwrap().1.nome == "grande.bin");
+        std::fs::remove_file(para.join("grande.bin")).unwrap();
+        let obra = Arc::new(Obra::default());
+        let o = obra.clone();
+        let r = super::mandar(Some(exe.clone()), &copiar, &obra, move |n| if matches!(n, Nota::Andou(_)) { o.parar() });
+        assert_eq!(r, Fim::Parou);
+        assert!(grande.exists() && !para.join("grande.bin").exists());
+
         // O próprio ajudante, chamado como administrador, se recusa.
-        let recado = p.0.join("x.pedido-matrix");
-        std::fs::write(&recado, Pedido { fazer: Fazer::Pasta, itens: vec![], para: para.clone(), nome: "não".into() }.escrever()).unwrap();
-        assert_eq!(std::process::Command::new(&exe).arg(ARG).arg(&recado).status().unwrap().code(), Some(3));
-        assert!(!para.join("não").exists());
-        // E um arquivo que não é pedido nosso não é tocado.
-        let outro = p.0.join("meu.txt");
-        std::fs::write(&outro, "meu").unwrap();
-        std::process::Command::new(&exe).arg(ARG).arg(&outro).status().unwrap();
-        assert!(outro.exists());
+        assert_eq!(std::process::Command::new(&exe).args([ajudante::ARG, "fazer"]).stdin(std::process::Stdio::null()).status().unwrap().code(), Some(3));
     }
 
     /// Mexe na área de transferência: só na estação separada do ssh.

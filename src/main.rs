@@ -37,6 +37,8 @@ mod arranjo_completar;
 mod telas_painel;
 mod arquivos;
 mod arquivos_acoes;
+mod arquivos_ajudante;
+mod arquivos_menu;
 mod arquivos_motor;
 mod arquivos_icones;
 mod arquivos_indice;
@@ -2500,9 +2502,9 @@ fn main() -> windows::core::Result<()> {
         }
         return Ok(());
     }
-    // Copiar, mover e mandar para a Lixeira, sem administrador: ver `arquivos_acoes`.
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(arquivos_acoes::ARG)) {
-        std::process::exit(std::env::args_os().nth(2).map_or(2, |p| arquivos_acoes::processo(std::path::Path::new(&p))));
+    // Mexer em arquivo, sem administrador: ver `arquivos_ajudante`.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(arquivos_ajudante::ARG)) {
+        std::process::exit(std::env::args_os().nth(2).map_or(2, |s| arquivos_ajudante::processo(&s)));
     }
     if let Some(link) = std::env::args().skip_while(|a| a != "--nxm").nth(1) {
         nexus::recolher_link(&link);

@@ -255,6 +255,8 @@ pub struct Cena {
     /// O que dizer no lugar da lista.
     pub vazio: Option<(String, String)>,
     pub rodape: String,
+    /// Quanto da cópia já foi.
+    pub andamento: Option<f32>,
     pub dicas: Vec<(Vec<Button>, &'static str)>,
     pub controle: Family,
     pub foco: Option<Onde>,
@@ -674,7 +676,7 @@ impl Painel {
         if mudou(&|a| (a.lateral_subiu, a.lateral.is_empty()) != (c.lateral_subiu, c.lateral.is_empty())) {
             glide(&self.lateral.visual, 0., -c.lateral_subiu, m.follow().filter(|_| antes.is_some()))?;
         }
-        if mudou(&|a| (&a.rodape, &a.dicas, a.controle) != (&c.rodape, &c.dicas, c.controle)) {
+        if mudou(&|a| (&a.rodape, a.andamento, &a.dicas, a.controle) != (&c.rodape, c.andamento, &c.dicas, c.controle)) {
             self.pintar_rodape(c)?;
         }
         if mudou(&|a| (&a.vazio, a.medidas) != (&c.vazio, c.medidas)) {
@@ -966,6 +968,10 @@ impl Painel {
         self.rodape.visual.SetOffset(Vector3 { X: 0., Y: m.h - m.u(PE), Z: 0. })?;
         self.rodape.paint(m.w, m.u(PE), 1., |p: &mut Painter| {
             p.fill(rect(m.u(BORDA), 0., m.w - m.u(BORDA) * 2., 1.), 0., Color::WHITE.alpha(0.1));
+            if let Some(v) = c.andamento {
+                let h = m.u(3.).max(2.);
+                p.fill(rect(m.u(BORDA), 0., ((m.w - m.u(BORDA) * 2.) * v.clamp(0.01, 1.)).round(), h), h / 2., cor.acento);
+            }
             let (lado, h) = (m.u(24.), m.u(PE));
             // Da direita para a esquerda; o texto do rodapé fica com o resto.
             let mut x = m.w - m.u(BORDA) - m.u(4.);

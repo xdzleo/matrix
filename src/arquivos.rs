@@ -6,9 +6,11 @@
 //! está e o que cada botão, tecla e clique faz. Tudo o que pode esperar por um disco vai numa thread, e a
 //! resposta volta por mensagem com o número do pedido: a de uma pasta que já se deixou é jogada fora.
 //!
-//! ABERTA, ela tem a frente do Windows; perdeu a frente, fecha, como o menu Iniciar. Fechada, só os caminhos
-//! ficam: abrir de novo volta às mesmas abas, no mesmo lugar.
-use crate::arquivos_acoes::{self as acoes, Fazer, Fim};
+//! ABERTA, ela tem a frente do Windows; perdeu a frente, fecha, como o menu Iniciar. Só fica se quem a levou foi
+//! um ajudante daqui (uma pergunta do Windows sobre a cópia) ou enquanto o botão do mouse está apertado: pode
+//! ser um arrasto para cá. Fechada, só os caminhos ficam: abrir de novo volta às mesmas abas, no mesmo lugar.
+use crate::arquivos_acoes::{self as acoes, Andamento, Fazer, Fim, Nota, Obra};
+use crate::arquivos_ajudante as ajudante;
 use crate::arquivos_icones::{self as icones, Icones};
 use crate::arquivos_lugares::{Grupo, Lugar};
 use crate::arquivos_motor::{self as motor, Aviso, Chegou, Dados, Erro, Leitura, Ordem, Vigia};
@@ -35,6 +37,8 @@ const CHEGOU: u32 = WM_APP + 0x61;
 const CHEGOU_ICONE: u32 = WM_APP + 0x62;
 /// O compositor mostrou uma pintura; `wp` diz qual.
 const MOSTRADA: u32 = WM_APP + 0x63;
+/// A frente foi embora: ver para quem, já fora da mensagem que contou.
+const CONFERIR: u32 = WM_APP + 0x64;
 const RELOGIO_DO_FIM: usize = 0x5681;
 /// A pasta mudou: hora de ler de novo.
 const RELOGIO_DE_RELER: usize = 0x5682;
@@ -47,6 +51,10 @@ const RELOGIO_DO_DESCANSO: usize = 0x5685;
 const DESCANSO_MS: u32 = 250;
 /// Há uma pintura devida, e o aviso da anterior ainda não veio.
 const RELOGIO_DA_PINTURA: usize = 0x5686;
+/// O botão do mouse está apertado fora daqui: olhar de novo se a janela fica.
+const RELOGIO_DA_FRENTE: usize = 0x5687;
+/// Uma pergunta do Windows fechou: por este tempo a frente ainda está a caminho daqui.
+const VOLTA_DA_FRENTE: Duration = Duration::from_millis(600);
 /// Sem o aviso do compositor por este tempo (a tela apagada não avisa), pinta-se assim mesmo.
 const ESPERA_DA_PINTURA: Duration = Duration::from_millis(50);
 /// E com o processador tomado por um jogo, a lista não fica parada mais do que isto.
@@ -74,6 +82,25 @@ enum Volta {
     Decidido(Decisao),
     /// O que foi pedido, em quantos, e o número da área de transferência quando veio de lá.
     Fez(Fazer, usize, Option<u32>, Fim),
+    /// O andamento de uma obra mudou: ele está em `OBRAS`.
+    Andou,
+    /// A pergunta do Windows fechou.
+    Respondida,
+}
+
+/// O que está sendo feito agora, com a janela aberta ou não.
+static OBRAS: Mutex<Vec<(u64, Fazer, Andamento, Arc<Obra>)>> = Mutex::new(Vec::new());
+fn obras() -> std::sync::MutexGuard<'static, Vec<(u64, Fazer, Andamento, Arc<Obra>)>> {
+    OBRAS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A frente saiu daqui: para onde?
+#[derive(Clone, Copy, PartialEq)]
+enum Frente {
+    Nossa,
+    /// Para um ajudante daqui, ou ainda não se sabe.
+    Fica,
+    Foi,
 }
 
 /// O que fazer com um arquivo que só se conhece olhando dentro dele.
@@ -171,7 +198,8 @@ struct Janela {
     edita: Option<Edita>,
     /// Este nome vai aparecer na lista, e é ele que se quer em foco.
     esperado: Option<OsString>,
-    fazendo: usize,
+    /// Quando um ajudante foi visto com a frente.
+    com_ele: Option<Instant>,
     volta: usize,
     aberto_em: Instant,
     pintou_em: Instant,
@@ -200,6 +228,7 @@ enum Opcao {
     Lixeira,
     NovaPasta,
     NovaAba,
+    Parar,
 }
 impl Opcao {
     fn nome(self) -> &'static str {
@@ -213,6 +242,7 @@ impl Opcao {
             Opcao::Lixeira => "Mandar para a Lixeira",
             Opcao::NovaPasta => "Nova pasta",
             Opcao::NovaAba => "Nova aba",
+            Opcao::Parar => "Parar o que está sendo feito",
         }
     }
 }
@@ -438,9 +468,57 @@ unsafe extern "system" fn devolver(_: HWND, _: u32, relogio: usize, _: u32) {
 /// Algumas vezes por segundo: a frente foi para outro lugar sem a janela ser avisada?
 pub fn vigiar() {
     let h = ABERTO.load(Ordering::Acquire);
-    if h != 0 && unsafe { GetForegroundWindow() }.0 as usize != h && com(|p| p.aberto_em.elapsed() > FOLGA_DA_FRENTE).unwrap_or(false) {
+    if h != 0 && unsafe { GetForegroundWindow() }.0 as usize != h && com(|p| p.aberto_em.elapsed() > FOLGA_DA_FRENTE && p.frente() == Frente::Foi).unwrap_or(false) {
         fechar();
     }
+}
+
+/// A janela perdeu a frente: fecha, fica, ou olha de novo daqui a pouco.
+fn conferir_a_frente() {
+    let r = com(|j| {
+        let f = j.frente();
+        // Com uma pergunta do Windows aberta não há o que olhar: `vigiar` basta.
+        if f == Frente::Fica && !ajudante::e_dele(unsafe { GetForegroundWindow() }) {
+            unsafe { SetTimer(j.hwnd, RELOGIO_DA_FRENTE, 30, None) };
+        }
+        f
+    });
+    if r == Some(Frente::Foi) {
+        sumir();
+    }
+}
+
+/// A frente de volta para cá, depois de emprestada a um ajudante.
+fn trazer() {
+    let h = HWND(ABERTO.load(Ordering::Acquire) as *mut _);
+    // Na área separada dos testes ninguém pode ter a frente.
+    if cfg!(test) || h.0.is_null() {
+        return;
+    }
+    unsafe {
+        if GetForegroundWindow() != h && (!SetForegroundWindow(h).as_bool() || GetForegroundWindow() != h) {
+            crate::barra_console::tomar_frente(h);
+        }
+    }
+}
+
+/// O botão principal do mouse, de qualquer janela, está apertado?
+fn botao_apertado() -> bool {
+    unsafe {
+        let trocado = GetSystemMetrics(SM_SWAPBUTTON) != 0;
+        GetAsyncKeyState(if trocado { VK_RBUTTON } else { VK_LBUTTON }.0 as i32) < 0
+    }
+}
+
+/// O Windows está perguntando se deixa mexer como administrador?
+fn pedindo_permissao(frente: HWND) -> bool {
+    if frente.0.is_null() {
+        // Na tela escurecida dele, daqui não se vê janela nenhuma na frente.
+        return true;
+    }
+    let mut b = [0u16; 64];
+    let n = unsafe { GetClassNameW(frente, &mut b) } as usize;
+    String::from_utf16_lossy(&b[..n]).starts_with("Credential Dialog")
 }
 
 pub fn destruir() {
@@ -596,6 +674,8 @@ struct Feito {
     fecha: bool,
     /// Há um programa a caminho.
     espera: bool,
+    /// A frente estava com um ajudante, e volta.
+    traz: bool,
 }
 
 impl Janela {
@@ -618,7 +698,7 @@ impl Janela {
                 avisar(CHEGOU_ICONE);
             }
         });
-        Ok(Janela { hwnd, painel, medidas, lugar, m, a: Aberta::default(), busca: String::new(), lugares: Vec::new(), lateral_subiu: 0., icones, foco: None, sobre: None, apertou: None, clicou_em: None, ponto: None, controle, recado: String::new(), pergunta: None, escolhidos: BTreeSet::new(), desde: None, edita: None, esperado: None, fazendo: 0, volta: ancora.volta, ancora, aberto_em: Instant::now(), pintou_em: Instant::now(), pinturas: 0, mostradas: 0, falta_pintar: false })
+        Ok(Janela { hwnd, painel, medidas, lugar, m, a: Aberta::default(), busca: String::new(), lugares: Vec::new(), lateral_subiu: 0., icones, foco: None, sobre: None, apertou: None, clicou_em: None, ponto: None, controle, recado: String::new(), pergunta: None, escolhidos: BTreeSet::new(), desde: None, edita: None, esperado: None, com_ele: None, volta: ancora.volta, ancora, aberto_em: Instant::now(), pintou_em: Instant::now(), pinturas: 0, mostradas: 0, falta_pintar: false })
     }
 
     fn aba(&mut self) -> &mut Aba {
@@ -701,6 +781,20 @@ impl Janela {
         let filho = self.aqui().file_name().map(|n| n.to_os_string());
         self.ir(pai, false);
         self.aba().aqui.foco = filho;
+    }
+
+    /// Com quem está a frente do Windows.
+    fn frente(&mut self) -> Frente {
+        let f = unsafe { GetForegroundWindow() };
+        if f == self.hwnd {
+            return Frente::Nossa;
+        }
+        if ajudante::e_dele(f) {
+            self.com_ele = Some(Instant::now());
+            return Frente::Fica;
+        }
+        let ha_pouco = self.com_ele.is_some_and(|t| t.elapsed() < VOLTA_DA_FRENTE);
+        if ha_pouco || botao_apertado() || !obras().is_empty() && pedindo_permissao(f) { Frente::Fica } else { Frente::Foi }
     }
 
     /// Lê a pasta da aba. O que está na tela fica até ela chegar, por um instante.
@@ -1071,6 +1165,9 @@ impl Janela {
             v.push(Opcao::NovaPasta);
         }
         v.push(Opcao::NovaAba);
+        if !obras().is_empty() {
+            v.push(Opcao::Parar);
+        }
         self.perguntar(Questao::Menu(v), 0);
     }
 
@@ -1097,6 +1194,10 @@ impl Janela {
                 }
             }
             Opcao::NovaAba => self.nova_aba(None),
+            Opcao::Parar => {
+                obras().iter().for_each(|o| o.3.parar());
+                self.recado = "Parando…".into();
+            }
         }
         Feito::default()
     }
@@ -1173,19 +1274,32 @@ impl Janela {
     }
 
     fn fazer(&mut self, fazer: Fazer, itens: Vec<PathBuf>, nome: String, area: Option<u32>) {
-        self.fazendo += 1;
-        self.recado = match fazer {
-            Fazer::Copiar => "Copiando…",
-            Fazer::Mover => "Movendo…",
-            Fazer::Lixeira => "Mandando para a Lixeira…",
-            Fazer::Nome | Fazer::Pasta => "",
-        }.into();
+        self.recado.clear();
         let n = itens.len();
         let p = acoes::Pedido { fazer, itens, para: self.aqui().into(), nome: nome.into() };
-        acoes::fazer(p, move |fim| responder(0, Volta::Fez(fazer, n, area, fim)));
+        let vez = VEZ.fetch_add(1, Ordering::AcqRel) + 1;
+        // Quem responde é outra thread, e ela só acha a obra depois que esta a guardou.
+        let mut guarda = obras();
+        let obra = acoes::fazer(
+            p,
+            move |n| match n {
+                Nota::Andou(a) => {
+                    if let Some(o) = obras().iter_mut().find(|o| o.0 == vez) {
+                        o.2 = a;
+                    }
+                    responder(0, Volta::Andou);
+                }
+                Nota::Pergunta(true) => {}
+                Nota::Pergunta(false) => responder(0, Volta::Respondida),
+            },
+            move |fim| {
+                obras().retain(|o| o.0 != vez);
+                responder(0, Volta::Fez(fazer, n, area, fim));
+            },
+        );
+        guarda.push((vez, fazer, Andamento::default(), obra));
     }
     fn fez(&mut self, fazer: Fazer, n: usize, area: Option<u32>, fim: Fim) {
-        self.fazendo = self.fazendo.saturating_sub(1);
         if let (Some(a), Fim::Feito) = (area, fim) {
             acoes::esvaziar_a_area(self.hwnd, a);
         }
@@ -1447,6 +1561,9 @@ impl Janela {
             let fim = if e.fim.is_empty() { String::new() } else { format!(" (o {} continua)", e.fim) };
             return format!("{}{fim}: Enter confirma, Esc desiste", if e.de.is_some() { "Escreva o nome novo" } else { "Escreva o nome da pasta" });
         }
+        if let Some(s) = self.obra() {
+            return s;
+        }
         if !self.escolhidos.is_empty() {
             return format!("{} {}", quantos(self.escolhidos.len()), if self.escolhidos.len() == 1 { "escolhido" } else { "escolhidos" });
         }
@@ -1464,6 +1581,25 @@ impl Janela {
             s += " · lendo o resto…";
         }
         s
+    }
+
+    /// O que está sendo feito, para o rodapé.
+    fn obra(&self) -> Option<String> {
+        let v = obras();
+        let (_, fazer, a, _) = v.last()?;
+        let o_que = match fazer {
+            Fazer::Copiar => "Copiando",
+            Fazer::Mover => "Movendo",
+            Fazer::Lixeira => "Mandando para a Lixeira",
+            // Num instante: dizer só piscaria.
+            Fazer::Nome | Fazer::Pasta => return None,
+        };
+        let quanto = if a.parte > 0. { format!(" {:.0}%", (a.parte * 100.).floor()) } else { "…".into() };
+        let resto = if v.len() > 1 { format!(" (e mais {})", v.len() - 1) } else { String::new() };
+        Some(format!("{o_que}{quanto}{resto}{}{}", if a.nome.is_empty() { "" } else { ": " }, a.nome))
+    }
+    fn andamento(&self) -> Option<f32> {
+        obras().iter().rev().find(|o| matches!(o.1, Fazer::Copiar | Fazer::Mover | Fazer::Lixeira)).map(|o| o.2.parte)
     }
 
     fn dicas(&self) -> Vec<(Vec<Button>, &'static str)> {
@@ -1522,6 +1658,7 @@ impl Janela {
             linhas,
             vazio,
             rodape: self.rodape(),
+            andamento: self.andamento(),
             dicas: self.dicas(),
             controle: if PLAYSTATION.load(Ordering::Relaxed) { Family::PlayStation } else { Family::Xbox },
             foco: self.foco,
@@ -1622,6 +1759,11 @@ impl Janela {
                 pintar = true;
                 continue;
             }
+            if let Volta::Andou | Volta::Respondida = v {
+                feito.traz |= matches!(v, Volta::Respondida);
+                pintar = true;
+                continue;
+            }
             if vez != self.a.vez {
                 continue;
             }
@@ -1688,7 +1830,7 @@ impl Janela {
                 Volta::Decidido(Decisao::Oferecer(p)) => {
                     self.perguntar(Questao::Instalar(p), 0);
                 }
-                Volta::Lugares(_) | Volta::Fez(..) => {}
+                Volta::Lugares(_) | Volta::Fez(..) | Volta::Andou | Volta::Respondida => {}
             }
         }
         if pintar {
@@ -1762,6 +1904,8 @@ fn acabar(f: Option<Feito>) -> Vec<Acao> {
         fechar();
     } else if f.espera {
         fechar_esperando();
+    } else if f.traz && com(|j| j.frente() == Frente::Fica).unwrap_or(false) {
+        trazer();
     }
     f.acoes
 }
@@ -1991,7 +2135,11 @@ unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
         }
         // Um clique fora, um Alt+Tab, a tecla Windows: a frente já é de outro.
         WM_ACTIVATE if wp.0 & 0xffff == WA_INACTIVE as usize => {
-            sumir();
+            let _ = PostMessageW(h, CONFERIR, WPARAM(0), LPARAM(0));
+        }
+        CONFERIR => {
+            conferir_a_frente();
+            return LRESULT(0);
         }
         WM_CLOSE => {
             fechar();
@@ -2191,6 +2339,7 @@ unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
             let _ = KillTimer(h, wp.0);
             match wp.0 {
                 RELOGIO_DO_FIM if !aberto() => encerrar(),
+                RELOGIO_DA_FRENTE if aberto() => conferir_a_frente(),
                 RELOGIO_DA_PINTURA => {
                     com(|j| {
                         if std::mem::take(&mut j.falta_pintar) {
