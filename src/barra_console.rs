@@ -97,6 +97,12 @@ pub enum Acao {
     Iniciar(isize),
     /// O painel das telas, na barra desta tela.
     Telas(isize),
+    /// Os arquivos, na barra desta tela.
+    Arquivos(isize),
+    /// Um arquivo escolhido neles: abre com o programa dele.
+    AbrirArquivo { caminho: PathBuf, tela: isize },
+    /// Um instalador escolhido neles: o Matrix instala.
+    InstalarArquivo { titulo: String, setup: PathBuf },
     /// Testar este modo numa tela (`\\.\DISPLAY2`), com a pergunta de 15 segundos.
     TrocarModo { tela: String, modo: crate::display_mode::Mode },
     /// O menu do botão direito dele (Win+X).
@@ -230,6 +236,8 @@ pub struct Item {
     pub iniciar: bool,
     /// O ícone das telas, o último da fila.
     pub telas: bool,
+    /// O botão dos arquivos (`arquivos`).
+    pub arquivos: bool,
     pub jogo: Option<Jogo>,
 }
 
@@ -298,9 +306,13 @@ impl Item {
         Item { nome: "Telas".into(), telas: true, ..Default::default() }
     }
 
+    fn botao_arquivos() -> Item {
+        Item { nome: "Arquivos".into(), arquivos: true, ..Default::default() }
+    }
+
     /// Um botão da barra, e não um programa: não há ícone para ler.
     fn botao(&self) -> bool {
-        self.iniciar || self.telas
+        self.iniciar || self.telas || self.arquivos
     }
 
     fn mais_recente(&self) -> Option<&(usize, String)> {
@@ -339,6 +351,9 @@ pub fn acao_de(item: &Item, frente: usize, tela: isize) -> Option<Acao> {
     }
     if item.telas {
         return Some(Acao::Telas(tela));
+    }
+    if item.arquivos {
+        return Some(Acao::Arquivos(tela));
     }
     // Aberto como um app qualquer, ele ficaria no modo livre, esperando uma janela que nunca vem.
     if e_o_matrix(&item.exe) {
@@ -563,6 +578,7 @@ impl Barra {
             let mut chave = match &i.atalho {
                 _ if i.iniciar => "iniciar".into(),
                 _ if i.telas => "telas".into(),
+                _ if i.arquivos => "arquivos".into(),
                 _ if i.jogo.is_some() => format!("jogo|{}", i.jogo.as_ref().map_or("", |j| &j.alvo)),
                 Some(a) => a.to_string_lossy().into_owned(),
                 None => format!("{}|{}|{}", i.aumid, i.exe, if i.exe.is_empty() { i.janelas.first().map_or(0, |j| j.0) } else { 0 }),
@@ -575,11 +591,12 @@ impl Barra {
                 icone: crate::barra_icones::pegar(&i.chave_icone(), lado).map_or(0, |b| b.0 as isize),
                 inicial: inicial(&i.nome),
                 janelas: i.janelas.len(),
-                na_frente: i.janelas.iter().any(|(j, _)| *j == self.frente) || i.iniciar && crate::iniciar::na_tela(self.tela) || i.telas && crate::telas_painel::na_tela(self.tela),
+                na_frente: i.janelas.iter().any(|(j, _)| *j == self.frente) || i.iniciar && crate::iniciar::na_tela(self.tela) || i.telas && crate::telas_painel::na_tela(self.tela) || i.arquivos && crate::arquivos::na_tela(self.tela),
                 chama: i.chama,
                 tela: if self.varias_telas { i.tela } else { 0 },
                 iniciar: i.iniciar,
                 telas: i.telas,
+                arquivos: i.arquivos,
                 jogo: i.jogo.is_some(),
                 guardado: i.jogo.as_ref().is_some_and(|j| j.guardado),
             });
@@ -750,8 +767,17 @@ pub fn chegou_icone() {
 /// A tecla Windows, tocada sozinha: o pedido vai para uma barra à vista. `false`: não há nenhuma que
 /// responda, e a tecla é do Windows. De qualquer thread.
 pub fn tecla_windows() -> bool {
+    tecla(0)
+}
+
+/// Win+E, com a opção ligada: os arquivos do Matrix. `false`: a tecla é do Windows.
+pub fn tecla_dos_arquivos() -> bool {
+    tecla(1)
+}
+
+fn tecla(qual: usize) -> bool {
     JANELAS.iter().map(|j| HWND(j.load(std::sync::atomic::Ordering::Acquire) as *mut _)).any(|h| unsafe {
-        !h.is_invalid() && IsWindowVisible(h).as_bool() && !IsHungAppWindow(h).as_bool() && PostMessageW(h, TECLA_WINDOWS, WPARAM(0), LPARAM(0)).is_ok()
+        !h.is_invalid() && IsWindowVisible(h).as_bool() && !IsHungAppWindow(h).as_bool() && PostMessageW(h, TECLA_WINDOWS, WPARAM(qual), LPARAM(0)).is_ok()
     })
 }
 
@@ -1096,7 +1122,7 @@ pub fn atualizar(console: HMONITOR, passiva: bool, outras: bool) {
                     continue;
                 }
                 let mut mudou = outro_perfil && b.principal || era_principal != b.principal || eram_varias != b.varias_telas;
-                if !focada && !e_barra(frente.0 as usize) && !crate::iniciar::e_ele(frente.0 as usize) && !crate::telas_painel::e_ele(frente.0 as usize) && b.frente != frente.0 as usize {
+                if !focada && !e_barra(frente.0 as usize) && !crate::iniciar::e_ele(frente.0 as usize) && !crate::telas_painel::e_ele(frente.0 as usize) && !crate::arquivos::e_ele(frente.0 as usize) && b.frente != frente.0 as usize {
                     b.frente = frente.0 as usize;
                     mudou = true;
                 }
@@ -1113,6 +1139,7 @@ pub fn atualizar(console: HMONITOR, passiva: bool, outras: bool) {
                 itens.insert(0, Item::botao_iniciar());
                 // Sem o vidro não há painel para abrir.
                 if b.vidro.is_some() {
+                    itens.push(Item::botao_arquivos());
                     itens.push(Item::botao_telas());
                 }
                 itens.splice(0..0, jogos.into_iter().map(|j| { let janela = janelas.iter().find(|w| w.hwnd == j.janela); Item::do_jogo(j, janela) }));
@@ -1295,7 +1322,7 @@ fn mesmo_item(velho: &Item, novos: &[Item]) -> Option<usize> {
         .iter()
         .position(|n| match (&velho.jogo, &n.jogo) {
             (Some(a), Some(b)) => a.alvo == b.alvo,
-            _ => velho.iniciar && n.iniciar || velho.telas && n.telas || velho.atalho.is_some() && n.atalho == velho.atalho,
+            _ => velho.iniciar && n.iniciar || velho.telas && n.telas || velho.arquivos && n.arquivos || velho.atalho.is_some() && n.atalho == velho.atalho,
         })
         .or_else(|| novos.iter().position(|n| n.janelas.iter().any(|(h, _)| velho.janelas.iter().any(|(v, _)| v == h))))
 }
@@ -1458,6 +1485,10 @@ pub fn ancora(tela: isize) -> Option<Ancora> {
 /// O do painel das telas.
 pub fn ancora_das_telas(tela: isize) -> Option<Ancora> {
     ancora_em(tela, |i| i.telas)
+}
+
+pub fn ancora_dos_arquivos(tela: isize) -> Option<Ancora> {
+    ancora_em(tela, |i| i.arquivos)
 }
 
 fn ancora_em(tela: isize, qual: impl Fn(&Item) -> bool) -> Option<Ancora> {
@@ -1908,7 +1939,7 @@ unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
                 vistas().find(|b| b.tela == aqui).or_else(|| vistas().find(|b| b.principal)).or_else(|| vistas().next()).map(|b| b.tela)
             });
             if let Some(t) = tela {
-                pedir_acao(Acao::Iniciar(t));
+                pedir_acao(if wp.0 == 1 { Acao::Arquivos(t) } else { Acao::Iniciar(t) });
             }
             LRESULT(0)
         }
@@ -2231,6 +2262,9 @@ mod tests {
         assert_eq!(acao_do_mouse(&t, 0, 7, WM_LBUTTONUP), Some(Acao::Telas(7)));
         assert_eq!(acao_do_mouse(&t, 0, 7, WM_MBUTTONUP), None);
         assert_eq!(mesmo_item(&t, &[Item::botao_iniciar(), Item::default(), Item::botao_telas()]), Some(2));
+        let a = Item::botao_arquivos();
+        assert_eq!(acao_de(&a, 0, 7), Some(Acao::Arquivos(7)));
+        assert_eq!(mesmo_item(&a, &[Item::botao_telas(), Item::botao_arquivos()]), Some(1));
         assert_eq!(primeiro_app(&[Item::botao_iniciar(), Item::botao_telas()]), 0, "sem app, o foco começa no Iniciar");
     }
 

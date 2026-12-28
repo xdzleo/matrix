@@ -22,6 +22,9 @@ use windows::core::{Interface, GUID, HSTRING, PWSTR};
 /// Quantos fixados o menu tem antes de a pessoa mexer neles.
 const DE_FABRICA: usize = 12;
 
+/// A janela dos arquivos do Matrix, que o menu mostra como um app.
+pub const ARQUIVOS: &str = "matrix:arquivos";
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct App {
     /// O nome dele em `shell:AppsFolder`.
@@ -267,10 +270,15 @@ pub fn reler(pronto: fn()) {
     }
     let feito = std::thread::Builder::new().name("matrix-apps".into()).spawn(move || {
         crate::covers::init_com();
-        let apps = unsafe { instalados() }.unwrap_or_else(|e| {
+        let mut apps = unsafe { instalados() }.unwrap_or_else(|e| {
             eprintln!("iniciar: a lista de apps não veio ({e})");
             Vec::new()
         });
+        if !apps.is_empty() {
+            // A janela dos arquivos do Matrix, no meio dos outros.
+            let i = apps.iter().position(|a| a.nome.to_lowercase().as_str() > "arquivos").unwrap_or(apps.len());
+            apps.insert(i, App { id: ARQUIVOS.into(), nome: "Arquivos".into(), ..Default::default() });
+        }
         let uso = casar(&apps, &unsafe { anotados() });
         // Uma leitura que falhou não apaga a de antes.
         if !apps.is_empty() {

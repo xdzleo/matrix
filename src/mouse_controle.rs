@@ -626,7 +626,7 @@ unsafe fn laco() {
         }
         conferir_fechado(&mut e, &cru);
         // Sem o lugar do campo: o teclado fica embaixo, e a busca e a primeira fileira à vista.
-        if e.ativo && crate::iniciar::teclado_pedido() {
+        if e.ativo && (crate::iniciar::teclado_pedido() || crate::arquivos::teclado_pedido()) {
             abrir_teclado(&mut e, &cru, None);
         }
         combo(&mut e, &cru, agora);
@@ -654,6 +654,7 @@ unsafe fn laco() {
         conferir_fechado(&mut e, &cru);
         e.teclado_antes = teclado_flutuante::aberto();
         crate::iniciar::teclado_esta(e.teclado_antes);
+        crate::arquivos::teclado_esta(e.teclado_antes);
     }
 }
 
@@ -721,6 +722,9 @@ unsafe fn pode_agir_porque() -> (Option<bool>, &'static str) {
     // O menu Iniciar fica com o controle, menos enquanto o teclado digita na busca dele.
     if crate::iniciar::e_ele(frente.0 as usize) {
         return if crate::iniciar::digitando() { (Some(false), "") } else { (None, "menu Iniciar na frente") };
+    }
+    if crate::arquivos::e_ele(frente.0 as usize) {
+        return if crate::arquivos::digitando() { (Some(false), "") } else { (None, "arquivos na frente") };
     }
     if crate::telas_painel::e_ele(frente.0 as usize) {
         return (None, "painel das telas na frente");

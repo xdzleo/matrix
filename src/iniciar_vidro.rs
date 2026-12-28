@@ -556,7 +556,7 @@ impl Painel {
     }
 
     /// Um clarão que anda com o cursor, e a borda acesa perto dele: como na barra.
-    fn luz_do_cursor(gfx: &Gfx, g: &Glass, area: (f32, f32), k: f32) -> Result<CompositionPropertySet> {
+    pub(crate) fn luz_do_cursor(gfx: &Gfx, g: &Glass, area: (f32, f32), k: f32) -> Result<CompositionPropertySet> {
         let c = &gfx.compositor;
         let luz = c.CreatePropertySet()?;
         for n in [h!("x"), h!("y"), h!("k")] {

@@ -149,6 +149,34 @@ pub fn abrir_sem_admin(caminho: &str) {
     }
 }
 
+/// Um arquivo escolhido na janela dos arquivos: com o programa dele, sem o administrador, e a pasta dele
+/// como a de trabalho, porque há programa que procura as peças ali.
+pub fn abrir_arquivo(caminho: &std::path::Path) {
+    let texto = caminho.to_string_lossy().into_owned();
+    if crate::area_da_pessoa::barrado(&texto) { return; }
+    // Quase nenhum programa entende um caminho de mais de 260 letras: vai o nome curto, se o disco o tiver.
+    let curto = if texto.encode_utf16().count() < 260 { None } else { nome_curto(caminho) };
+    let texto = curto.unwrap_or(texto);
+    let pasta = std::path::Path::new(&texto).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    crate::foco_trava::liberar();
+    if crate::update_store::elevated() && abrir_pela_area_de_trabalho_em(&texto, "", &pasta) {
+        return;
+    }
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        windows::Win32::UI::Shell::ShellExecuteW(None, None, &HSTRING::from(&texto), None, &HSTRING::from(pasta), SW_SHOWNORMAL);
+    }
+}
+
+fn nome_curto(caminho: &std::path::Path) -> Option<String> {
+    use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+    let longo = HSTRING::from(crate::arquivos_motor::longo(caminho).as_os_str());
+    let mut b = vec![0u16; 32768];
+    let n = unsafe { GetShortPathNameW(&longo, Some(&mut b)) } as usize;
+    let s = String::from_utf16_lossy(b.get(..n).filter(|b| !b.is_empty())?);
+    Some(s.strip_prefix(r"\\?\UNC\").map(|r| format!(r"\\{r}")).unwrap_or_else(|| s.trim_start_matches(r"\\?\").to_string()))
+}
+
 /// `steam://`, `https://`, `magnet:`... e não um caminho (`C:\\jogo.exe`).
 pub fn e_endereco(uri: &str) -> bool {
     match uri.split_once(':') {
@@ -168,6 +196,9 @@ pub fn e_endereco(uri: &str) -> bool {
  * técnica que a própria Microsoft descreve (Raymond Chen, "How can I launch an
  * unelevated process from my elevated process"). */
 fn abrir_pela_area_de_trabalho(uri: &str, parametros: &str) -> bool {
+    abrir_pela_area_de_trabalho_em(uri, parametros, "")
+}
+fn abrir_pela_area_de_trabalho_em(uri: &str, parametros: &str, pasta_de_trabalho: &str) -> bool {
     use windows::core::{Interface, BSTR, VARIANT};
     use windows::Win32::System::Com::*;
     use windows::Win32::UI::Shell::*;
@@ -177,6 +208,7 @@ fn abrir_pela_area_de_trabalho(uri: &str, parametros: &str) -> bool {
             let janelas: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
             let area = VARIANT::from(0i32); // CSIDL_DESKTOP
             let vazio = VARIANT::default();
+            let onde = if pasta_de_trabalho.is_empty() { VARIANT::default() } else { VARIANT::from(BSTR::from(pasta_de_trabalho)) };
             let mut janela = 0i32;
             let despacho = janelas.FindWindowSW(&area, &vazio, SWC_DESKTOP, &mut janela, SWFO_NEEDDISPATCH)?;
             let provedor: IServiceProvider = despacho.cast()?;
@@ -185,7 +217,7 @@ fn abrir_pela_area_de_trabalho(uri: &str, parametros: &str) -> bool {
             let fundo: IDispatch = vista.GetItemObject(SVGIO_BACKGROUND)?;
             let pasta: IShellFolderViewDual = fundo.cast()?;
             let shell: IShellDispatch2 = pasta.Application()?.cast()?;
-            shell.ShellExecute(&BSTR::from(uri), &VARIANT::from(BSTR::from(parametros)), &vazio, &VARIANT::from(BSTR::from("open")), &VARIANT::from(1i32))?;
+            shell.ShellExecute(&BSTR::from(uri), &VARIANT::from(BSTR::from(parametros)), &onde, &VARIANT::from(BSTR::from("open")), &VARIANT::from(1i32))?;
             Ok(())
         })();
         if let Err(e) = &feito { eprintln!("abrir sem elevação falhou ({e}); abrindo direto"); }

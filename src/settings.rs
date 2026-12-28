@@ -67,6 +67,8 @@ pub struct Settings {
     pub arranjos: bool,
     /// App novo na tela em que a pessoa está ("nascer_aqui=0" desliga). Ver `nasce_aqui`.
     pub nascer_aqui: bool,
+    /// Win+E abre os arquivos do Matrix ("arquivos_win_e=1" liga). Ver `arquivos`.
+    pub arquivos_win_e: bool,
     /// A zona morta do analógico quando o controle é o mouse, em % ("mouse_zona_morta=0"). Ver `mouse_controle`.
     pub zona_morta: u8,
     /// Quanto o teclado da área de trabalho cobre o que está atrás, em % ("teclado_opacidade=85").
@@ -126,7 +128,7 @@ impl Default for Settings {
     fn default() -> Self {
         // O som vem ligado porque é o que um console faz. Quem não quiser
         // desliga uma vez e a escolha fica.
-        Self { bridge_auto:true, pular_launcher: true, quick_resume: true, cartuchos_steam: false, login_na_tela: false, avisos_firewall: false, sound: true, controller_icons: Default::default(), monitor: String::new(), games_follow: true, animations_always: false, easyfps: false, notificacao: String::new(), fullscreen_always: true, esconder_barra: true, barras_todas: true, controle_total: true, arranjos: true, nascer_aqui: true, zona_morta: 0, teclado_opacidade: OPACIDADE_DE_FABRICA, games_background: false, steam_overlay_off: false, steam_bridge: false, aparelhos: Default::default(), abertura: true, celular: true, ordem_catalogo: Default::default(), ordem_biblioteca: String::new(), tema: String::new(), ps5_video: String::new(), ps5_video_som: false, ps5_barra: String::new(), ps5_revelar: false }
+        Self { bridge_auto:true, pular_launcher: true, quick_resume: true, cartuchos_steam: false, login_na_tela: false, avisos_firewall: false, sound: true, controller_icons: Default::default(), monitor: String::new(), games_follow: true, animations_always: false, easyfps: false, notificacao: String::new(), fullscreen_always: true, esconder_barra: true, barras_todas: true, controle_total: true, arranjos: true, nascer_aqui: true, arquivos_win_e: false, zona_morta: 0, teclado_opacidade: OPACIDADE_DE_FABRICA, games_background: false, steam_overlay_off: false, steam_bridge: false, aparelhos: Default::default(), abertura: true, celular: true, ordem_catalogo: Default::default(), ordem_biblioteca: String::new(), tema: String::new(), ps5_video: String::new(), ps5_video_som: false, ps5_barra: String::new(), ps5_revelar: false }
     }
 }
 
@@ -190,6 +192,7 @@ fn parse(text: &str) -> Settings {
         if key.trim() == "barras_todas" { out.barras_todas = !matches!(value.trim(), "0" | "false" | "nao"); }
         if key.trim() == "controle_total" { out.controle_total = !matches!(value.trim(), "0" | "false" | "nao"); }
         if key.trim() == "arranjos" { out.arranjos = !matches!(value.trim(), "0" | "false" | "nao"); }
+        if key.trim() == "arquivos_win_e" { out.arquivos_win_e = matches!(value.trim(), "1" | "true" | "sim"); }
         if key.trim() == "nascer_aqui" { out.nascer_aqui = !matches!(value.trim(), "0" | "false" | "nao"); }
         if key.trim() == "mouse_zona_morta" { out.zona_morta = value.trim().parse::<u8>().unwrap_or(0).min(30); }
         if key.trim() == "teclado_opacidade" { out.teclado_opacidade = opacidade_de(value); }
@@ -217,7 +220,7 @@ pub fn save(settings: &Settings) {
 }
 
 fn serialize(settings: &Settings) -> String {
-    serialize_base(settings) + &format!("jogo_sem_foco={}\noverlay_steam={}\nconquistas_steam={}\nabertura={}\ncelular={}\ncatalogo={}\nbiblioteca={}\ntema={}\nps5_video={}\nps5_video_som={}\nps5_barra={}\nps5_revelar={}\nbarra_tarefas={}\nbarras_todas={}\ncontrole_total={}\narranjos={}\nnascer_aqui={}\nmouse_zona_morta={}\nteclado_opacidade={}\npular_launcher={}\nquick_resume={}\navisos_firewall={}\ncartuchos_steam={}\nlogin_na_tela={}\n", u8::from(settings.games_background), u8::from(!settings.steam_overlay_off), u8::from(settings.steam_bridge), u8::from(settings.abertura), u8::from(settings.celular), settings.ordem_catalogo, settings.ordem_biblioteca, settings.tema, settings.ps5_video, u8::from(settings.ps5_video_som), settings.ps5_barra, u8::from(settings.ps5_revelar), u8::from(settings.esconder_barra), u8::from(settings.barras_todas), u8::from(settings.controle_total), u8::from(settings.arranjos), u8::from(settings.nascer_aqui), settings.zona_morta, settings.teclado_opacidade, u8::from(settings.pular_launcher), u8::from(settings.quick_resume), u8::from(settings.avisos_firewall), u8::from(settings.cartuchos_steam), u8::from(settings.login_na_tela)) + &settings.aparelhos.linhas()
+    serialize_base(settings) + &format!("jogo_sem_foco={}\noverlay_steam={}\nconquistas_steam={}\nabertura={}\ncelular={}\ncatalogo={}\nbiblioteca={}\ntema={}\nps5_video={}\nps5_video_som={}\nps5_barra={}\nps5_revelar={}\nbarra_tarefas={}\nbarras_todas={}\ncontrole_total={}\narranjos={}\nnascer_aqui={}\narquivos_win_e={}\nmouse_zona_morta={}\nteclado_opacidade={}\npular_launcher={}\nquick_resume={}\navisos_firewall={}\ncartuchos_steam={}\nlogin_na_tela={}\n", u8::from(settings.games_background), u8::from(!settings.steam_overlay_off), u8::from(settings.steam_bridge), u8::from(settings.abertura), u8::from(settings.celular), settings.ordem_catalogo, settings.ordem_biblioteca, settings.tema, settings.ps5_video, u8::from(settings.ps5_video_som), settings.ps5_barra, u8::from(settings.ps5_revelar), u8::from(settings.esconder_barra), u8::from(settings.barras_todas), u8::from(settings.controle_total), u8::from(settings.arranjos), u8::from(settings.nascer_aqui), u8::from(settings.arquivos_win_e), settings.zona_morta, settings.teclado_opacidade, u8::from(settings.pular_launcher), u8::from(settings.quick_resume), u8::from(settings.avisos_firewall), u8::from(settings.cartuchos_steam), u8::from(settings.login_na_tela)) + &settings.aparelhos.linhas()
 }
 
 fn serialize_base(settings: &Settings) -> String {
@@ -263,10 +266,11 @@ mod tests {
     #[test]
     fn a_volta_preserva_a_escolha() {
         for (n, preference) in [crate::controller_glyphs::Preference::Auto,crate::controller_glyphs::Preference::Xbox,crate::controller_glyphs::Preference::PlayStation].into_iter().enumerate() {
-            let original=Settings { sound:false,pular_launcher:n % 2 == 0,quick_resume:n % 2 == 1,cartuchos_steam:n % 2 == 1,login_na_tela:n % 2 == 0,avisos_firewall:n % 2 == 0,controller_icons:preference,bridge_auto:false,monitor:r"\\?\DISPLAY#SAM75CB#5&31df0dc&0&UID4353#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}".into(),games_follow:false,animations_always:n % 2 == 0,easyfps:n % 2 == 1,notificacao:if n % 2 == 0 { "rune-neon".into() } else { "aurora".into() }, fullscreen_always: n % 2 == 1, esconder_barra: n % 2 == 0, barras_todas: n % 2 == 1, controle_total: n % 2 == 0, arranjos: n % 2 == 1, nascer_aqui: n % 2 == 0, zona_morta: n as u8 * 15, teclado_opacidade: 100 - n as u8 * 25, games_background: n % 2 == 1, steam_overlay_off: n % 2 == 0, steam_bridge: n % 2 == 1, abertura: n % 2 == 1, celular: n % 2 == 0, ordem_catalogo: if n % 2 == 0 { "metacritic".into() } else { String::new() }, ordem_biblioteca: if n % 2 == 0 { "recentes".into() } else { String::new() }, tema: if n % 2 == 1 { "ps5ish".into() } else { String::new() }, ps5_video: if n % 2 == 1 { "micro".into() } else { "trailer".into() }, ps5_video_som: n % 2 == 0, ps5_barra: if n % 2 == 0 { "som,inicio;captura".into() } else { String::new() }, ps5_revelar: n % 2 == 1, aparelhos: { let mut e = Escolhas::default(); if n % 2 == 0 { e.0.insert("gi:ab".into(), "tv".into()); } e } };
+            let original=Settings { sound:false,pular_launcher:n % 2 == 0,quick_resume:n % 2 == 1,cartuchos_steam:n % 2 == 1,login_na_tela:n % 2 == 0,avisos_firewall:n % 2 == 0,controller_icons:preference,bridge_auto:false,monitor:r"\\?\DISPLAY#SAM75CB#5&31df0dc&0&UID4353#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}".into(),games_follow:false,animations_always:n % 2 == 0,easyfps:n % 2 == 1,notificacao:if n % 2 == 0 { "rune-neon".into() } else { "aurora".into() }, fullscreen_always: n % 2 == 1, esconder_barra: n % 2 == 0, barras_todas: n % 2 == 1, controle_total: n % 2 == 0, arranjos: n % 2 == 1, nascer_aqui: n % 2 == 0, arquivos_win_e: n % 2 == 1, zona_morta: n as u8 * 15, teclado_opacidade: 100 - n as u8 * 25, games_background: n % 2 == 1, steam_overlay_off: n % 2 == 0, steam_bridge: n % 2 == 1, abertura: n % 2 == 1, celular: n % 2 == 0, ordem_catalogo: if n % 2 == 0 { "metacritic".into() } else { String::new() }, ordem_biblioteca: if n % 2 == 0 { "recentes".into() } else { String::new() }, tema: if n % 2 == 1 { "ps5ish".into() } else { String::new() }, ps5_video: if n % 2 == 1 { "micro".into() } else { "trailer".into() }, ps5_video_som: n % 2 == 0, ps5_barra: if n % 2 == 0 { "som,inicio;captura".into() } else { String::new() }, ps5_revelar: n % 2 == 1, aparelhos: { let mut e = Escolhas::default(); if n % 2 == 0 { e.0.insert("gi:ab".into(), "tv".into()); } e } };
             assert_eq!(parse(&serialize(&original)),original);
         }
         assert!(!parse("som=1\n").animations_always, "sem a linha, segue o Windows");
+        assert!(!parse("som=1\n").arquivos_win_e && !Settings::default().arquivos_win_e, "o Win+E é do Explorer até a pessoa mudar");
         assert!(parse("animacoes=sempre\n").animations_always);
         assert_eq!((parse("som=1\n").zona_morta, parse("mouse_zona_morta=x\n").zona_morta, parse("mouse_zona_morta=99\n").zona_morta), (0, 0, 30));
         assert_eq!(parse("som=1\n").controller_icons,crate::controller_glyphs::Preference::Auto);

@@ -126,6 +126,9 @@ unsafe fn ler(chave: &str, lado: i32) -> Option<HBITMAP> {
         return bitmap(&quadrado_da_capa(&crate::bc7::decode(&crate::covers::Cache::icons().get(foto)?, s, s), s, s, lado.max(1) as usize, 0.5), lado.max(1));
     }
     if let Some(id) = chave.strip_prefix(DO_APP) {
+        if id == crate::iniciar_apps::ARQUIVOS {
+            return crate::arquivos_icones::da_pasta(lado);
+        }
         let caminho = format!(r"shell:AppsFolder\{id}");
         return do_arquivo(&caminho, lado).or_else(|| do_shell(&caminho, lado));
     }
@@ -186,7 +189,7 @@ pub unsafe fn do_shell(caminho: &str, lado: i32) -> Option<HBITMAP> {
 /// O ícone direto do arquivo em que ele está. O caminho comum (`do_shell`) deixa cada ícone numa
 /// lista do Windows, a 256x256 e enquanto o programa viver: o autor do Smooth, de onde isto veio
 /// (`crates/platform/src/apps.rs`, GPL-3.0), mediu 48 MB para os apps todos.
-unsafe fn do_arquivo(caminho: &str, lado: i32) -> Option<HBITMAP> {
+pub(crate) unsafe fn do_arquivo(caminho: &str, lado: i32) -> Option<HBITMAP> {
     use windows::Win32::UI::Shell::*;
     let largo: Vec<u16> = caminho.encode_utf16().chain(Some(0)).collect();
     let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(largo.as_ptr()), None).ok()?;
@@ -228,7 +231,7 @@ unsafe fn icone_da_janela(h: HWND, lado: i32) -> Option<HBITMAP> {
     do_hicon(HICON(icone as *mut _), lado)
 }
 
-unsafe fn do_hicon(icone: HICON, lado: i32) -> Option<HBITMAP> {
+pub(crate) unsafe fn do_hicon(icone: HICON, lado: i32) -> Option<HBITMAP> {
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: lado, biHeight: -lado, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() },
         ..Default::default()
