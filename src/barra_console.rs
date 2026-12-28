@@ -68,7 +68,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use crate::barra_vidro::{posicoes, Cartao, Cena, Cores, Dica, Reservas, Vidro, CARTAO};
+use crate::barra_vidro::{posicoes, Cartao, Cena, Cores, Dica, Reservas, Vidro, CARTAO, RELOGIO};
 use crate::janelas_vivas::Fixado;
 use std::time::{Duration, Instant};
 use windows::core::{w, Interface, PCWSTR};
@@ -105,6 +105,10 @@ pub enum Acao {
     InstalarArquivo { titulo: String, setup: PathBuf },
     /// O gerenciador de tarefas, na barra desta tela.
     Tarefas(isize),
+    /// O painel rápido, na barra desta tela.
+    Rapido(isize),
+    /// O calendário, no relógio dela.
+    Calendario(isize),
     /// Testar este modo numa tela (`\\.\DISPLAY2`), com a pergunta de 15 segundos.
     TrocarModo { tela: String, modo: crate::display_mode::Mode },
     /// O menu do botão direito dele (Win+X).
@@ -242,6 +246,8 @@ pub struct Item {
     pub arquivos: bool,
     /// O do gerenciador de tarefas, ao lado dele.
     pub tarefas: bool,
+    /// O do painel rápido, o último da fila.
+    pub rapido: bool,
     pub jogo: Option<Jogo>,
 }
 
@@ -318,9 +324,13 @@ impl Item {
         Item { nome: "Gerenciador de tarefas".into(), tarefas: true, ..Default::default() }
     }
 
+    fn botao_rapido() -> Item {
+        Item { nome: "Painel rápido".into(), rapido: true, ..Default::default() }
+    }
+
     /// Um botão da barra, e não um programa: não há ícone para ler.
     fn botao(&self) -> bool {
-        self.iniciar || self.telas || self.arquivos || self.tarefas
+        self.iniciar || self.telas || self.arquivos || self.tarefas || self.rapido
     }
 
     fn mais_recente(&self) -> Option<&(usize, String)> {
@@ -365,6 +375,9 @@ pub fn acao_de(item: &Item, frente: usize, tela: isize) -> Option<Acao> {
     }
     if item.tarefas {
         return Some(Acao::Tarefas(tela));
+    }
+    if item.rapido {
+        return Some(Acao::Rapido(tela));
     }
     // Aberto como um app qualquer, ele ficaria no modo livre, esperando uma janela que nunca vem.
     if e_o_matrix(&item.exe) {
@@ -469,7 +482,7 @@ impl Cursor {
     /// acesa para a próxima vez.
     fn refazer(&mut self, n: usize, sobre: Option<usize>) {
         self.apertado &= sobre.is_some();
-        self.sobre = sobre.filter(|i| *i < n || *i == CARTAO);
+        self.sobre = sobre.filter(|i| *i < n || *i == CARTAO || *i == RELOGIO);
         self.luz = (0..n).map(|i| self.alvo(i)).collect();
     }
 }
@@ -574,6 +587,11 @@ impl Barra {
         })
     }
 
+    /// O relógio de vidro está à vista, e dá para ir até ele?
+    fn tem_relogio(&self) -> bool {
+        self.vidro.as_ref().is_some_and(|v| v.relogio_em().is_some())
+    }
+
     /// Onde fica cada ícone na faixa: (x, lado).
     fn posicoes(&self) -> Vec<(i32, i32)> {
         let r = self.faixa;
@@ -591,6 +609,7 @@ impl Barra {
                 _ if i.telas => "telas".into(),
                 _ if i.arquivos => "arquivos".into(),
                 _ if i.tarefas => "tarefas".into(),
+                _ if i.rapido => "rapido".into(),
                 _ if i.jogo.is_some() => format!("jogo|{}", i.jogo.as_ref().map_or("", |j| &j.alvo)),
                 Some(a) => a.to_string_lossy().into_owned(),
                 None => format!("{}|{}|{}", i.aumid, i.exe, if i.exe.is_empty() { i.janelas.first().map_or(0, |j| j.0) } else { 0 }),
@@ -603,13 +622,14 @@ impl Barra {
                 icone: crate::barra_icones::pegar(&i.chave_icone(), lado).map_or(0, |b| b.0 as isize),
                 inicial: inicial(&i.nome),
                 janelas: i.janelas.len(),
-                na_frente: i.janelas.iter().any(|(j, _)| *j == self.frente) || i.iniciar && crate::iniciar::na_tela(self.tela) || i.telas && crate::telas_painel::na_tela(self.tela) || i.arquivos && crate::arquivos::na_tela(self.tela) || i.tarefas && crate::tarefas_painel::na_tela(self.tela),
+                na_frente: i.janelas.iter().any(|(j, _)| *j == self.frente) || i.iniciar && crate::iniciar::na_tela(self.tela) || i.telas && crate::telas_painel::na_tela(self.tela) || i.arquivos && crate::arquivos::na_tela(self.tela) || i.tarefas && crate::tarefas_painel::na_tela(self.tela) || i.rapido && crate::rapido::na_tela(self.tela),
                 chama: i.chama,
                 tela: if self.varias_telas { i.tela } else { 0 },
                 iniciar: i.iniciar,
                 telas: i.telas,
                 arquivos: i.arquivos,
                 tarefas: i.tarefas,
+                rapido: i.rapido,
                 jogo: i.jogo.is_some(),
                 guardado: i.jogo.as_ref().is_some_and(|j| j.guardado),
             });
@@ -644,6 +664,8 @@ impl Barra {
             vec![("B", vermelho, "Desfazer"), ("A", verde, "Pronto"), ("X", azul, "Dividir"), ("+", cinza, "Encaixar"), ("=", cinza, "Arranjo")]
         } else if self.foco == CARTAO {
             vec![("B", vermelho, "Voltar"), ("A", verde, "Perfil")]
+        } else if self.foco == RELOGIO {
+            vec![("B", vermelho, "Voltar"), ("A", verde, "Calendário")]
         } else {
             let abrir = match self.itens.get(self.foco).filter(|i| i.janelas.is_empty()).and_then(|i| i.jogo.as_ref()) {
                 Some(j) if j.guardado => "Retomar",
@@ -786,6 +808,11 @@ pub fn tecla_windows() -> bool {
 /// Win+E, com a opção ligada: os arquivos do Matrix. `false`: a tecla é do Windows.
 pub fn tecla_dos_arquivos() -> bool {
     tecla(1)
+}
+
+/// Win+A, igual: o painel rápido.
+pub fn tecla_do_rapido() -> bool {
+    tecla(2)
 }
 
 fn tecla(qual: usize) -> bool {
@@ -1135,7 +1162,7 @@ pub fn atualizar(console: HMONITOR, passiva: bool, outras: bool) {
                     continue;
                 }
                 let mut mudou = outro_perfil && b.principal || era_principal != b.principal || eram_varias != b.varias_telas;
-                if !focada && !e_barra(frente.0 as usize) && !crate::iniciar::e_ele(frente.0 as usize) && !crate::telas_painel::e_ele(frente.0 as usize) && !crate::arquivos::e_ele(frente.0 as usize) && !crate::tarefas_painel::e_ele(frente.0 as usize) && !crate::arranjo_completar::e_ela(frente.0 as usize) && b.frente != frente.0 as usize {
+                if !focada && !e_barra(frente.0 as usize) && !crate::iniciar::e_ele(frente.0 as usize) && !crate::telas_painel::e_ele(frente.0 as usize) && !crate::arquivos::e_ele(frente.0 as usize) && !crate::tarefas_painel::e_ele(frente.0 as usize) && !crate::rapido::e_ele(frente.0 as usize) && !crate::calendario::e_ele(frente.0 as usize) && !crate::arranjo_completar::e_ela(frente.0 as usize) && b.frente != frente.0 as usize {
                     b.frente = frente.0 as usize;
                     mudou = true;
                 }
@@ -1155,6 +1182,7 @@ pub fn atualizar(console: HMONITOR, passiva: bool, outras: bool) {
                     itens.push(Item::botao_arquivos());
                     itens.push(Item::botao_tarefas());
                     itens.push(Item::botao_telas());
+                    itens.push(Item::botao_rapido());
                 }
                 itens.splice(0..0, jogos.into_iter().map(|j| { let janela = janelas.iter().find(|w| w.hwnd == j.janela); Item::do_jogo(j, janela) }));
                 marcar_telas(&mut itens, numero, &onde);
@@ -1168,7 +1196,7 @@ pub fn atualizar(console: HMONITOR, passiva: bool, outras: bool) {
                     if let Some(i) = b.itens.get(b.foco).and_then(|velho| mesmo_item(velho, &itens)) {
                         b.foco = i;
                     }
-                    if b.foco != CARTAO {
+                    if b.foco != CARTAO && b.foco != RELOGIO {
                         b.foco = b.foco.min(itens.len().saturating_sub(1));
                     }
                     b.itens = itens;
@@ -1510,6 +1538,17 @@ pub fn ancora_das_tarefas(tela: isize) -> Option<Ancora> {
     ancora_em(tela, |i| i.tarefas)
 }
 
+pub fn ancora_do_rapido(tela: isize) -> Option<Ancora> {
+    ancora_em(tela, |i| i.rapido)
+}
+
+/// O do calendário: o meio do relógio.
+pub fn ancora_do_relogio(tela: isize) -> Option<Ancora> {
+    let a = ancora_do_rapido(tela)?;
+    let meio = BARRAS.with(|b| b.borrow().iter().find(|b| b.tela == tela).and_then(|b| b.vidro.as_ref()?.relogio_em()))?;
+    Some(Ancora { botao: a.faixa.left + meio.cx() as i32, ..a })
+}
+
 fn ancora_em(tela: isize, qual: impl Fn(&Item) -> bool) -> Option<Ancora> {
     BARRAS.with(|b| {
         let b = b.borrow();
@@ -1649,12 +1688,12 @@ pub fn entrada(kind: crate::input::Kind) -> Option<Acao> {
         let n = b.itens.len();
         let acao = match kind {
             Kind::Move(Direction::Left) if n > 0 => {
-                b.foco = vizinho(b.foco, n, b.reservas.cartao > 0, false);
+                b.foco = vizinho(b.foco, n, b.reservas.cartao > 0, b.tem_relogio(), false);
                 b.escolha = None;
                 None
             }
             Kind::Move(Direction::Right) if n > 0 => {
-                b.foco = vizinho(b.foco, n, b.reservas.cartao > 0, true);
+                b.foco = vizinho(b.foco, n, b.reservas.cartao > 0, b.tem_relogio(), true);
                 b.escolha = None;
                 None
             }
@@ -1663,6 +1702,7 @@ pub fn entrada(kind: crate::input::Kind) -> Option<Acao> {
                 None
             }
             Kind::Accept if b.foco == CARTAO => Some(Acao::Perfil),
+            Kind::Accept if b.foco == RELOGIO => Some(Acao::Calendario(b.tela)),
             Kind::Accept => b.alvo_do_foco().map(Acao::Trazer).or_else(|| b.itens.get(b.foco).and_then(|i| acao_de(i, b.anterior.0 as usize, b.tela))),
             Kind::Alternate => b.alvo_do_foco().map(|h| fechar_ou_forcar(h, Instant::now())),
             Kind::Search => {
@@ -1688,13 +1728,22 @@ pub fn entrada(kind: crate::input::Kind) -> Option<Acao> {
     .flatten()
 }
 
-/// O próximo foco para um lado, dando a volta. O cartão, quando há, vem antes do primeiro ícone.
-fn vizinho(foco: usize, n: usize, cartao: bool, direita: bool) -> usize {
+/// O próximo foco para um lado, dando a volta. O cartão, quando há, vem antes do primeiro ícone, e o relógio depois
+/// do último.
+fn vizinho(foco: usize, n: usize, cartao: bool, relogio: bool, direita: bool) -> usize {
     let c = cartao as usize;
-    let total = n + c;
-    let lugar = if foco == CARTAO { 0 } else { foco + c };
+    let total = n + c + relogio as usize;
+    let lugar = match foco {
+        CARTAO => 0,
+        RELOGIO => n + c,
+        f => f + c,
+    };
     let lugar = (lugar + if direita { 1 } else { total - 1 }) % total;
-    if cartao && lugar == 0 { CARTAO } else { lugar - c }
+    match lugar {
+        0 if cartao => CARTAO,
+        l if l == n + c => RELOGIO,
+        l => l - c,
+    }
 }
 
 /// A janela seguinte (ou a anterior) entre as do ícone, dando a volta.
@@ -1806,6 +1855,9 @@ fn icone_em(b: &Barra, x: i32) -> Option<usize> {
     if b.reservas.no_cartao(x, b.faixa.bottom - b.faixa.top) {
         return Some(CARTAO);
     }
+    if b.vidro.as_ref().is_some_and(|v| v.no_relogio(x)) {
+        return Some(RELOGIO);
+    }
     b.posicoes().iter().position(|(px, lado)| x >= *px && x < px + lado)
 }
 
@@ -1899,6 +1951,7 @@ unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
                 let b = b.iter().find(|b| b.hwnd == h)?;
                 match icone_em(b, x)? {
                     CARTAO => (m == WM_LBUTTONUP).then_some(Acao::Perfil),
+                    RELOGIO => (m == WM_LBUTTONUP).then_some(Acao::Calendario(b.tela)),
                     i => acao_do_mouse(b.itens.get(i)?, b.frente, b.tela, m),
                 }
             });
@@ -1963,7 +2016,11 @@ unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
                 vistas().find(|b| b.tela == aqui).or_else(|| vistas().find(|b| b.principal)).or_else(|| vistas().next()).map(|b| b.tela)
             });
             if let Some(t) = tela {
-                pedir_acao(if wp.0 == 1 { Acao::Arquivos(t) } else { Acao::Iniciar(t) });
+                pedir_acao(match wp.0 {
+                    1 => Acao::Arquivos(t),
+                    2 => Acao::Rapido(t),
+                    _ => Acao::Iniciar(t),
+                });
             }
             LRESULT(0)
         }
@@ -2290,6 +2347,15 @@ mod tests {
         assert_eq!(acao_de(&a, 0, 7), Some(Acao::Arquivos(7)));
         assert_eq!(mesmo_item(&a, &[Item::botao_telas(), Item::botao_arquivos()]), Some(1));
         assert_eq!(primeiro_app(&[Item::botao_iniciar(), Item::botao_telas()]), 0, "sem app, o foco começa no Iniciar");
+    }
+
+    #[test]
+    fn o_do_painel_rapido_tambem() {
+        let t = Item::botao_rapido();
+        assert_eq!(acao_de(&t, 0, 7), Some(Acao::Rapido(7)));
+        assert_eq!(acao_do_mouse(&t, 0, 7, WM_LBUTTONUP), Some(Acao::Rapido(7)));
+        assert_eq!(acao_do_mouse(&t, 0, 7, WM_MBUTTONUP), None);
+        assert_eq!(mesmo_item(&t, &[Item::botao_iniciar(), Item::botao_telas(), Item::botao_rapido()]), Some(2));
     }
 
     #[test]
@@ -2660,11 +2726,15 @@ mod tests {
 
     #[test]
     fn o_controle_da_a_volta_pelo_cartao() {
-        let anda = |cartao, direita| { let (mut f, mut v) = (0, vec![]); for _ in 0..4 { f = vizinho(f, 3, cartao, direita); v.push(f); } v };
+        let anda = |cartao, direita| { let (mut f, mut v) = (0, vec![]); for _ in 0..4 { f = vizinho(f, 3, cartao, false, direita); v.push(f); } v };
         assert_eq!(anda(false, true), [1, 2, 0, 1]);
         assert_eq!(anda(false, false), [2, 1, 0, 2]);
         assert_eq!(anda(true, true), [1, 2, CARTAO, 0]);
         assert_eq!(anda(true, false), [CARTAO, 2, 1, 0]);
+        // E pelo relógio, na outra ponta.
+        let anda = |direita| { let (mut f, mut v) = (1, vec![]); for _ in 0..5 { f = vizinho(f, 3, true, direita, direita); v.push(f); } v };
+        assert_eq!(anda(true), [2, RELOGIO, CARTAO, 0, 1]);
+        assert_eq!([vizinho(CARTAO, 3, true, true, false), vizinho(RELOGIO, 3, true, true, false), vizinho(0, 3, false, true, false), vizinho(RELOGIO, 3, false, true, true)], [RELOGIO, 2, RELOGIO, 0]);
     }
 
     #[test]

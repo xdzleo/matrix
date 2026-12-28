@@ -43,6 +43,12 @@ mod arquivos_indice;
 mod arquivos_lugares;
 mod arquivos_vidro;
 mod tarefas_painel;
+mod bluetooth;
+mod brilho;
+mod calendario;
+mod painel_vidro;
+mod rapido;
+mod rapido_pc;
 mod modo_jogo;
 mod arranjo_vidro;
 mod arrasto;
@@ -611,6 +617,7 @@ fn save_prefs(ui: &layout::UiState) {
         arranjos: ui.arranjos,
         nascer_aqui: ui.nascer_aqui,
         arquivos_win_e: ui.arquivos_win_e,
+        painel_win_a: ui.painel_win_a,
         achar_arquivos: ui.achar_arquivos,
         zona_morta: ui.zona_morta,
         teclado_opacidade: ui.teclado_opacidade,
@@ -3987,6 +3994,7 @@ unsafe fn run() -> windows::core::Result<()> {
     ui.arranjos = preferences.arranjos;
     ui.nascer_aqui = preferences.nascer_aqui;
     ui.arquivos_win_e = preferences.arquivos_win_e;
+    ui.painel_win_a = preferences.painel_win_a;
     ui.achar_arquivos = preferences.achar_arquivos;
     ui.zona_morta = preferences.zona_morta;
     ui.teclado_opacidade = preferences.teclado_opacidade;
@@ -5309,7 +5317,7 @@ unsafe fn run() -> windows::core::Result<()> {
     // Uma barra de tarefas que uma versão antiga deixou escondida (a Vitrine caiu com um jogo
     // cobrindo a TV) volta agora, se estiver numa tela de verdade; e ao fechar, a guarda solta
     // todas como o Explorer as queria.
-    struct Barras; impl Drop for Barras { fn drop(&mut self) { mouse_controle::encerrar(); iniciar::destruir(); telas_painel::destruir(); arquivos::destruir(); tarefas_painel::destruir(); modo_jogo::encerrar(); barra_console::destruir(); vizinho_smooth::devolver_tudo(); barra_tarefas::soltar_tudo(); guarda_tv::restaurar_barras(); } }
+    struct Barras; impl Drop for Barras { fn drop(&mut self) { mouse_controle::encerrar(); iniciar::destruir(); telas_painel::destruir(); arquivos::destruir(); tarefas_painel::destruir(); rapido::destruir(); calendario::destruir(); modo_jogo::encerrar(); barra_console::destruir(); vizinho_smooth::devolver_tudo(); barra_tarefas::soltar_tudo(); guarda_tv::restaurar_barras(); } }
     guarda_tv::restaurar_barras();
     let _barras = Barras;
     if !background_test && !console_test { modo_jogo::recuperar(); }
@@ -5460,6 +5468,20 @@ unsafe fn run() -> windows::core::Result<()> {
                     if let Some(ancora)=barra_console::ancora_das_tarefas(tela) {
                         barra_console::soltar(false);
                         tarefas_painel::abrir(ancora);
+                    }
+                }
+                barra_console::Acao::Rapido(tela)=>{
+                    barra_previa::fechar();
+                    if let Some(ancora)=barra_console::ancora_do_rapido(tela) {
+                        barra_console::soltar(false);
+                        rapido::abrir(ancora,background_test||console_test);
+                    }
+                }
+                barra_console::Acao::Calendario(tela)=>{
+                    barra_previa::fechar();
+                    if let Some(ancora)=barra_console::ancora_do_relogio(tela) {
+                        barra_console::soltar(false);
+                        calendario::abrir(ancora);
                     }
                 }
                 barra_console::Acao::TrocarModo{tela,modo}=>{
@@ -5615,8 +5637,11 @@ unsafe fn run() -> windows::core::Result<()> {
             telas_painel::vigiar();
             arquivos::vigiar();
             tecla_windows::WIN_E.store(ui.arquivos_win_e, std::sync::atomic::Ordering::Relaxed);
+            tecla_windows::WIN_A.store(ui.painel_win_a, std::sync::atomic::Ordering::Relaxed);
             arquivos::controle_e(ui.controller);
             tarefas_painel::vigiar();
+            rapido::vigiar();
+            calendario::vigiar();
             // Com a opção desligada ou sem jogo, é uma comparação e mais nada.
             modo_jogo::acertar((ui.modo_jogo && active_game.is_some() && !background_test && !console_test).then(|| {
                 let (pid, janela) = game_window.as_ref().map_or((0, 0), |g| (g.pid, g.hwnd as usize));
@@ -8235,6 +8260,17 @@ unsafe fn run() -> windows::core::Result<()> {
                 dirty=true;
                 continue;
             }
+            /* O PAINEL RÁPIDO E O CALENDÁRIO, igual. */
+            if rapido::aberto() && !matches!(event.kind,input::Kind::Guide|input::Kind::GuideHold|input::Kind::ControllerChanged(_)) {
+                if let Some(acao)=rapido::entrada(event.kind) { barra_acoes.push(acao); }
+                dirty=true;
+                continue;
+            }
+            if calendario::aberto() && !matches!(event.kind,input::Kind::Guide|input::Kind::GuideHold|input::Kind::ControllerChanged(_)) {
+                calendario::entrada(event.kind);
+                dirty=true;
+                continue;
+            }
             /* A BARRA DO CONSOLE EM FOCO fica com os botões (o Xbox/PS continua daqui). */
             if barra_console::focada() && !matches!(event.kind,input::Kind::Guide|input::Kind::GuideHold|input::Kind::ControllerChanged(_)) {
                 if let Some(acao)=barra_console::entrada(event.kind) { barra_acoes.push(acao); }
@@ -8693,6 +8729,11 @@ unsafe fn run() -> windows::core::Result<()> {
             dirty=true;
         } else if (pending.guide || pending.guide_hold) && tarefas_painel::aberto() {
             tarefas_painel::fechar();
+            if !pending.guide_hold {pending.guide=false;pending.guide_at=None;}
+            dirty=true;
+        } else if (pending.guide || pending.guide_hold) && (rapido::aberto() || calendario::aberto()) {
+            rapido::fechar();
+            calendario::fechar();
             if !pending.guide_hold {pending.guide=false;pending.guide_at=None;}
             dirty=true;
         } else if (pending.guide || pending.guide_hold) && barra_console::focada() {
@@ -11174,6 +11215,10 @@ unsafe fn run() -> windows::core::Result<()> {
                     }
                     /* TELA CHEIA SEMPRE. Desligar tira as marcas de escala que a
                      * Vitrine pôs; as resoluções corrigidas ficam (há a cópia .vitrine.bak). */
+                    (layout::SettingsSection::Tela, row) if row > settings_screen::screen_choices(&ui).len() + 7 => {
+                        ui.painel_win_a = !ui.painel_win_a;
+                        save_prefs(&ui);
+                    }
                     (layout::SettingsSection::Tela, row) if row > settings_screen::screen_choices(&ui).len() + 6 => {
                         ui.arquivos_win_e = !ui.arquivos_win_e;
                         save_prefs(&ui);
