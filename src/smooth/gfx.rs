@@ -88,6 +88,20 @@ impl Gfx {
             }
         }
     }
+    /// A mark after everything painted so far. The software rasterizer works on its own threads: with
+    /// the processor busy, pages painted faster than it finishes pile up in memory without limit.
+    pub fn mark(&self) -> Option<Mark> {
+        unsafe {
+            let d3d = self.d3d.borrow();
+            let context = d3d.GetImmediateContext().ok()?;
+            let mut q = None;
+            d3d.CreateQuery(&D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 }, Some(&mut q)).ok()?;
+            let q = q?;
+            context.End(&q);
+            context.Flush();
+            Some(Mark { context, query: q })
+        }
+    }
     pub fn layer(self: &Rc<Self>) -> Result<Layer> {
         Ok(Layer {
             visual: self.compositor.CreateSpriteVisual()?,
@@ -97,6 +111,21 @@ impl Gfx {
             size: Cell::new((0, 0)),
             painted: Cell::new(0),
         })
+    }
+}
+
+pub struct Mark {
+    context: ID3D11DeviceContext,
+    query: ID3D11Query,
+}
+
+impl Mark {
+    /// Everything before the mark is finished (or the device is gone, and nothing will be).
+    pub fn done(&self) -> bool {
+        let mut feito = 0i32;
+        // The call answers S_FALSE while it is not: only the value tells.
+        let r = unsafe { self.context.GetData(&self.query, Some(&mut feito as *mut _ as *mut _), 4, D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32) };
+        r.is_err() || feito != 0
     }
 }
 
@@ -151,6 +180,10 @@ impl Layer {
     /// The device was replaced since this was painted.
     pub fn stale(&self) -> bool {
         self.painted.get() != self.gfx.generation()
+    }
+    #[cfg(test)]
+    pub fn bytes(&self) -> usize {
+        self.size.get().0 as usize * self.size.get().1 as usize * 4
     }
     pub fn brush(&self) -> &CompositionSurfaceBrush {
         &self.brush
