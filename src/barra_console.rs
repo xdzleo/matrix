@@ -1364,7 +1364,7 @@ fn mesmo_item(velho: &Item, novos: &[Item]) -> Option<usize> {
         .iter()
         .position(|n| match (&velho.jogo, &n.jogo) {
             (Some(a), Some(b)) => a.alvo == b.alvo,
-            _ => velho.iniciar && n.iniciar || velho.telas && n.telas || velho.arquivos && n.arquivos || velho.tarefas && n.tarefas || velho.atalho.is_some() && n.atalho == velho.atalho,
+            _ => velho.iniciar && n.iniciar || velho.telas && n.telas || velho.arquivos && n.arquivos || velho.tarefas && n.tarefas || velho.rapido && n.rapido || velho.atalho.is_some() && n.atalho == velho.atalho,
         })
         .or_else(|| novos.iter().position(|n| n.janelas.iter().any(|(h, _)| velho.janelas.iter().any(|(v, _)| v == h))))
 }

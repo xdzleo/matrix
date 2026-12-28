@@ -47,6 +47,8 @@ mod bluetooth;
 mod brilho;
 mod calendario;
 mod painel_vidro;
+#[cfg(test)]
+mod painel_prova;
 mod rapido;
 mod rapido_pc;
 mod modo_jogo;
