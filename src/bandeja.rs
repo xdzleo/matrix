@@ -489,6 +489,13 @@ const ALCA_DO_BLOCO: usize = 48;
 const DONO_DO_BLOCO: usize = 56;
 const BLOCO: usize = 40;
 
+/// A alça vem em OITO bytes. De outro programa é um número pequeno; quando quem pede é o próprio Matrix
+/// (`encaixe`), o Windows não divide memória nenhuma e ela é o ENDEREÇO do bloco. Lida pela metade, derrubava
+/// o programa inteiro (5 quedas em 29/12/2026, em `SHLockShared`).
+fn alca_do_bloco(b: &[u8]) -> HANDLE {
+    HANDLE(b.get(ALCA_DO_BLOCO..ALCA_DO_BLOCO + 8).map_or(0, |x| u64::from_le_bytes(x.try_into().unwrap())) as usize as *mut _)
+}
+
 /// A RESERVA DE FAIXA (`SHAppBarMessage`) traz um bloco de memória feito para o dono DESTA janela, e a
 /// resposta volta nele. O Explorer não o abre: ele recebe outro, feito para ele, e o que escrever volta
 /// para o do programa.
@@ -497,10 +504,14 @@ unsafe fn faixa_da_tela(h: HWND, w: WPARAM, mut b: Vec<u8>) -> isize {
     let Some(e) = explorer(h) else { return 0 };
     let meu = std::process::id();
     let u32_em = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
-    if b.len() != PEDIDO_DE_FAIXA || u32_em(&b, ALCA_DO_BLOCO) == 0 || u32_em(&b, DONO_DO_BLOCO) != meu {
+    if b.len() != PEDIDO_DE_FAIXA || alca_do_bloco(&b).is_invalid() || u32_em(&b, DONO_DO_BLOCO) != meu {
         return repassar(e, w, 0, &b).unwrap_or(0);
     }
-    let alca = HANDLE(u32_em(&b, ALCA_DO_BLOCO) as usize as *mut _);
+    let alca = alca_do_bloco(&b);
+    // Um endereço, e não um número de alça: o pedido é do próprio Matrix. Endereço que não se lê, não se abre.
+    if alca.0 as usize > u32::MAX as usize && !cabe(alca.0, BLOCO) {
+        return 0;
+    }
     let bloco = SHLockShared(alca, meu);
     if bloco.is_null() {
         return 0;
@@ -691,7 +702,7 @@ mod tests {
                     0 if b.len() == PEDIDO_DE_FAIXA && b[0] != 0xff => {
                         let v = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
                         assert_eq!(v(DONO_DO_BLOCO), std::process::id(), "o bloco não é para mim");
-                        let p = SHLockShared(HANDLE(v(ALCA_DO_BLOCO) as usize as *mut _), v(DONO_DO_BLOCO));
+                        let p = SHLockShared(alca_do_bloco(b), v(DONO_DO_BLOCO));
                         if p.is_null() { return LRESULT(0) }
                         [11, 22, 33, 44].iter().enumerate().for_each(|(i, x)| *(p as *mut i32).add(4 + i) = *x);
                         let _ = SHUnlockShared(p);
@@ -945,6 +956,10 @@ mod tests {
         lugares(Vec::new());
 
         assert_eq!(prog.peca("faixa"), "1 11 22 33 44", "a reserva de faixa vai ao Explorer e volta");
+        // E a que sai daqui mesmo, como a de `encaixe`: a alça é um endereço, e lida pela metade derrubava tudo.
+        for _ in 0..200 {
+            assert_eq!(unsafe { pedido(HWND::default(), "faixa") }, "1 11 22 33 44", "a reserva de faixa do próprio Matrix");
+        }
         assert_eq!(prog.peca("comando"), "true");
         espera("o comando chegar ao Explorer", || explorer.diz(WM_APP, 2) == 1);
 
