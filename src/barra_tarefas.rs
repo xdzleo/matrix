@@ -52,8 +52,15 @@ struct Estado {
 unsafe impl Send for Estado {}
 
 static ESTADO: Mutex<Option<Estado>> = Mutex::new(None);
-/// Falhou uma vez (sem a DLL, ou o Windows recusou): não tenta a cada volta do laço.
-static DESISTIU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// A DLL não carregou: a próxima tentativa, e quantas já falharam. Antes uma falha só, como o arquivo
+/// preso pelo antivírus com o PC ainda ligando, deixava a barra do Windows na tela até o Matrix reabrir.
+static DE_NOVO: Mutex<Option<(std::time::Instant, u32)>> = Mutex::new(None);
+
+/// Quanto esperar depois de `falhas` seguidas: 2, 4, 8... até 60 s. Sem a DLL na pasta, é um arquivo
+/// procurado por minuto.
+fn espera_de_novo(falhas: u32) -> std::time::Duration {
+    std::time::Duration::from_secs((1u64 << falhas.clamp(1, 6)).min(60))
+}
 
 fn msg(nome: PCWSTR) -> u32 {
     unsafe { RegisterWindowMessageW(nome) }
@@ -274,14 +281,19 @@ pub fn manter(telas: &[windows::Win32::Graphics::Gdi::HMONITOR]) {
         if !pode_entrar() {
             return;
         }
-        if DESISTIU.load(std::sync::atomic::Ordering::Relaxed) {
+        let mut de_novo = DE_NOVO.lock().unwrap_or_else(|e| e.into_inner());
+        if de_novo.is_some_and(|(quando, _)| std::time::Instant::now() < quando) {
             return;
         }
         match carregar() {
-            Some(e) => *guarda = Some(e),
+            Some(e) => {
+                *guarda = Some(e);
+                *de_novo = None;
+            }
             None => {
-                DESISTIU.store(true, std::sync::atomic::Ordering::Relaxed);
-                eprintln!("barra: a guarda não carregou");
+                let falhas = de_novo.map_or(0, |(_, n)| n) + 1;
+                *de_novo = Some((std::time::Instant::now() + espera_de_novo(falhas), falhas));
+                if falhas == 1 { eprintln!("barra: a guarda não carregou; tenta de novo"); }
                 return;
             }
         }
@@ -581,6 +593,12 @@ mod tests {
         let visivel = unsafe { IsWindowVisible(barra).as_bool() };
         super::soltar_tudo();
         eprintln!("antes {:?}\npresa {:?} visivel={visivel}", antes, presa);
+    }
+
+    #[test]
+    fn a_guarda_que_nao_carregou_tenta_de_novo() {
+        let s: Vec<u64> = [1, 2, 3, 5, 6, 40].map(|n| super::espera_de_novo(n).as_secs()).into();
+        assert_eq!(s, [2, 4, 8, 32, 60, 60]);
     }
 
     #[test]
