@@ -34,6 +34,7 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod cls_shim;
+mod lanes;
 
 type Callback = extern "system" fn(*const c_char, c_int, c_int, *const c_char) -> c_int;
 
@@ -233,6 +234,12 @@ struct Args {
     dest: String,
     temp: Option<String>,
     progresso: Option<String>,
+    /// Mais faixas, além da de `--dll`/`--temp`: cada uma, a sua `unarc.dll` e a sua pasta de trabalho.
+    lanes: Vec<lanes::Lane>,
+    /// O número da faixa deste processo, quando ele é um dos filhos (ver `lanes`).
+    number: u32,
+    /// Enquanto este arquivo existir há um jogo aberto: tudo cede a vez a ele.
+    yield_file: Option<String>,
     archives: Vec<String>,
 }
 
@@ -241,6 +248,9 @@ fn parse_args() -> Args {
     let mut dest = None;
     let mut temp = None;
     let mut progresso = None;
+    let mut lanes = Vec::new();
+    let mut number = 0;
+    let mut yield_file = None;
     let mut archives = Vec::new();
 
     let mut it = env::args().skip(1);
@@ -250,6 +260,13 @@ fn parse_args() -> Args {
             "--dest" => dest = it.next(),
             "--temp" => temp = it.next(),
             "--progresso" => progresso = it.next(),
+            "--lane" => {
+                if let (Some(dll), Some(temp)) = (it.next(), it.next()) {
+                    lanes.push(lanes::Lane { dll, temp });
+                }
+            }
+            "--number" => number = it.next().and_then(|n| n.parse().ok()).unwrap_or(0),
+            "--yield" => yield_file = it.next(),
             other => archives.push(other.to_string()),
         }
     }
@@ -260,6 +277,9 @@ fn parse_args() -> Args {
             dest,
             temp,
             progresso,
+            lanes,
+            number,
+            yield_file,
             archives,
         },
         _ => {
@@ -328,7 +348,11 @@ mod tests {
 fn main() {
     let args = parse_args();
     // Os descompactadores que as pontes lançam morrem junto com este processo.
-    cls_shim::kill_children_on_exit();
+    let job = cls_shim::kill_children_on_exit();
+    cls_shim::use_lane(args.number);
+    if let Some(file) = args.yield_file.clone() {
+        cls_shim::yield_to_game(job, file);
+    }
     if let Some(caminho) = &args.progresso {
         if let Ok(mut arquivo) = PROGRESSO.lock() {
             *arquivo = std::fs::File::create(caminho).ok();
@@ -349,6 +373,17 @@ fn main() {
         r#"{{"event":"start","archives":{},"total":{grand}}}"#,
         args.archives.len()
     ));
+
+    if let (false, Some(temp), true) = (args.lanes.is_empty(), &args.temp, args.archives.len() > 1) {
+        let mut all = vec![lanes::Lane { dll: args.dll.clone(), temp: temp.clone() }];
+        all.extend(args.lanes.iter().cloned());
+        let game = || args.yield_file.as_deref().is_some_and(|f| std::path::Path::new(f).exists());
+        if !lanes::run(&args.dest, &all, &args.archives, game) {
+            fail("perdi o contato com os desempacotadores");
+        }
+        emit(r#"{"event":"done","code":0}"#);
+        return;
+    }
 
     // O DIRETÓRIO DE TRABALHO VAI PRA PASTA DA DLL, e não é detalhe: é lá que
     // os compressores externos (`cls-srep`, `cls-lolz`, `xtool`) são achados.
@@ -447,6 +482,7 @@ fn main() {
         let size = std::fs::metadata(archive).map(|m| m.len()).unwrap_or(0);
         BASE.fetch_add(size, Ordering::Relaxed);
         READ.store(0, Ordering::Relaxed);
+        emit(&format!(r#"{{"event":"archive_done","index":{index}}}"#));
         emit_progress(true);
     }
 

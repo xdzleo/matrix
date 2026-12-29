@@ -25,6 +25,7 @@
 //! 8 GB de RAM órfão, elevado, que o usuário comum nem consegue encerrar.
 
 use std::ffi::{c_char, c_void, CStr, CString};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 type Handle = *mut c_void;
 
@@ -117,7 +118,31 @@ extern "system" fn hook_create_event(attributes: *const c_void, manual: i32, ini
     create_with("CreateEventA", name, |n| unsafe { CreateEventA(attributes, manual, initial, n) })
 }
 
+/* A FAIXA DE NÚMEROS DESTE DESEMPACOTADOR. A ponte dá um número a cada conversa com o executável
+ * (`IOEvent_CLS-srep00`, `...01`): tenta ABRIR o evento, e o primeiro que não existe é dela. Com dois
+ * desempacotadores lado a lado, os dois podiam ver o mesmo número livre no mesmo instante e falar com
+ * o executável um do outro. Aqui cada um tem a sua faixa: os números antes dela respondem "ocupado". */
+static FIRST_NUMBER: AtomicU32 = AtomicU32::new(0);
+pub const NUMBERS_PER_LANE: u32 = 30;
+
+pub fn use_lane(lane: u32) {
+    FIRST_NUMBER.store(lane * NUMBERS_PER_LANE, Ordering::Relaxed);
+}
+
+/// O número no fim de `IOEvent_<ponte>NN` está antes da faixa deste processo?
+fn belongs_to_other_lane(name: &str, first: u32) -> bool {
+    let name = name.strip_prefix(GLOBAL).unwrap_or(name);
+    name.starts_with("IOEvent_")
+        && name.len() > 2
+        && name.get(name.len() - 2..).and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| n < first)
+}
+
 extern "system" fn hook_open_event(access: u32, inherit: i32, name: *const c_char) -> Handle {
+    let first = FIRST_NUMBER.load(Ordering::Relaxed);
+    if first > 0 && name_of(name).is_some_and(|n| belongs_to_other_lane(&n, first)) {
+        // Um evento sem nome, só para a ponte ter o que fechar: para ela, o número está ocupado.
+        return unsafe { CreateEventA(std::ptr::null(), 1, 0, std::ptr::null()) };
+    }
     open_with("OpenEventA", name, |n| unsafe { OpenEventA(access, inherit, n) })
 }
 
@@ -277,23 +302,63 @@ struct ExtendedLimit {
     peak_job_memory: usize,
 }
 
-/// Todo processo filho morre quando este termina (inclusive morto à força).
-pub fn kill_children_on_exit() {
+/// Todo processo filho morre quando este termina (inclusive morto à força). Devolve o job.
+pub fn kill_children_on_exit() -> usize {
     unsafe {
         let job = CreateJobObjectA(std::ptr::null(), std::ptr::null());
-        if job.is_null() { return; }
-        let mut info: ExtendedLimit = std::mem::zeroed();
-        info.basic.flags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        if SetInformationJobObject(job, 9, (&info as *const ExtendedLimit).cast(), std::mem::size_of::<ExtendedLimit>() as u32) != 0 {
+        if job.is_null() { return 0; }
+        if limit(job, None) {
             AssignProcessToJobObject(job, GetCurrentProcess());
         }
         // O handle fica aberto até o processo acabar: é o fechamento dele que encerra os filhos.
+        job as usize
     }
+}
+
+const KILL_ON_CLOSE: u32 = 0x2000;
+const PRIORITY_CLASS: u32 = 0x20;
+const NORMAL: u32 = 0x20;
+const IDLE: u32 = 0x40;
+
+unsafe fn limit(job: Handle, priority: Option<u32>) -> bool {
+    let mut info: ExtendedLimit = std::mem::zeroed();
+    info.basic.flags = KILL_ON_CLOSE | priority.map_or(0, |_| PRIORITY_CLASS);
+    info.basic.priority_class = priority.unwrap_or(0);
+    SetInformationJobObject(job, 9, (&info as *const ExtendedLimit).cast(), std::mem::size_of::<ExtendedLimit>() as u32) != 0
+}
+
+/* COM UM JOGO ABERTO, SÓ O QUE SOBRA DO PROCESSADOR. Pelo job, e não processo por processo: vale
+ * para os descompactadores que já estão rodando e para os que ainda vão nascer. Quem sabe do jogo é o
+ * Matrix, que cria e apaga o arquivo combinado; ele não alcança este processo de outro jeito, porque
+ * aqui é elevado e lá pode não ser. */
+pub fn yield_to_game(job: usize, file: String) {
+    if job == 0 { return; }
+    std::thread::spawn(move || {
+        let mut yielding = false;
+        loop {
+            let game = std::path::Path::new(&file).exists();
+            if game != yielding && unsafe { limit(job as Handle, Some(if game { IDLE } else { NORMAL })) } {
+                yielding = game;
+                crate::emit(&format!(r#"{{"event":"yield","on":{game}}}"#));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    });
 }
 
 #[cfg(test)]
 mod tests {
-    use super::other_space;
+    use super::{belongs_to_other_lane, other_space};
+
+    #[test]
+    fn cada_desempacotador_na_sua_faixa() {
+        assert!(belongs_to_other_lane("IOEvent_CLS-srep00", 30));
+        assert!(belongs_to_other_lane("Global\\IOEvent_cls-magic2_29", 30));
+        assert!(!belongs_to_other_lane("IOEvent_CLS-srep30", 30));
+        assert!(!belongs_to_other_lane("IOEvent_CLS-srep00", 0), "sozinho, tudo como antes");
+        assert!(!belongs_to_other_lane("IOCompleteEvent_CLS-srep00", 30), "só a pergunta do número");
+        assert!(!belongs_to_other_lane("IOEvent_é", 30));
+    }
 
     #[test]
     fn o_outro_espaco() {

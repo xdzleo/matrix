@@ -1,11 +1,11 @@
 {
-  "source": "native/unarc-host (copia de xdzleo/Hydra-xbox-steam native/hydra-unarc, branch release/v4.31.36, mais --progresso, -cfg com o arc.ini, o texto dos erros do unarc, a compatibilidade com as pontes CLS em src/cls_shim.rs e o arc.ini sem o lzma externo, as DLLs carregadas pelo caminho em UTF-16 e o ultimo erro preservado nos ganchos)",
+  "source": "native/unarc-host (copia de xdzleo/Hydra-xbox-steam native/hydra-unarc, branch release/v4.31.36, mais --progresso, -cfg com o arc.ini, o texto dos erros do unarc, a compatibilidade com as pontes CLS em src/cls_shim.rs e o arc.ini sem o lzma externo, as DLLs carregadas pelo caminho em UTF-16, o ultimo erro preservado nos ganchos, as partes lado a lado em src/lanes.rs e a vez cedida ao jogo)",
   "build": "cargo build --release --target i686-pc-windows-msvc --manifest-path native/unarc-host/Cargo.toml",
   "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
   "files": {
     "unarc_host.exe": {
-      "bytes": 141312,
-      "sha256": "0ae4900812da873fcc3e009b336f44785e878c02bc8a599bf26f9d1445770881"
+      "bytes": 237056,
+      "sha256": "41e9fd72707aa90edacd068f3987eafa72741481feb2d02146cbbe14ead8da78"
     }
   }
 }
