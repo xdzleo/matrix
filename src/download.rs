@@ -2831,12 +2831,6 @@ fn cliente_dos_arquivos() -> reqwest::Result<reqwest::Client> {
         .build()
 }
 
-/// Gravar cede o processador ao jogo aberto: o disco espera um instante, o quadro do jogo não.
-fn ceder_o_processador() {
-    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
-    unsafe { let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); }
-}
-
 /// O arquivo de trabalho de um alvo. Ver a nota dentro de `transferir`.
 pub fn alvo_parcial(alvo: &Path) -> PathBuf {
     let nome = alvo

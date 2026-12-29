@@ -107,7 +107,8 @@ impl Gravador {
         std::thread::Builder::new()
             .name("vitrine-grava".into())
             .spawn(move || {
-                super::ceder_o_processador();
+                /* PRIORIDADE DE SEMPRE. Gravar quase não usa o processador, mas com ele cheio (um jogo pesado, uma
+                 * instalação) a prioridade baixa deixava esta thread sem vez, e o download inteiro esperava por ela. */
                 let certo = gravar_tudo(arquivo, de, &rx, &meu);
                 meu.falhou.store(!certo, Ordering::Release);
                 // Quem ainda esperava lugar precisa saber que não vai ter.
