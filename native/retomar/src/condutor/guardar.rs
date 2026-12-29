@@ -207,7 +207,7 @@ impl Foto<'_> {
     }
 }
 
-pub struct Feito { pub novos: u64, pub gravados: u64, pub arquivo: u64, pub vivo: u64, pub parar: f64, pub placa_livre: f64, pub total: f64 }
+pub struct Feito { pub vram: u64, pub novos: u64, pub gravados: u64, pub arquivo: u64, pub vivo: u64, pub parar: f64, pub placa_livre: f64, pub total: f64 }
 
 /// As panes de mentira da `prova.ps1`: `falha-…` dá erro naquele ponto, `cai-…` derruba o condutor.
 fn pane(prova: &str, ponto: &str) -> R<()> {
@@ -218,7 +218,8 @@ fn pane(prova: &str, ponto: &str) -> R<()> {
     }
 }
 
-/// `prova`: "confere" lê até o que tem certeza de estar vazio; as outras, ver `pane`.
+/// `prova`: "confere" lê até o que tem certeza de estar vazio; "fica" leva só a RAM, e a placa continua com o que é
+/// dele; as outras, ver `pane`. O jogo pode já estar parado por `pausar`.
 pub fn guardar(pid: u32, nasc: u64, caminho: &Path, prova: &str) -> R<Feito> {
     let t = Instant::now();
     let ram = livre();
@@ -228,12 +229,21 @@ pub fn guardar(pid: u32, nasc: u64, caminho: &Path, prova: &str) -> R<Feito> {
     if ram < precisa { return falta(erro::POUCA_RAM, format!("só {ram:.1} GB de RAM livre, e precisa de {precisa:.1}")); }
     cabe_no_disco(tudo_dele, caminho)?;
     // --- preparar, com o jogo ainda andando
-    j.me_apresento()?;
-    j.pede(cmd::PREPARAR)?;
-    if j.p().falhas.load(SeqCst) != 0 { return falta(erro::SEM_PECA, "a peça não se preparou"); }
+    let ja_parado = j.p().parado.load(SeqCst) != 0;
+    if ja_parado {
+        // Já guardado de verdade: o que há nele agora são páginas vazias.
+        if j.p().sem_volta.load(SeqCst) != 0 { return falta(erro::DISCO, "ele já está no SSD"); }
+        crate::pausar::assumir(&j)?;
+    } else {
+        j.me_apresento()?;
+        j.pede(cmd::PREPARAR)?;
+        if j.p().falhas.load(SeqCst) != 0 { return falta(erro::SEM_PECA, "a peça não se preparou"); }
+    }
     j.abrir_passagem(pid, nasc)?;
+    let fica = prova == "fica";
     let (placa, arq) = std::thread::scope(|s| {
-        let p = s.spawn(|| Placa::do_jogo(pid));
+        // Ela ocupa o lugar vazio da placa para empurrar o jogo: ficando ele lá, não há o que empurrar.
+        let p = s.spawn(|| if fica { Placa::sem_empurrar(pid) } else { Placa::do_jogo(pid) });
         let a = Arquivo::abrir(caminho, true).map(|a| { let i = a.indice(); (a, i) });
         (p.join().unwrap(), a)
     });
@@ -259,19 +269,19 @@ pub fn guardar(pid: u32, nasc: u64, caminho: &Path, prova: &str) -> R<Feito> {
     let preparar = t.elapsed().as_secs_f64();
     // --- parar
     let t1 = Instant::now();
-    j.pede(cmd::PARAR)?;
+    if !ja_parado { j.pede(cmd::PARAR)?; }
     if j.p().parado.load(SeqCst) == 0 {
         let m = j.p().motivo.load(SeqCst);
         return Err(Erro { codigo: erro::NAO_PAROU + m, texto: format!("o jogo não parou, motivo {m}") });
     }
     let parar = t1.elapsed().as_secs_f64();
     let mut lotes = 0;
-    let r = tudo(&foto, &mut placa, &mut lotes, calma, t1, prova).and_then(|(placa_livre, calma)| {
+    let r = if fica { so_a_ram(&foto) } else { tudo(&foto, &mut placa, &mut lotes, calma, t1, prova) }.and_then(|(placa_livre, calma)| {
         let regs = foto.registros();
         let arquivo = arq.grava_indice(pid, nasc, lotes, calma, &regs)?;
         j.pede(cmd::GUARDADO)?;
         Ok(Feito {
-            novos: foto.novos.load(Relaxed), gravados: foto.gravados.load(Relaxed), arquivo,
+            vram: j.p().da_placa.load(SeqCst).max(0) as u64, novos: foto.novos.load(Relaxed), gravados: foto.gravados.load(Relaxed), arquivo,
             vivo: regs.iter().map(|r| r.ctam as u64).sum(), parar, placa_livre, total: 0.0,
         })
     });
@@ -305,6 +315,20 @@ fn cabe_no_disco(tudo_dele: f64, caminho: &Path) -> R<()> {
     let (sobra, quer) = (sobra as f64 / GB + std::fs::metadata(caminho).map_or(0.0, |m| m.len() as f64 / GB), tudo_dele + 10.0);
     if sobra < quer { return falta(erro::DISCO_CHEIO, format!("o disco tem {sobra:.0} GB e o jogo pode precisar de {quer:.0}")); }
     Ok(())
+}
+
+/// Só a RAM comum: a placa segue com o que é do jogo. Nenhum lote sai, e na volta nenhum volta.
+fn so_a_ram(f: &Foto) -> R<(f64, bool)> {
+    f.grava(&f.existem(Tipo::Comum, Quais::Todas)?, COMUM, false)?;
+    // De novo, até não haver diferença, antes de jogar fora qualquer coisa.
+    for vez in 0.. {
+        let n = f.novos.load(Relaxed);
+        f.grava(&f.existem(Tipo::Comum, Quais::Todas)?, VARRIDA, false)?;
+        if f.novos.load(Relaxed) == n { break; }
+        if vez == 8 { return falta(erro::NAO_CONFERE, "a memória do jogo não para de mudar"); }
+    }
+    f.solta_tudo(Tipo::Comum)?;
+    Ok((0.0, false))
 }
 
 /// O caminho todo, com o jogo parado. Devolve quando a placa ficou livre, e se a RAM comum ficou

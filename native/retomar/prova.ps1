@@ -1,7 +1,8 @@
 ﻿# A prova do quick resume com o joguinho (`examples/joguinho.rs`): abre, guarda e volta, N vezes.
+# -Quente só pausa; com -Prova tudo (ou fica), pausa e depois guarda. -Prova fica: só a RAM vai para o SSD.
 #   prova.ps1 -Saida <pasta target\release> [-Vezes 3] [-Placa 256] [-Ram 512] [-Jogos 1] [-Nvidia] [-Nascem] [-Espera 5] [-Prova confere|falha-cedo|falha-tarde|cai-cedo|cai-tarde]
 # Sem -Nvidia, só toca no vídeo integrado.
-param([string]$Saida, [int]$Vezes = 3, [int]$Placa = 256, [int]$Ram = 512, [int]$Jogos = 1, [switch]$Nvidia, [int]$Espera = 5, [switch]$Nascem, [switch]$Pausa, [string]$Prova = '', [string]$Pasta = "$env:TEMP\matrix-retomar-prova")
+param([string]$Saida, [int]$Vezes = 3, [int]$Placa = 256, [int]$Ram = 512, [int]$Jogos = 1, [switch]$Nvidia, [int]$Espera = 5, [switch]$Nascem, [switch]$Pausa, [switch]$Quente, [string]$Prova = '', [string]$Pasta = "$env:TEMP\matrix-retomar-prova")
 $ErrorActionPreference = 'Stop'
 $Pasta = [IO.Path]::GetFullPath($Pasta); $Saida = [IO.Path]::GetFullPath($Saida)
 $env:MATRIX_RETOMAR_TESTE = '1'
@@ -34,10 +35,10 @@ try {
     Start-Sleep 6
     foreach ($v in 1..$Vezes) {
         "volta $v"
-        foreach ($j in $todos) { Pede (@('guardar', $j.p.Id, $j.nasceu, $j.arq) + @($Prova | Where-Object { $_ })); if ($codigo -and $j.p.HasExited) { return } }
+        foreach ($j in $todos) { if ($Quente) { Pede @('pausar', $j.p.Id, $j.nasceu) }; if (!$Quente -or $Prova) { Pede (@('guardar', $j.p.Id, $j.nasceu, $j.arq) + @($Prova | Where-Object { $_ })) }; if ($codigo -and $j.p.HasExited) { return } }
         Start-Sleep 2
         foreach ($j in $todos) { $j.p.Refresh(); "      parado: $([math]::Round($j.p.WorkingSet64/1MB)) MB de RAM; $(@(Get-Content "$Pasta\jogo$($j.n).txt").Count) linhas" }
-        foreach ($j in $todos) { Nasce $j; Pede @('voltar', $j.p.Id, $j.nasceu, $j.arq); if ($codigo) { return } }
+        foreach ($j in $todos) { Nasce $j; if ($Quente -and !$Prova) { Pede @('soltar', $j.p.Id, $j.nasceu) } else { Pede @('voltar', $j.p.Id, $j.nasceu, $j.arq) }; if ($codigo) { return } }
         Start-Sleep $Espera
         foreach ($j in $todos) { "   jogo $($j.n): $(Get-Content "$Pasta\jogo$($j.n).txt" -Tail 1); $(@(Get-Content "$Pasta\jogo$($j.n).txt").Count) linhas" }
     }

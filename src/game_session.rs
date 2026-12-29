@@ -245,7 +245,7 @@ impl Service {
                     Some((_,Command::Guardar))=>{
                         if let Some(s)=active.as_mut(){
                             match s.guardavel(&pecas){
-                                Some(quem)=>if guardar(s,quem,&mut store,&events)!=Ficou::Aberto{active=None;},
+                                Some(quem)=>if guardar(s,quem,None,&mut store,&events)!=Ficou::Aberto{active=None;},
                                 None=>{let _=events.send(Event::Error(format!("{} não pode ser guardado. {}",s.game.name,crate::retomar::sem_peca(&pecas))));}
                             }
                         } else {
@@ -302,7 +302,7 @@ impl Service {
                         if let Some(id)=crate::inicio_steam::appid(&game.target).filter(|_|!crate::retomar::guardado(&game.target)) {crate::sem_launcher::descobrir(id,game.inicio);}
                         // QUICK RESUME: o jogo aberto vai para o SSD em vez de fechar.
                         if let Some((s,quem)) = active.as_mut().and_then(|s|s.guardavel(&pecas).map(|q|(s,q))) {
-                            if guardar(s,quem,&mut store,&events)==Ficou::Aberto {continue;}
+                            if guardar(s,quem,Some(&game.target),&mut store,&events)==Ficou::Aberto {continue;}
                             active=None;
                         }
                         if let Some(s) = active.as_mut() {
@@ -665,13 +665,13 @@ enum Ficou { Aberto, Guardado, Fechado }
 #[derive(Clone, Copy)]
 struct Quem { pid:u32, nasceu:u64, completo:bool }
 /// Leva o jogo da sessão para o SSD. O que ficar aberto segue como estava, e a pessoa sabe por quê.
-fn guardar(s:&mut Session,Quem{pid,nasceu,completo}:Quem,store:&mut Option<crate::session_store::Store>,events:&crate::wake::Sender<Event>)->Ficou{
+fn guardar(s:&mut Session,Quem{pid,nasceu,completo}:Quem,proximo:Option<&str>,store:&mut Option<crate::session_store::Store>,events:&crate::wake::Sender<Event>)->Ficou{
     use crate::retomar::Falha;
     let _=events.send(Event::Guardando(s.game.name.clone()));
     s.refresh();
     let salvo=s.saved(crate::session_store::now());
     // O completo que não deu certo deixa o jogo andando, como estava: o leve ainda serve, e ninguém perde nada.
-    let r=if completo{crate::retomar::guardar(salvo.clone(),pid,nasceu)}else{Err(Falha::Fica(String::new()))};
+    let r=if completo{crate::retomar::guardar(salvo.clone(),pid,nasceu,proximo)}else{Err(Falha::Fica(String::new()))};
     let r=match r{
         Err(Falha::Fica(motivo))=>crate::retomar::guardar_leve(salvo,pid,nasceu).map_err(|e|Falha::Fica(if motivo.is_empty(){e}else{format!("{motivo}, e {e}")})),
         r=>r,

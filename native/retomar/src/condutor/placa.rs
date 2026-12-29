@@ -68,9 +68,26 @@ pub fn vazios(qual: u64) -> f64 {
     }
 }
 
+/// MB que o jogo ocupa na placa dele, e quantos ela tem. Zeros na dúvida.
+pub fn ocupa(pid: u32) -> (u64, u64) {
+    let (mut consulta, mut uso) = (null_mut(), null_mut());
+    unsafe {
+        if PdhOpenQueryW(null(), 0, &mut consulta) != 0 { return (0, 0); }
+        let ok = conta(consulta, &format!("\\GPU Process Memory(pid_{pid}_*)\\Local Usage"), &mut uso) && PdhCollectQueryData(consulta) == 0;
+        let maior = if ok { valores(uso).into_iter().max_by_key(|v| v.1) } else { None };
+        PdhCloseQuery(consulta);
+        let Some((v, qual)) = maior.and_then(|v| Some((v.1, luid(&v.0)?))) else { return (0, 0) };
+        let d = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(qual)).and_then(|a| a.GetDesc1());
+        (v.max(0) as u64 >> 20, d.map_or(0, |d| d.DedicatedVideoMemory as u64 >> 20))
+    }
+}
+
 impl Placa {
     pub fn qual(&self) -> u64 { (self.qual.HighPart as u32 as u64) << 32 | self.qual.LowPart as u64 }
-    pub fn do_jogo(pid: u32) -> R<Self> {
+    pub fn do_jogo(pid: u32) -> R<Self> { Self::abrir(pid, true) }
+    /// Sem ocupar lugar nenhum nela.
+    pub fn sem_empurrar(pid: u32) -> R<Self> { Self::abrir(pid, false) }
+    fn abrir(pid: u32, empurra: bool) -> R<Self> {
         let ruim = |e: windows::core::Error| crate::Erro { codigo: erro::SEM_PLACA, texto: format!("a placa recusou: {e}") };
         let (mut consulta, mut uso, mut toda) = (null_mut(), null_mut(), null_mut());
         unsafe {
@@ -93,7 +110,7 @@ impl Placa {
             D3D12CreateDevice(&placa, D3D_FEATURE_LEVEL_11_0, &mut dev).map_err(ruim)?;
             let Some(dev) = dev else { return falta(erro::SEM_PLACA, "a placa não abriu") };
             let mut p = Self { consulta, uso, dev, qual, reservas: Vec::new(), vazios: sobra(&d, toda, qual), saiu: 0.0 };
-            while p.cabe() < p.vazios - 500.0 && livre() > 3.0 && p.reserva() {}
+            while empurra && p.cabe() < p.vazios - 500.0 && livre() > 3.0 && p.reserva() {}
             Ok(p)
         }
     }

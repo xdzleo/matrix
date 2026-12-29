@@ -5,6 +5,8 @@
 //! matrix_retomar_host entrar  <pid> <nasceu> <exe> <pasta do jogo> <matrix_retomar.dll>
 //! matrix_retomar_host guardar <pid> <nasceu> <arquivo> [prova]
 //! matrix_retomar_host voltar  <pid> <nasceu> <arquivo>
+//! matrix_retomar_host pausar  <pid> <nasceu>
+//! matrix_retomar_host soltar  <pid> <nasceu>
 //! ```
 //!
 //! Deu certo: sai com 0 e uma linha `OK chave=valor…`. Não deu: o código de `erro`, e `ERRO texto`.
@@ -15,6 +17,7 @@ mod arquivo;
 mod entrar;
 mod guardar;
 mod jogo;
+mod pausar;
 mod placa;
 mod voltar;
 
@@ -60,12 +63,21 @@ fn faz(a: &[String]) -> R<String> {
         ["guardar", p, n, arq, ref resto @ ..] => {
             let (p, n) = numeros(p, n)?;
             let f = guardar::guardar(p, n, Path::new(arq), resto.first().copied().unwrap_or(""))?;
-            Ok(format!("OK jogo={} gravou={} arquivo={} vivo={} parar={:.2} placa={:.2} total={:.2}", f.novos / MB, f.gravados / MB, f.arquivo / MB, f.vivo / MB, f.parar, f.placa_livre, f.total))
+            Ok(format!("OK jogo={} vram={} gravou={} arquivo={} vivo={} parar={:.2} placa={:.2} total={:.2}", f.novos / MB, f.vram / MB, f.gravados / MB, f.arquivo / MB, f.vivo / MB, f.parar, f.placa_livre, f.total))
         }
         ["voltar", p, n, arq] => {
             let (p, n) = numeros(p, n)?;
             let f = voltar::voltar(p, n, Path::new(arq))?;
             Ok(format!("OK jogo={} leu={} falhas={} total={:.2}", f.devolvidos / MB, f.lidos / MB, f.falhas, f.total))
+        }
+        ["pausar", p, n] => {
+            let (p, n) = numeros(p, n)?;
+            let f = pausar::pausar(p, n)?;
+            Ok(format!("OK vram={} ram={} livre={} cabem={} total={:.2}", f.vram, f.ram, f.livre, f.cabem, f.total))
+        }
+        ["soltar", p, n] => {
+            let (p, n) = numeros(p, n)?;
+            Ok(format!("OK total={:.2}", pausar::soltar(p, n)?))
         }
         _ => falta(erro::PEDIDO, "pedido sem sentido"),
     }

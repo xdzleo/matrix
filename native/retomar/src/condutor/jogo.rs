@@ -128,6 +128,14 @@ impl Jogo {
     }
     pub fn seguir(&self) -> R<()> { self.pede(cmd::SEGUIR) }
 
+    /// MB de RAM que ele ocupa agora.
+    pub fn na_ram(&self) -> u64 {
+        use windows_sys::Win32::System::ProcessStatus::*;
+        let mut m: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+        m.cb = std::mem::size_of_val(&m) as u32;
+        unsafe { K32GetProcessMemoryInfo(self.h, &mut m, m.cb); }
+        m.WorkingSetSize as u64 >> 20
+    }
     pub fn congelar(&self) -> bool { unsafe { NtSuspendProcess(self.h) == 0 } }
     pub fn descongelar(&self) -> bool { unsafe { NtResumeProcess(self.h) == 0 } }
     pub fn encerrar(&self) { unsafe { TerminateProcess(self.h, 0xE000_5251); } }

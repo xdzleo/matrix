@@ -17,6 +17,8 @@ As duas conversam por uma página dividida (`src/ponte.rs`), que o Matrix també
 matrix_retomar_host entrar  <pid> <nasceu> <exe> <pasta do jogo> <matrix_retomar.dll>
 matrix_retomar_host guardar <pid> <nasceu> <arquivo> [prova]
 matrix_retomar_host voltar  <pid> <nasceu> <arquivo>
+matrix_retomar_host pausar  <pid> <nasceu>      # só para, com tudo no lugar: 0,2 s
+matrix_retomar_host soltar  <pid> <nasceu>      # e segue: 0,02 s
 ```
 
 Sai com `OK jogo=… total=…` ou `ERRO motivo`; os códigos estão no `erro` de `src/condutor/main.rs`.
