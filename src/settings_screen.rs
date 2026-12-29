@@ -671,7 +671,7 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
         }
         (Section::Tela, i) if i > screen_choices(ui).len() + 18 => (
             "B na tela inicial abre a área de trabalho",
-            "Parado na tela inicial e sem jogo aberto, o B esconde o Matrix. O botão Xbox ou PS traz de volta.",
+            "No começo da tela inicial e sem jogo aberto, o B esconde o Matrix, em qualquer tema. O botão Xbox ou PS traz de volta.",
             icon::MONITOR,
             End::Toggle(ui.b_area),
         ),

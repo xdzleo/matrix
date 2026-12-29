@@ -696,6 +696,11 @@ const PULO: i64 = 10;
 
 /// Um passo do controle no Início. `menu`: o Start (o ≡). `aberto`: o jogo em foco é o que
 /// está rodando.
+/// O mesmo que `x360::lugar`, nas lâminas.
+pub fn lugar(ui: &UiState) -> [usize; 4] {
+    let (tela, qual) = match ui.blades.tela { Tela::Raiz => (0, 0), Tela::Estante => (1, 0), Tela::Programas(k) => (2, k), Tela::Jogos => (3, 0) };
+    [ui.blades.lamina, tela, qual, 0]
+}
 pub fn passo(ui: &mut UiState, i: Input, start: bool, aberto: bool) -> Action {
     if ui.console.busy {
         if !i.back { return Action::None; }

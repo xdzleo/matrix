@@ -804,6 +804,8 @@ pub(crate) fn secao(ui: &mut UiState, s: SettingsSection) -> Action {
 
 /// Um passo do controle no Início. `menu`: o Start (o ≡). `aberto`: o jogo em foco é o que
 /// está rodando.
+/// Em que ponto da inicial a pessoa está: igual antes e depois do B, ele não tinha para onde voltar.
+pub fn lugar(ui: &UiState) -> [usize; 4] { [ui.x360.aba, ui.x360.faixa as usize, ui.x360.fundos.is_some() as usize, ui.x360.faixa_alto.map_or(0, |a| a + 1)] }
 pub fn passo(ui: &mut UiState, i: Input, menu: bool, aberto: bool) -> Action {
     if ui.console.busy {
         if !i.back { return Action::None; }
