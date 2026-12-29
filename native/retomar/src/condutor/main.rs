@@ -13,6 +13,9 @@
 //! O passo a passo vai para a saída de erros.
 #[path = "../ponte.rs"]
 mod ponte;
+#[path = "../aparelhos.rs"]
+mod aparelhos;
+mod nomes;
 mod arquivo;
 mod entrar;
 mod guardar;

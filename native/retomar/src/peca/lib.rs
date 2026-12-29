@@ -7,6 +7,9 @@
 //! tarefa congelada. Entre `parar` e `seguir` só há vetores fixos e chamadas diretas ao Windows.
 #[path = "../ponte.rs"]
 mod ponte;
+#[path = "../aparelhos.rs"]
+mod aparelhos;
+mod abertura;
 mod diario;
 mod ganchos;
 mod janelas;

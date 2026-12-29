@@ -6,7 +6,7 @@
 use crate::{diz, tabela::{self, tab}};
 use std::{ffi::c_void, ptr::null_mut, sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, Ordering::*}};
 use windows_sys::Wdk::Graphics::Direct3D::*;
-use windows_sys::Win32::{Foundation::{CloseHandle, HANDLE}, System::Threading::*};
+use windows_sys::Win32::{Foundation::{CloseHandle, HANDLE}, System::{LibraryLoader::*, Threading::*}};
 
 type St = i32;
 extern "system" {
@@ -315,5 +315,14 @@ unsafe fn instala() -> bool {
     g(b"NtDxgkSubmitPresentBltToHwQueue\0", quadro::<2> as _, &QUADRO[2], false);
     g(b"NtGdiDdDDIPresentRedirected\0", quadro::<3> as _, &QUADRO[3], false);
     g(b"NtGdiDdDDIPresentMultiPlaneOverlay3\0", quadro::<4> as _, &QUADRO[4], false);
+    // Os da abertura do jogo (ver `abertura.rs`) são só pressa: sem eles, tudo segue como sempre.
+    use crate::abertura::*;
+    let w = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let hid = w("hid.dll");
+    LoadLibraryExW(hid.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+    for (m, nome, meu, antiga) in [(&hid, c"HidD_GetProductString", produto as *const c_void, &PRODUTO), (&hid, c"HidD_GetManufacturerString", fabricante as _, &FABRICANTE), (&w("combase.dll"), c"CoCreateInstance", criar_objeto as _, &CRIAR_OBJETO)] {
+        let k = MH_CreateHookApi(m.as_ptr(), nome.as_ptr().cast(), meu, antiga.as_ptr());
+        if k != 0 { diz!("gancho {nome:?}: {k}"); }
+    }
     ok && MH_EnableHook(null_mut()) == 0
 }

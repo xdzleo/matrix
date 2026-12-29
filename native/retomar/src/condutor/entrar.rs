@@ -74,6 +74,8 @@ pub fn entrar(pid: u32, nasc: u64, exe: &Path, raiz: &Path, dll: &Path) -> R<()>
         let dentro = real.to_string_lossy().to_lowercase().starts_with(&format!("{}\\", raiz.to_string_lossy().trim_end_matches('\\').to_lowercase()));
         if protegido(&real.to_string_lossy()) { return falta(erro::PROTEGIDO, "o jogo tem proteção"); }
         if !dentro { return falta(erro::INCERTA, "o executável não está na pasta do jogo"); }
+        // Ao lado da conferência: o jogo só pergunta depois de aberto, e até lá os nomes estão prontos.
+        let nomes = std::thread::spawn(crate::nomes::atualizar);
         if let Err(c) = conferir(raiz) { return falta(c, "a pasta do jogo não passou na conferência"); }
 
         // Um processo que está nascendo ainda não tem a lista de módulos: espero por ela aqui.
@@ -107,7 +109,7 @@ pub fn entrar(pid: u32, nasc: u64, exe: &Path, raiz: &Path, dll: &Path) -> R<()>
         CloseHandle(t);
         for _ in 0..500 {
             match pronta(pid, nasc) {
-                1 => return Ok(()),
+                1 => { let _ = nomes.join(); return Ok(()); }
                 -1 => break,
                 _ => if WaitForSingleObject(h, 0) != WAIT_TIMEOUT { return falta(erro::IDENTIDADE, "o jogo fechou"); }
             }
