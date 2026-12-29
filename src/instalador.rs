@@ -638,6 +638,85 @@ fn etapa_por_fazer(destino: &Path) -> Option<PathBuf> {
     }
     None
 }
+/* A MESMA ETAPA, VISTA ANTES DE DESEMPACOTAR. Descobri-la só no fim custava uma instalação inteira:
+ * o caminho direto desempacotava tudo, via a sobra, apagava o que fez e chamava o setup, que
+ * desempacotava tudo outra vez. O índice de cada parte já traz os nomes (ver `freearc`):
+ * - `.fgpack`: o pacote que o instalador ainda junta ou abre;
+ * - só na FitGirl, `X.x5`: a correção que refaz o arquivo `X`, a qualquer profundidade (a busca no
+ *   disco só desce uma pasta, e o jogo passava por pronto com os arquivos errados);
+ * - só na FitGirl, um `.bat` na pasta `work`: o roteiro que o setup roda no fim. No AI: The Somnium Files são
+ *   uns 1.250 comandos, um por arquivo do jogo. */
+fn etapa_no_indice(indice: &crate::freearc::Indice, fitgirl: bool) -> Option<&str> {
+    indice.arquivos.iter().map(|(n, _)| n.as_str()).find(|n| {
+        let n = n.to_ascii_lowercase();
+        n.ends_with(".fgpack") || n.contains(".fgpack.")
+            || fitgirl && (n.ends_with(".x5") || n.starts_with("work/") && n.ends_with(".bat"))
+    })
+}
+
+/// O primeiro arquivo do repack que só o setup dele sabe terminar; `None` se não há (ou se o
+/// índice não abriu: aí vale a conferência do fim, como sempre).
+fn pede_o_setup(setup: &Path) -> Option<String> {
+    let fitgirl = !e_dodi(setup);
+    arquivos_diretos(setup).iter().find_map(|a| etapa_no_indice(&crate::freearc::ler(a)?, fitgirl).map(str::to_string))
+}
+
+/* PARTES LADO A LADO. O `unarc.dll` abre uma de cada vez, e muitas usam um núcleo só (ver
+ * `native/unarc-host/src/lanes.rs`). Medido no AI: The Somnium Files, num Ryzen de 8 núcleos: a parte
+ * do áudio leva 70 s em um núcleo, a maior 29 s em três, e a memória não passa de 2,2 GB. Três
+ * faixas cabem; antes de começar cada parte, o desempacotador ainda confere a memória livre. */
+const FAIXAS: usize = 3;
+/// Memória livre para abrir mais de uma faixa.
+const MEMORIA_LIVRE: u64 = 8 << 30;
+/// Instalações pelo caminho direto agora: com outra andando, cada uma fica com uma faixa só.
+static DIRETAS: AtomicU32 = AtomicU32::new(0);
+struct Direta(u32);
+impl Direta {
+    fn comecar() -> Self {
+        Self(DIRETAS.fetch_add(1, Ordering::AcqRel))
+    }
+}
+impl Drop for Direta {
+    fn drop(&mut self) {
+        DIRETAS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Quantas faixas esta instalação pode usar. UMA, COMO SEMPRE FOI, sempre que algo não é certo: um
+/// índice que não abriu, duas partes que escrevem o mesmo arquivo (vale a última, e a ordem
+/// importa), disco sem lugar para o jogo com o repack inteiro ao lado, pouca memória, outra
+/// instalação andando.
+fn faixas(indices: &[Option<crate::freearc::Indice>], livre: u64, memoria: u64, sozinha: bool) -> usize {
+    if indices.len() < 2 || !sozinha || memoria < MEMORIA_LIVRE {
+        return 1;
+    }
+    let mut vistos = std::collections::HashSet::new();
+    let mut aberto = 0u64;
+    for indice in indices {
+        let Some(indice) = indice else { return 1 };
+        aberto = aberto.saturating_add(indice.aberto());
+        if !indice.arquivos.iter().all(|(n, _)| vistos.insert(n.to_lowercase())) {
+            return 1;
+        }
+    }
+    if livre < aberto.saturating_add(APERTADO) { 1 } else { FAIXAS.min(indices.len()) }
+}
+
+/// Uma segunda pasta com as mesmas ferramentas. Só os `.ini` são copiados (cada faixa escreve a
+/// sua pasta de trabalho neles); o resto é o mesmo arquivo com outro nome.
+fn repetir_ferramentas(de: &Path, para: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(para)?;
+    for e in std::fs::read_dir(de)? {
+        let origem = e?.path();
+        let Some(nome) = origem.file_name().filter(|_| origem.is_file()) else { continue };
+        let destino = para.join(nome);
+        let ini = origem.extension().is_some_and(|x| x.eq_ignore_ascii_case("ini"));
+        if ini || std::fs::hard_link(&origem, &destino).is_err() {
+            std::fs::copy(&origem, &destino)?;
+        }
+    }
+    Ok(())
+}
 const POR_FAZER: &str = "este repack tem uma última etapa que só o instalador dele faz";
 
 /// Instala um repack da DODI ou da FitGirl sem o setup dele.
@@ -730,6 +809,20 @@ pub fn instalar_direto(setup: &Path, destino: &Path, apagar_partes: bool, progre
             }
         };
         let esparsos: Vec<bool> = arquivos.iter().map(|a| apagar_partes && tornar_esparso(a)).collect();
+        let direta = Direta::comecar();
+        let indices: Vec<_> = arquivos.iter().map(|a| crate::freearc::ler(a)).collect();
+        let (usada, memoria) = crate::processos::memoria_total();
+        let quantas = faixas(&indices, crate::download::livre_no_volume(destino).unwrap_or(0), memoria - usada, direta.0 == 0);
+        // As pastas das outras faixas, antes de os `.ini` ganharem a pasta de trabalho da primeira.
+        let mut outras = Vec::new();
+        for n in 2..=quantas {
+            let (ferramentas, temporaria) = (trabalho.join(format!("tmp{n}")), trabalho.join(format!("w{n}")));
+            if repetir_ferramentas(&trabalho.join("tmp"), &ferramentas).is_err() || std::fs::create_dir_all(&temporaria).is_err() {
+                break;
+            }
+            expandir_constantes(&ferramentas, &temporaria);
+            outras.push((ferramentas.join("unarc.dll"), temporaria));
+        }
         let temporario = trabalho.join("w");
         let _ = std::fs::create_dir_all(&temporario);
         expandir_constantes(&trabalho.join("tmp"), &temporario);
@@ -749,6 +842,24 @@ pub fn instalar_direto(setup: &Path, destino: &Path, apagar_partes: bool, progre
             aspas(&temporario),
             aspas(&progresso_arquivo)
         );
+        for (dll, temporaria) in &outras {
+            parametros.push_str(&format!(" --lane {} {}", aspas(dll), aspas(temporaria)));
+        }
+        /* COM UM JOGO ABERTO, a instalação fica só com o processador que sobra e com uma faixa. O
+         * recado é um arquivo: o desempacotador é elevado, e daqui não há como mexer nele. */
+        let ceder = trabalho.join("jogo");
+        let mut cedendo = false;
+        let mut avisar_do_jogo = || {
+            let jogo = crate::prioridade::jogo_a_vista();
+            if jogo != cedendo {
+                let feito = if jogo { std::fs::write(&ceder, b"") } else { std::fs::remove_file(&ceder) };
+                if feito.is_ok() {
+                    cedendo = jogo;
+                }
+            }
+        };
+        avisar_do_jogo();
+        parametros.push_str(&format!(" --yield {}", aspas(&ceder)));
         for arquivo in &arquivos {
             parametros.push(' ');
             parametros.push_str(&aspas(arquivo));
@@ -758,6 +869,9 @@ pub fn instalar_direto(setup: &Path, destino: &Path, apagar_partes: bool, progre
         // Quanto de cada arquivo já voltou ao disco antes de ele sair inteiro.
         let mut liberado = vec![0u64; arquivos.len()];
         let mut atual = 0usize;
+        let mut comecadas = 0u32;
+        // Quais já saíram inteiras. A última a acabar só é apagada no fim, com tudo conferido.
+        let mut prontas = vec![false; arquivos.len()];
         // Só libera um arquivo cujo total, segundo o FreeArc, é o tamanho dele no
         // disco: aí o "lido" é posição no arquivo, e o que ficou para trás não
         // volta a ser lido.
@@ -789,6 +903,7 @@ pub fn instalar_direto(setup: &Path, destino: &Path, apagar_partes: bool, progre
                 if codigo.is_some() {
                     break;
                 }
+                avisar_do_jogo();
                 codigo = filho.esperar(250);
                 // Lê só linhas inteiras: a última pode estar no meio da escrita.
                 let texto = std::fs::read_to_string(&progresso_arquivo).unwrap_or_default();
@@ -805,21 +920,30 @@ pub fn instalar_direto(setup: &Path, destino: &Path, apagar_partes: bool, progre
                 Some("archive") => {
                     let i = valor["index"].as_u64().unwrap_or(0) as usize;
                     atual = i.min(arquivos.len() - 1);
-                    progresso.atual.store(i as u32 + 1, Ordering::Relaxed);
-                    // Começou o próximo: o anterior já saiu inteiro.
-                    if i > 0 {
-                        apagar(i - 1, &liberado);
+                    comecadas += 1;
+                    progresso.atual.store(comecadas, Ordering::Relaxed);
+                }
+                // É o próprio descompactador que diz que esta parte saiu inteira.
+                Some("archive_done") => {
+                    let i = (valor["index"].as_u64().unwrap_or(0) as usize).min(arquivos.len() - 1);
+                    prontas[i] = true;
+                    if prontas.iter().any(|p| !p) {
+                        apagar(i, &liberado);
                     }
                 }
                 Some("total") => {
-                    let bytes = valor["bytes"].as_u64().unwrap_or(0);
-                    confere[atual] = bytes == tamanhos[atual];
+                    let i = valor["index"].as_u64().map_or(atual, |i| i as usize).min(arquivos.len() - 1);
+                    confere[i] = valor["bytes"].as_u64() == Some(tamanhos[i]);
                 }
                 Some("progress") => {
                     let lido = valor["read"].as_u64().unwrap_or(0);
                     progresso.lido.store(lido, Ordering::Relaxed);
-                    let antes: u64 = tamanhos[..atual].iter().sum();
-                    let dentro = lido.saturating_sub(antes).min(tamanhos[atual]);
+                    // Lado a lado, a linha diz de que parte é e onde ela está; uma por vez, é a conta.
+                    let (atual, dentro) = match (valor["index"].as_u64(), valor["inside"].as_u64()) {
+                        (Some(i), Some(dentro)) => ((i as usize).min(arquivos.len() - 1), dentro),
+                        _ => (atual, lido.saturating_sub(tamanhos[..atual].iter().sum())),
+                    };
+                    let dentro = dentro.min(tamanhos[atual]);
                     if esparsos[atual] && confere[atual] {
                         if let Some(ate) = proxima_liberacao(dentro, liberado[atual]).filter(|_| falta_disco(&arquivos[atual], destino)) {
                             tirar_opcionais();
@@ -856,8 +980,10 @@ pub fn instalar_direto(setup: &Path, destino: &Path, apagar_partes: bool, progre
             return Err(POR_FAZER.into());
         }
         pronto.set(true);
-        for i in if ate_o_fim { 0 } else { arquivos.len() - 1 }..arquivos.len() {
-            apagar(i, &liberado);
+        for i in 0..arquivos.len() {
+            if arquivos[i].exists() {
+                apagar(i, &liberado);
+            }
         }
         Ok(())
     })();
@@ -1490,6 +1616,9 @@ pub fn instalar(setup: &Path, destino: &Path, log: &Path, apagar_partes: bool, p
 pub fn instalar_tudo(setup: &Path, destino: &Path, log: &Path, na_tela: bool, progresso: &Arc<Progresso>) -> Resultado {
     let mut resultado = if na_tela {
         instalar_na_tela(setup, progresso)
+    } else if let Some(sobra) = (e_direto(setup) && direto_disponivel()).then(|| pede_o_setup(setup)).flatten() {
+        crate::piloto::anotar(&format!("[direto] {POR_FAZER} ({sobra}); vou direto por ele"));
+        instalar(setup, destino, log, true, progresso)
     } else if e_direto(setup) && direto_disponivel() {
         // Pasta com jogo: é a continuação de um caminho direto interrompido.
         let do_zero = vazia(destino);
@@ -2058,7 +2187,13 @@ fn executar(programa: &Path, args: &str, pasta_repack: &Path, log: &Path, partes
     let setup_pid = execucao.pid();
     let mut extra_tratado = String::new();
     let mut desistiu = None;
+    let mut cedendo = false;
     let codigo = loop {
+        // Com um jogo aberto, o instalador fica com o processador que sobra (ver `Execucao::ceder`).
+        if cedendo != crate::prioridade::jogo_a_vista() {
+            cedendo = !cedendo;
+            execucao.ceder(cedendo);
+        }
         if let Some(codigo) = execucao.esperar(1000) {
             break Some(codigo);
         }
@@ -2785,6 +2920,66 @@ mod tests {
             assert_eq!(etapa_por_fazer(&jogo), Some(jogo.join(nome)), "{nome}");
             std::fs::remove_file(jogo.join(nome)).unwrap();
         }
+        let _ = std::fs::remove_dir_all(&pasta);
+    }
+
+    fn indice(arquivos: &[(&str, u64)]) -> crate::freearc::Indice {
+        crate::freearc::Indice { blocos: Vec::new(), arquivos: arquivos.iter().map(|(n, t)| (n.to_string(), *t)).collect() }
+    }
+
+    #[test]
+    fn a_etapa_final_aparece_no_indice() {
+        // Os nomes do AI: The Somnium Files (FitGirl): fundo na árvore, na raiz e na pasta do roteiro.
+        for nome in ["Dados/StreamingAssets/StandaloneWindows64/audio.x5", "eng.fgpack", "eng.fgpack.x5", "work/work/build01.bat"] {
+            assert_eq!(etapa_no_indice(&indice(&[("jogo.exe", 1), (nome, 2)]), true), Some(nome));
+        }
+        assert_eq!(etapa_no_indice(&indice(&[("jogo.exe", 1), ("Language Changer.bat", 1), ("a.x5.txt", 1)]), true), None);
+        // Na DODI o setup não é saída: só o que é certo.
+        assert_eq!(etapa_no_indice(&indice(&[("som/a.x5", 1), ("work/a.bat", 1)]), false), None);
+        assert_eq!(etapa_no_indice(&indice(&[("inner.fgpack", 1)]), false), Some("inner.fgpack"));
+    }
+
+    /// O que o índice decide num repack de verdade, sem desempacotar nada: `VITRINE_DIRETO_SETUP`.
+    #[test]
+    #[ignore = "VITRINE_DIRETO_SETUP aponta para o setup de um repack"]
+    fn decisao_num_repack_de_verdade() {
+        let setup = PathBuf::from(std::env::var("VITRINE_DIRETO_SETUP").unwrap());
+        let comeco = std::time::Instant::now();
+        let etapa = pede_o_setup(&setup);
+        println!("só o setup termina: {etapa:?}, em {:?}", comeco.elapsed());
+        let indices: Vec<_> = arquivos_diretos(&setup).iter().map(|a| crate::freearc::ler(a)).collect();
+        println!("faixas: {}", faixas(&indices, u64::MAX, u64::MAX, true));
+        assert!(indices.iter().all(Option::is_some), "todo índice abriu");
+    }
+
+    #[test]
+    fn partes_lado_a_lado_so_na_certeza() {
+        let (a, b) = (Some(indice(&[("a.pak", 10 << 30)])), Some(indice(&[("b.pak", 5 << 30)])));
+        let (disco, memoria) = (100 << 30, 20 << 30);
+        assert_eq!(faixas(&[a.clone(), b.clone()], disco, memoria, true), 2, "nunca mais faixas que partes");
+        let muitas: Vec<_> = (0..5).map(|n| Some(indice(&[(format!("{n}.pak").as_str(), 1)]))).collect();
+        assert_eq!(faixas(&muitas, disco, memoria, true), FAIXAS);
+        assert_eq!(faixas(&[a.clone()], disco, memoria, true), 1, "uma parte só");
+        assert_eq!(faixas(&[a.clone(), None], disco, memoria, true), 1, "índice que não abriu");
+        assert_eq!(faixas(&[a.clone(), b.clone()], disco, memoria, false), 1, "outra instalação andando");
+        assert_eq!(faixas(&[a.clone(), b.clone()], disco, 4 << 30, true), 1, "pouca memória");
+        assert_eq!(faixas(&[a.clone(), b.clone()], 16 << 30, memoria, true), 1, "disco apertado");
+        let mesmo = Some(indice(&[("A.PAK", 1)]));
+        assert_eq!(faixas(&[a, b, mesmo], disco, memoria, true), 1, "o mesmo arquivo em duas partes: a ordem importa");
+    }
+
+    #[test]
+    fn cada_faixa_com_o_seu_ini() {
+        let pasta = pasta_de_teste("faixas");
+        std::fs::create_dir_all(pasta.join("tmp")).unwrap();
+        std::fs::write(pasta.join("tmp/CLS.ini"), "TempPath={app}").unwrap();
+        std::fs::write(pasta.join("tmp/unarc.dll"), b"MZ").unwrap();
+        repetir_ferramentas(&pasta.join("tmp"), &pasta.join("tmp2")).unwrap();
+        expandir_constantes(&pasta.join("tmp2"), Path::new(r"C:\T\w2"));
+        expandir_constantes(&pasta.join("tmp"), Path::new(r"C:\T\w"));
+        let ler = |p: &str| std::fs::read_to_string(pasta.join(p)).unwrap();
+        assert_eq!((ler("tmp/CLS.ini"), ler("tmp2/CLS.ini")), (r"TempPath=C:\T\w".into(), r"TempPath=C:\T\w2".into()));
+        assert_eq!(ler("tmp2/unarc.dll"), "MZ");
         let _ = std::fs::remove_dir_all(&pasta);
     }
 

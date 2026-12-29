@@ -152,6 +152,33 @@ Do jeito antigo (repack inteiro até o fim) o mesmo disco precisaria de ~1,1 GB 
 O que fica fora da conta: o `srep` de alguns repacks grava temporários na pasta da
 Vitrine em `%TEMP%`. No Hollow Knight não apareceu; num jogo grande, pode.
 
+### FitGirl e DODI: partes lado a lado, e a última etapa vista antes
+
+Cada `fg-NN.bin` é um arquivo FreeArc completo, e o `unarc.dll` abre um de cada vez. O
+`unarc_host.exe` abre até **três partes ao mesmo tempo**, cada uma numa cópia dele mesmo (um
+aviso do UAC só), com a sua pasta de ferramentas e de trabalho. Volta a ser uma por vez se o
+índice de alguma parte não abre, se duas partes escrevem o mesmo arquivo, se falta disco para
+o jogo com o repack inteiro ao lado, com menos de 8 GB de memória livre ou com outra
+instalação direta andando. Antes de cada parte a mais, confere 6 GB de memória livre.
+
+Medido em 29/12/2026 com o AI: The Somnium Files da FitGirl (cinco partes, 6,2 GB → 16,3 GB),
+num Ryzen 7 9800X3D com NVMe:
+
+| | Tempo |
+|---|---|
+| Uma parte por vez (soma das cinco) | 148,8 s |
+| Até três lado a lado (três rodadas) | 76,4 s a 79,4 s |
+
+Os 4.332 arquivos saem idênticos (SHA-256). O que sobra é o algoritmo do repack: o áudio
+(`mpzz`) leva 70 s num núcleo só, e nada aqui muda isso.
+
+**A última etapa que só o setup faz** (`.fgpack`, e na FitGirl `.x5` e o `.bat` da pasta
+`work`) é vista no índice das partes, em milissegundos (`src/freearc.rs`). Antes, o caminho
+direto desempacotava o repack inteiro, descobria a sobra e começava tudo de novo pelo setup.
+
+**Com um jogo à vista**, os descompactadores ficam na prioridade mais baixa do Windows e uma
+parte começa por vez; sem jogo, voltam ao normal na hora.
+
 ### Apagar o repack no fim
 
 Só se o jogo foi achado, e com as travas de `recusa_apagar`: nunca se o destino for
