@@ -10638,8 +10638,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     let linha = ui.downloads.iter().find(|l| l.id == id);
                     let comando = match linha.map(|l| l.rotulo.as_str()) {
                         // O torrent andando também diz "buscando" e "conferindo": é pausar.
-                        Some("BAIXANDO") | Some("PREPARANDO NO REAL-DEBRID") | Some("NA FILA")
-                        | Some("BUSCANDO O TORRENT") | Some("CONFERINDO") => download::Command::Pausar(id),
+                        Some(r) if download::da_para_pausar(r) => download::Command::Pausar(id),
                         Some("PRONTA") | Some("INSTALADO") => download::Command::Esquecer(id),
                         Some("ENTREGUE AO SISTEMA") => download::Command::Esquecer(id),
                         // Sem caminho para baixar aqui: o A entrega ao navegador ou ao programa de torrent.

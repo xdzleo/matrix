@@ -134,12 +134,19 @@ impl Erro {
     pub fn frase(&self) -> String {
         match self {
             Erro::Rede(_) => "não consegui falar com o Real-Debrid".into(),
+            // O número diz o que houve; a frase deles é em inglês e fala com programador.
+            Erro::Recusado { code: 18 | 23 | 36, .. } => "o limite de tráfego do Real-Debrid acabou por hoje".into(),
+            Erro::Recusado { code: 17 | 19, .. } => "o site do arquivo está fora do ar para o Real-Debrid".into(),
+            Erro::Recusado { code: 22, .. } => "o Real-Debrid não aceita esta internet (VPN ligada?)".into(),
+            Erro::Recusado { code: 24, .. } => "o link foi removido do site do arquivo".into(),
+            Erro::Recusado { code: 28 | 35, .. } => "o Real-Debrid não aceita este arquivo".into(),
+            Erro::Recusado { http, code, .. } if *http >= 500 || matches!(code, -1 | 6 | 25) => "o Real-Debrid está fora do ar".into(),
             Erro::Recusado { msg, .. } if !msg.is_empty() => {
                 format!("o Real-Debrid recusou: {msg}")
             }
             Erro::Recusado { http, .. } => format!("o Real-Debrid recusou ({http})"),
             Erro::SemToken => "sua conta do Real-Debrid precisa entrar de novo".into(),
-            Erro::NaoPremium => "esta conta do Real-Debrid não é premium".into(),
+            Erro::NaoPremium => "a assinatura do Real-Debrid venceu, ou esta conta não é premium".into(),
             Erro::Bloqueada => "sua conta do Real-Debrid está trancada".into(),
             Erro::Devagar => "muitos pedidos ao Real-Debrid; esperando".into(),
             Erro::Cheia => "sua conta do Real-Debrid está cheia".into(),
@@ -287,6 +294,8 @@ pub struct Info {
     pub progress: u8,
     pub status: Status,
     pub seeders: u32,
+    /// Bytes por segundo DO LADO DELES. Só vem baixando, empacotando ou guardando.
+    pub velocidade: u64,
     pub arquivos: Vec<FileRow>,
     pub links: Vec<String>,
 }
@@ -301,6 +310,7 @@ impl Default for Info {
             progress: 0,
             status: Status::Desconhecido,
             seeders: 0,
+            velocidade: 0,
             arquivos: Vec::new(),
             links: Vec::new(),
         }
@@ -315,6 +325,9 @@ pub struct Unrestricted {
     /// "without any uptime guarantee" e dá acesso à conta paga.
     pub download: String,
     pub validador: String,
+    /// Quantas conexões ao mesmo tempo eles aceitam neste arquivo ("Max Chunks allowed").
+    /// Zero: não disseram.
+    pub conexoes: u32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -422,9 +435,11 @@ fn info_de_valor(valor: &serde_json::Value) -> Info {
             // do `selectFiles`. Antes disso, o total é o `original_bytes`.
             numero("original_bytes")
         },
-        progress: numero("progress").min(100) as u8,
+        // A documentação diz inteiro; um "45.5" lido como inteiro virava 0%.
+        progress: valor.get("progress").and_then(serde_json::Value::as_f64).unwrap_or(0.0).clamp(0.0, 100.0) as u8,
         status: Status::de_texto(&texto("status")),
         seeders: numero("seeders") as u32,
+        velocidade: numero("speed"),
         arquivos,
         links,
     }
@@ -453,6 +468,7 @@ pub fn parse_unrestrict(body: &[u8]) -> Result<Unrestricted, &'static str> {
             .unwrap_or(0),
         download,
         validador: String::new(),
+        conexoes: valor.get("chunks").and_then(serde_json::Value::as_u64).unwrap_or(0).min(1000) as u32,
     })
 }
 
@@ -626,25 +642,32 @@ impl Client {
         self.cru_body(metodo,url,forma,None).await
     }
     async fn cru_body(&self,metodo:reqwest::Method,url:String,forma:Option<Vec<(&str,String)>>,body:Option<Vec<u8>>)->Result<(u16,Vec<u8>),Erro>{
-        let _serial = self.serial.lock().await;
-        if !self.tem_token() {
-            return Err(Erro::SemToken);
-        }
-        if self.calado() {
+        if !self.tem_token() || self.calado() {
             return Err(Erro::SemToken);
         }
 
-        // O portão é conferido de novo depois de dormir porque outra tarefa
-        // pode ter passado enquanto a gente dormia — a espera é do relógio, a
-        // exclusão é do `marcar`.
-        loop {
-            let falta = self.gate.falta();
-            if falta.is_zero() {
-                break;
+        /* A FILA É PARA SAIR, E NÃO PARA VOLTAR. O limite deles é de pedidos por minuto, e quem
+         * o respeita é o espaço entre duas saídas. Segurando a trava até a resposta chegar,
+         * cada pedido esperava a viagem inteira do anterior: com três jogos na fila, o
+         * terceiro só era mandado depois de uns dez pedidos em fila indiana. */
+        {
+            let _serial = self.serial.lock().await;
+            // O portão é conferido de novo depois de dormir porque outra tarefa
+            // pode ter passado enquanto a gente dormia — a espera é do relógio, a
+            // exclusão é do `marcar`.
+            loop {
+                let falta = self.gate.falta();
+                if falta.is_zero() {
+                    break;
+                }
+                tokio::time::sleep(falta).await;
             }
-            tokio::time::sleep(falta).await;
+            // Um 401 pode ter chegado enquanto este esperava a vez.
+            if self.calado() {
+                return Err(Erro::SemToken);
+            }
+            self.gate.marcar();
         }
-        self.gate.marcar();
 
         let mut pedido = self
             .http
@@ -735,6 +758,10 @@ impl Client {
             // fazia a tarefa falhar para sempre sem nunca tentar um torrent novo.
             if let Some(achado) = lista.iter().find(|info| info.hash == alvo && !info.status.terminal_ruim()) {
                 return Ok(Some(achado.id.clone()));
+            }
+            // Página pela metade é a última: não gasta um pedido para ouvir "nada".
+            if lista.len() < 100 {
+                return Ok(None);
             }
         }
         Ok(None)

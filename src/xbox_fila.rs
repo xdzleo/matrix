@@ -77,7 +77,7 @@ impl Fila {
     pub(super) fn marca(&self) -> u64 { mistura(&[self.zona as u64, self.coluna as u64]) }
 }
 
-fn pausavel(l: &DownloadRow) -> bool { matches!(l.rotulo.as_str(), "BAIXANDO" | "NA FILA" | "PREPARANDO NO REAL-DEBRID" | "BUSCANDO O TORRENT" | "CONFERINDO") }
+fn pausavel(l: &DownloadRow) -> bool { crate::download::da_para_pausar(&l.rotulo) }
 
 fn botoes(ui: &UiState) -> Vec<Botao> {
     if ui.downloads.is_empty() {

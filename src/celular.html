@@ -530,7 +530,7 @@ $("busca").addEventListener("keydown", (ev) => { if (ev.key === "Enter") ev.targ
 // O que o botão principal faz em cada estado da fila (os rótulos são os do Matrix).
 const daFila = (r) => ({ PAUSADA: "Retomar", PRONTA: "Tirar da lista", INSTALADO: "Tirar da lista", "ENTREGUE AO SISTEMA": "Tirar da lista", DESCOMPACTANDO: "", INSTALANDO: "",
   BAIXANDO: "Pausar", "NA FILA": "Pausar", CONFERINDO: "Pausar", "BUSCANDO O TORRENT": "Pausar", "PREPARANDO NO REAL-DEBRID": "Pausar" }[r] ?? "Tentar de novo");
-const minusculo = (r) => r === "PREPARANDO NO REAL-DEBRID" ? "Preparando no Real-Debrid" : r[0] + r.slice(1).toLowerCase();
+const minusculo = (r) => (r[0] + r.slice(1).toLowerCase()).replace("real-debrid", "Real-Debrid");
 let tFila;
 async function downloads() {
   clearTimeout(tFila);
@@ -540,7 +540,7 @@ async function downloads() {
   if (L.aba !== "downloads") return;
   pinta($("fila"), !l.length ? `<div class="vazio"><h2>Nada baixando</h2><p>${r.guardada ? "A fila anda com o Matrix aberto." : "Escolha um jogo no Catálogo para baixar."}</p>${r.guardada ? `<button class="bt luz" data-a="ligar">${ic("energia")}Ligar o Matrix</button>` : ""}</div>`
     : l.map((d) => `<div style="padding:16px 0;border-bottom:1px solid var(--fio)"><b style="display:block">${esc(d.titulo)}</b>
-      <span class="cinza num" style="font-size:14px">${esc([minusculo(d.rotulo || "Baixando"), d.percentual, d.tamanho, d.velocidade, d.falta].filter(Boolean).join(" · "))}</span>${d.motivo ? `<span style="display:block;font-size:14px;color:var(--${d.cor === 2 ? "ruim" : "cinza"})">${esc(d.motivo)}</span>` : ""}
+      <span class="cinza num" style="font-size:14px">${esc([minusculo(d.rotulo || "Baixando"), d.percentual, d.tamanho, d.velocidade, d.falta, d.caminho].filter(Boolean).join(" · "))}</span>${d.motivo ? `<span style="display:block;font-size:14px;color:var(--${d.cor === 2 ? "ruim" : "cinza"})">${esc(d.motivo)}</span>` : ""}
       <div class="fio"><i style="width:${(d.fracao * 100).toFixed(1)}%;background:var(--${["luz", "luz", "ruim"][d.cor] || "cinza"})"></i></div>
       <div class="fila igual" style="margin-top:14px">${daFila(d.rotulo) ? `<button class="bt" data-a="dl" data-v="${esc(d.id)}">${daFila(d.rotulo)}</button>` : ""}${d.cor === 1 ? "" : `<button class="bt" data-a="dl-cancelar" data-v="${esc(d.id)}" data-t="${esc(d.titulo)}">Cancelar</button>`}</div></div>`).join(""));
   if (!document.hidden) tFila = setTimeout(downloads, 2000);
