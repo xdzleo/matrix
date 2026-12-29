@@ -165,7 +165,7 @@ fechado**: ligue-o já entrando num jogo, troque de tela, mexa no som ou use o c
 As próximas versões chegam pelo próprio app, em **Configurações > Sistema > Atualizações**, e dá para voltar atrás.
 
 > [!IMPORTANT]
-> **Está na 3.1 ou antes?** Instale a 3.2 pelo Setup uma vez, por cima. O repositório mudou de nome, e as versões antigas
+> **Está na 3.1 ou antes?** Instale a 3.3 pelo Setup uma vez, por cima. O repositório mudou de nome, e as versões antigas
 > não acham as novas sozinhas. Contas, jogos e ajustes continuam onde estavam.
 
 **💻 Precisa de:** Windows 10 (2004) ou 11 de 64 bits, processador com AVX2 e placa com DirectX 12. O DLSS 5 pede uma
@@ -191,7 +191,7 @@ Xbox, PlayStation e Switch Pro. Os ícones na tela acompanham o seu.
 
 ## 📖 Saiba mais
 
-🆕 [Novidades da 3.2.5](docs/RELEASE-3.2.5.md) · 🛟 [Recuperação](docs/RECUPERACAO.md) ·
+🆕 [Novidades da 3.3.0](docs/RELEASE-3.3.0.md) · 🛟 [Recuperação](docs/RECUPERACAO.md) ·
 📥 [Downloads e clássicos](docs/DOWNLOADS-CLASSICOS.md) · 📦 [Extração e repacks](docs/HATCHZIP-E-REPACKS.md) ·
 👥 [Duas telas](docs/DUAS-TELAS.md) · 🎨 [O visual](DESIGN.md) · 🔧 [Compilar e medir](docs/DESENVOLVIMENTO.md)
 
