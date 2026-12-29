@@ -239,7 +239,13 @@ pub fn atualizar(a: &Ajustes) -> Feito {
     if !instalada() {
         return Ok(());
     }
-    copiar_programas().and(copiar_ajustes(a)).and(copiar_pin())
+    copiar_programas().and(copiar_ajustes(a)).and(copiar_pin()).and(apertar(a))
+}
+/// Quem passou de "qualquer botão" para PIN ou senha passa também aqui. O contrário, não: afrouxar a porta do PC pede a senha,
+/// e isso é pôr a entrada de novo.
+fn apertar(a: &Ajustes) -> Feito {
+    let Some(d) = cofre::dono().filter(|d| d.livre && a.entrada != super::ajustes::Entrada::Livre) else { return Ok(()) };
+    super::ajustes::gravar_json(&cofre::arquivo_do_dono(), &Dono { livre: false, ..d }).map_err(|e| format!("A entrada do Windows continua sem pedir nada: {e}"))
 }
 
 #[cfg(test)]

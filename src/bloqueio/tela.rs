@@ -444,8 +444,9 @@ impl Tela {
     fn pronto(&mut self) -> Result<()> {
         let feito = match self.p.tarefa {
             Tarefa::Entrada => entrada::instalar(&std::mem::take(&mut self.provada), &self.a),
-            // Quem já tem a entrada do Windows entra lá com o PIN novo também.
-            _ => entrada::atualizar(&self.a),
+            // Quem já tem a entrada do Windows leva o PIN novo para lá em seguida, pelo Matrix: esta tela não é administradora, e
+            // tentar daqui dava erro com o PIN já trocado.
+            _ => Ok(()),
         };
         if let Err(e) = feito {
             self.criar = Some(if self.p.tarefa == Tarefa::Entrada { Criar::Atual } else { Criar::Novo });
@@ -487,6 +488,9 @@ impl Tela {
             Conferida::Pin(_) => "PIN errado".into(),
             Conferida::Windows(DoWindows::Errada) if self.p.login && self.cena.modo == Modo::Pin => {
                 (self.cena.modo, self.cena.trocar) = (Modo::Senha, DO_WINDOWS);
+                // No "qualquer botão" não há painel aberto, e o toque seguinte mandaria a mesma senha velha até o Windows
+                // bloquear a conta: daqui em diante é a senha escrita.
+                if self.entrada == Entrada::Livre { (self.entrada, self.estado, self.cena.pedindo) = (Entrada::Windows, Estado::Pedindo, true); }
                 "A senha do Windows mudou. Escreva a nova uma vez".into()
             }
             Conferida::Windows(_) if pulou => {
@@ -555,6 +559,8 @@ impl Tela {
                 self.limpar();
                 self.avisar("", false);
                 (self.cena.modo, self.cena.trocar) = if self.cena.modo == Modo::Pin { (Modo::Senha, if self.p.login { DO_WINDOWS } else { COM_PIN }) } else { (Modo::Pin, COM_SENHA) };
+                // O botão agora diz outra coisa: um segundo A no mesmo lugar abria o login do Windows sem querer.
+                if self.cena.foco.is_some() { self.cena.foco = Some(if self.cena.modo == Modo::Pin { Onde::Tecla(4) } else { Onde::Letra(24) }); }
             }
             Onde::Trocar => {}
             Onde::Musica(i) => drop(self.musica.send(i)),
@@ -898,7 +904,7 @@ unsafe fn laco(a: Ajustes, p: Pedido) -> Result<i32> {
             // O sinal de vida: calada, `native/entrada` fecha a tela. E a do Windows, que vai se
             // arrumando atrás, não pode passar para a frente.
             dizer("vivo");
-            sinal = ja + Duration::from_secs(1);
+            sinal = ja + Duration::from_millis(250);
             if let Some(j) = t.janelas.iter().find(|j| j.principal && t.fim.is_none() && GetForegroundWindow() != j.h) {
                 let _ = SetWindowPos(j.h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
                 let _ = SetForegroundWindow(j.h);

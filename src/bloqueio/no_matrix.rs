@@ -445,6 +445,15 @@ impl Servico {
                 if Ajustes::ler().ligado {
                     residente(true)
                 }
+                /* A TELA DE ENTRADA DESISTE DEPOIS DE TRÊS QUEDAS SEGUIDAS, e fica só a do Windows. O PC que perde a
+                 * energia com ela aberta também conta como queda, e três dessas a apagavam para sempre. Quem entrou e está
+                 * usando o PC há um minuto prova que nada ali prende ninguém: a conta recomeça. */
+                if no_login() && crate::elevacao::elevado() {
+                    std::thread::sleep(Duration::from_secs(60));
+                    if let Some(p) = std::env::var_os("ProgramData").map(|p| std::path::PathBuf::from(p).join("MatrixEntrada").join("quedas.txt")) {
+                        if std::fs::read_to_string(&p).is_ok_and(|t| t.trim() != "0") { let _ = std::fs::write(p, "0"); }
+                    }
+                }
             });
         }
     }
@@ -568,8 +577,10 @@ impl Servico {
             residente(d.a.ligado);
         }
         // A tela do login usa uma cópia dos ajustes, que só um administrador escreve.
-        if d.no_login && crate::elevacao::elevado() {
-            rodar_elevado("--atualizar-entrada");
+        if d.no_login {
+            let foi = crate::elevacao::elevado() && matches!(rodar_elevado("--atualizar-entrada"), Some(FEITO | 0));
+            // Um PIN trocado que não chega lá deixaria o antigo abrindo o PC, sem ninguém saber.
+            if !foi && matches!(faz, Faz::Pin | Faz::Entrada) { return Err("Mudou no Matrix, mas NÃO na entrada do Windows: lá ainda vale o de antes. Tire e ponha de novo a entrada do Windows.".into()); }
         }
         Ok(())
     }
