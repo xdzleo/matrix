@@ -61,6 +61,80 @@ pub fn nasci() -> u64 {
     }
 }
 
+/* O DISCO NO LOGIN. No primeiro minuto da sessão, o Agendador do Windows põe tudo o que ele abre (e o que
+ * esses programas abrem) na prioridade de disco mais baixa, seja qual for a da tarefa. Medido no rastro do
+ * Windows de dois logins: cada pedaço do executável esperava até 0,9 s, e o carregador do painel levou de 8
+ * a 10 s só nisso. O supervisor volta ao NORMAL (nunca acima) e o painel herda. No primeiro quadro o painel
+ * devolve: dali em diante são listas, capas e índices, dezenas de vezes mais leituras, e elas seguem dando a
+ * vez aos outros programas do login, como sempre. Processador e memória a tarefa não baixa. */
+const DISCO: u32 = 33; // ProcessIoPriority
+const MEMORIA: u32 = 39; // ProcessPagePriority: aqui só se anota
+const DISCO_NORMAL: u32 = 2;
+/// A prioridade de disco com que o supervisor nasceu, para o painel devolver.
+const DISCO_DE_ANTES: &str = "MATRIX_LOGIN_DISCO";
+
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtQueryInformationProcess(processo: HANDLE, classe: u32, info: *mut u32, tamanho: u32, volta: *mut u32) -> i32;
+    fn NtSetInformationProcess(processo: HANDLE, classe: u32, info: *const u32, tamanho: u32) -> i32;
+}
+
+fn prioridade(processo: HANDLE, classe: u32) -> Option<u32> {
+    let mut v = 0;
+    (unsafe { NtQueryInformationProcess(processo, classe, &mut v, 4, std::ptr::null_mut()) } >= 0).then_some(v)
+}
+
+fn por_disco(processo: HANDLE, v: u32) -> bool {
+    v <= DISCO_NORMAL && unsafe { NtSetInformationProcess(processo, DISCO, &v, 4) } >= 0
+}
+
+/// Volta ao normal quem nasceu abaixo dele, e diz em qual estava. `None`: já estava, ou o Windows não deixou
+/// (e o Matrix abre como sempre abriu).
+fn subir_disco(processo: HANDLE) -> Option<u32> {
+    let antes = prioridade(processo, DISCO).filter(|v| *v < DISCO_NORMAL)?;
+    por_disco(processo, DISCO_NORMAL).then_some(antes)
+}
+
+/// Cede o disco até `ate`, e então volta ao normal, que é o que o Windows também faz depois do login.
+fn ceder_disco(processo: HANDLE, antes: u32, ate: std::time::Duration) {
+    if antes < DISCO_NORMAL && por_disco(processo, antes) {
+        std::thread::sleep(ate);
+        por_disco(processo, DISCO_NORMAL);
+    }
+}
+
+/// O supervisor, antes de ler qualquer coisa: o que os outros passos do login contam dele.
+pub struct Disco {
+    antes: Option<u32>,
+    nasceu: String,
+}
+
+impl Disco {
+    pub fn no_normal() -> Self {
+        let eu = unsafe { GetCurrentProcess() };
+        let diz = |c| prioridade(eu, c).map_or("?".into(), |v| v.to_string());
+        let (disco, memoria) = (diz(DISCO), diz(MEMORIA));
+        let antes = subir_disco(eu);
+        Self { antes, nasceu: format!("prioridade de disco: nasceu em {disco}, ficou em {} (normal é 2), memória em {memoria}", diz(DISCO)) }
+    }
+    /// Aberto escondido, ninguém está esperando a tela: ele segue dando a vez.
+    pub fn devolver(&mut self) {
+        if let Some(v) = self.antes.take() {
+            por_disco(unsafe { GetCurrentProcess() }, v);
+        }
+    }
+    /// Para o relatório do login.
+    pub fn nasceu(&self) -> &str {
+        &self.nasceu
+    }
+    /// Para o painel que vai nascer.
+    pub fn contar(&self, comando: &mut std::process::Command) {
+        if let Some(v) = self.antes {
+            comando.env(DISCO_DE_ANTES, v.to_string());
+        }
+    }
+}
+
 /// Quando a pessoa entrou nesta sessão.
 fn entrada() -> Option<u64> {
     unsafe {
@@ -251,6 +325,10 @@ pub fn primeiro_quadro(pasta: std::path::PathBuf, abertura: String) {
     unsafe {
         let _ = SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
     }
+    if let Some(antes) = std::env::var(DISCO_DE_ANTES).ok().and_then(|v| v.parse().ok()) {
+        let falta = std::time::Duration::from_secs(OUTROS_ABRINDO_S).saturating_sub(QUANDO.get().map(|q| q.elapsed()).unwrap_or_default());
+        std::thread::spawn(move || ceder_disco(unsafe { GetCurrentProcess() }, antes, falta));
+    }
     std::thread::spawn(move || {
         let Some(entrada) = entrada() else { return };
         let mut passos = ler(&std::env::var(PASSOS).unwrap_or_default());
@@ -300,6 +378,61 @@ mod tests {
         for c in ["Chrome_WidgetWin_1", "vitrine", "#32770", ""] {
             assert!(!do_explorer(c), "{c}");
         }
+    }
+
+    /// Um processo parado, só para mexer na prioridade dele: a da bateria não muda.
+    struct Parado(std::process::Child);
+    impl Parado {
+        fn novo() -> Self {
+            use std::os::windows::process::CommandExt;
+            Self(std::process::Command::new("cmd.exe").args(["/c", "set /p x="]).creation_flags(0x0800_0000)
+                .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn().unwrap())
+        }
+        fn h(&self) -> HANDLE {
+            use std::os::windows::io::AsRawHandle;
+            HANDLE(self.0.as_raw_handle())
+        }
+    }
+    impl Drop for Parado {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn o_disco_volta_ao_normal_e_nunca_passa_dele() {
+        let p = Parado::novo();
+        for baixa in [0, 1] {
+            assert!(por_disco(p.h(), baixa));
+            assert_eq!(subir_disco(p.h()), Some(baixa));
+            assert_eq!(prioridade(p.h(), DISCO), Some(DISCO_NORMAL));
+        }
+        // Já no normal: nada a fazer, e nada a devolver.
+        assert_eq!(subir_disco(p.h()), None);
+        assert!(!por_disco(p.h(), 3), "acima do normal, não");
+        assert_eq!(prioridade(p.h(), DISCO), Some(DISCO_NORMAL));
+    }
+
+    #[test]
+    fn o_disco_cede_e_volta_sozinho() {
+        let p = Parado::novo();
+        let h = p.h().0 as usize;
+        let t = std::thread::spawn(move || ceder_disco(HANDLE(h as _), 0, std::time::Duration::from_millis(400)));
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert_eq!(prioridade(p.h(), DISCO), Some(0));
+        t.join().unwrap();
+        assert_eq!(prioridade(p.h(), DISCO), Some(DISCO_NORMAL));
+        // Um valor sem sentido no ambiente não mexe em nada.
+        ceder_disco(p.h(), 7, std::time::Duration::ZERO);
+        assert_eq!(prioridade(p.h(), DISCO), Some(DISCO_NORMAL));
+    }
+
+    #[test]
+    fn sem_poder_mexer_no_disco_a_abertura_segue() {
+        let ninguem = HANDLE(0x7ffc as _);
+        assert_eq!(subir_disco(ninguem), None);
+        ceder_disco(ninguem, 0, std::time::Duration::from_secs(3600)); // não dorme: não conseguiu ceder
     }
 
     #[test]
