@@ -1253,7 +1253,7 @@ fn avaliar(hwnd: HWND, pid: u32, onde: &mut Onde, emuladores: &mut Vec<crate::em
                     let mut p = p; p.was_game = true;
                     eprintln!("sessão: jogo adotado {} no emulador {}", j.nome, exe.display());
                     return Some((Session { game: Game { target: j.alvo, name: j.nome, emulador: Some(exe), ..Default::default() }, root: None, processes: vec![p],
-                        last_alive: Instant::now(), opened: Instant::now(), waiting: Instant::now(), started: true, counted: Instant::now(), nao_guarda: false }, true));
+                        last_alive: Instant::now(), opened: Instant::now(), waiting: Instant::now(), started: true, counted: Instant::now(), nao_guarda: None }, true));
                 }
                 Resposta::Nenhum => {}
             }
@@ -1281,7 +1281,7 @@ fn avaliar(hwnd: HWND, pid: u32, onde: &mut Onde, emuladores: &mut Vec<crate::em
         };
         let mut p = p; p.was_game = true;
         Some((Session { game, root, processes: vec![p], last_alive: Instant::now(), opened: Instant::now(),
-            waiting: Instant::now(), started: true, counted: Instant::now(), nao_guarda: false }, numa_pasta_de_jogos))
+            waiting: Instant::now(), started: true, counted: Instant::now(), nao_guarda: None }, numa_pasta_de_jogos))
     }
 }
 
@@ -1828,7 +1828,7 @@ mod tests {
         let mut child = std::process::Command::new(dir.join("BmLauncher.exe")).current_dir(&dir).spawn().expect("BmLauncher");
         let process = Process::open(child.id()).expect("abrir o processo");
         let session = Session { game: Game { name: "Batman".into(), steam_id: 35140, ..Default::default() }, root: Some(dir.parent().unwrap().to_path_buf()),
-            processes: vec![process], last_alive: Instant::now(), opened: Instant::now(), waiting: Instant::now(), started: false, counted: Instant::now(), nao_guarda: false };
+            processes: vec![process], last_alive: Instant::now(), opened: Instant::now(), waiting: Instant::now(), started: false, counted: Instant::now(), nao_guarda: None };
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut found = None;
         while found.is_none() && Instant::now() < deadline { found = session.launcher(); std::thread::sleep(Duration::from_millis(200)); }

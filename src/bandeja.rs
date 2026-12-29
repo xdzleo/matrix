@@ -243,6 +243,8 @@ unsafe fn rodar() {
     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     match montar() {
         Ok(h) => {
+            // Antes de se dizer pronta: quem a achasse sem os botões do Explorer não acharia os dele.
+            procurar(h);
             JANELA.store(h.0 as usize, Ordering::Release);
             subir(h);
             // As duas ordens de desligar podem ter vindo antes de haver janela.

@@ -63,6 +63,8 @@ const RESERVA: u64 = 16 << 30;
 
 /// Só foi provado nas placas NVIDIA: sem uma no PC, a peça nem entra nos jogos.
 fn placa_serve() -> bool {
+    // Na prova da sessão, para ela passar pelo jeito leve.
+    if cfg!(test) && std::env::var_os("MATRIX_RETOMAR_LEVE").is_some() { return false; }
     use windows::Win32::Graphics::Dxgi::*;
     static SERVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *SERVE.get_or_init(|| std::env::var_os("MATRIX_RETOMAR_TESTE").is_some() || unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.is_ok_and(|f|
@@ -553,7 +555,12 @@ impl Pecas {
         let raiz = raiz.map_or_else(|| crate::tela_cheia::raiz_do_exe(exe), Path::to_path_buf);
         let filho = condutor().zip(peca()).and_then(|(c, peca)| Command::new(c).args(["entrar", &alvo.pid.to_string(), &alvo.born.to_string(), &alvo.exe]).arg(raiz).arg(peca)
             .creation_flags(0x0800_0000).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().ok());
-        if filho.is_none() { self.recusados.push(quem); return; }
+        if filho.is_none() {
+            anotar("sem as peças do quick resume na instalação: só o jeito leve");
+            self.porque = Some("As peças do quick resume não estão na instalação do Matrix.");
+            self.recusados.push(quem);
+            return;
+        }
         let processo = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, alvo.pid).ok() };
         self.v.push(Entrada { pid: alvo.pid, nasceu: alvo.born, exe: alvo.exe.clone(), filho, quando: Instant::now(), pronta: false, processo });
     }
@@ -586,7 +593,7 @@ mod tests {
     fn a_lista_acha_o_jogo_e_avisa_ao_desligar() {
         let g = |alvo: &str, nome: &str, pid| Guardado {
             jogo: Active { target: alvo.into(), name: nome.into(), steam_id: 0, xbox_id: None, processes: vec![crate::session_store::Identity { pid, created: 1, exe: alvo.into() }], checkpoint: 0 },
-            pid, nasceu: 1, mb: 0, quando: 0,
+            pid, nasceu: 1, mb: 0, quando: 0, leve: None,
         };
         assert!(!guardado("C:\\A\\a.exe") && aviso_ao_desligar().is_none());
         com_lista(|l| l.push(g("C:\\A\\a.exe", "Alfa", 11)));
@@ -606,7 +613,7 @@ mod tests {
         assert_eq!((v.linhas.len(), t(&v, 0).chave.as_str(), t(&v, 0).no_x), (4, O_ABERTO, ""));
         assert_eq!((v.linhas[1].valor.as_str(), t(&v, 1).no_a, t(&v, 1).no_x), ("há 12 min", "Voltar ao jogo", "Fechar o jogo"));
         assert!(t(&v, 1).explica.contains("19 GB") && !t(&v, 3).explica.contains("GB de"));
-        let g = Guardado { jogo: Active { target: "a".into(), name: "A".into(), steam_id: 0, xbox_id: None, processes: Vec::new(), checkpoint: 0 }, pid: 0, nasceu: 0, mb: 0, quando: 0 };
+        let g = Guardado { jogo: Active { target: "a".into(), name: "A".into(), steam_id: 0, xbox_id: None, processes: Vec::new(), checkpoint: 0 }, pid: 0, nasceu: 0, mb: 0, quando: 0, leve: None };
         let v = montar(&[g], None, Some(0), "recado");
         assert_eq!((v.linhas[0].valor.as_str(), t(&v, 0).no_a, v.aviso.as_str()), ("Fechar?", "Fechar o jogo", "recado"));
         let v = montar(&[], None, None, "");
