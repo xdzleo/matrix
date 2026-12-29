@@ -11,8 +11,10 @@
 //! * A STEAM vem da lista guardada na última vez, que é a mesma em quase toda abertura. A de
 //!   verdade chega depois, pelo laço, e só mexe na grade se algo mudou.
 //!
-//! Sem lista guardada (a primeira vez), a abertura espera a de verdade: a grade nunca nasce
-//! errada nem vazia. As capturas e os testes também esperam, para não dependerem da sorte.
+//! Sem lista guardada (a primeira vez), a abertura espera a de verdade por até um segundo, que
+//! sobra para os discos daqui: a grade nasce certa. Uma biblioteca em outro PC desligado prende a
+//! leitura por 21 s; aí os jogos da Steam entram quando ela terminar. As capturas e os testes
+//! esperam sempre, para não dependerem da sorte.
 
 use crate::installed::{self, Game};
 use crate::library::{Library, Source};
@@ -28,6 +30,9 @@ pub struct Steam {
     /// O `steamapps\common` de cada biblioteca (ver `game_roots`, em `main`).
     pub raizes: Vec<PathBuf>,
 }
+
+/// Quanto a primeira abertura espera pelos jogos da Steam.
+const PRIMEIRA_VEZ: std::time::Duration = std::time::Duration::from_secs(1);
 
 pub struct Varredura {
     daqui: std::thread::JoinHandle<Vec<Datado>>,
@@ -70,6 +75,12 @@ impl Varredura {
         if !esperar {
             if let Some(usada) = guardada(&self.raiz) {
                 return (usada.clone(), daqui, Some(Pendente { steam: self.steam, usada }));
+            }
+            match self.steam.recv_timeout(PRIMEIRA_VEZ) {
+                Ok(s) => return (s, daqui, None),
+                Err(mpsc::RecvTimeoutError::Timeout) => return (Steam::default(), daqui, Some(Pendente { steam: self.steam, usada: Steam::default() })),
+                // Sem a thread: lida aqui mesmo, abaixo.
+                Err(mpsc::RecvTimeoutError::Disconnected) => {}
             }
         }
         // Sem a thread (o Windows não deu uma), a leitura acontece aqui mesmo.
@@ -224,6 +235,23 @@ mod tests {
         let (s, daqui, pendente) = v.para_a_abertura(false);
         envia.join().unwrap();
         assert_eq!((s, daqui.len(), pendente.is_none()), (steam(&[10]), 1, true));
+        // Sem lista e com uma biblioteca que não responde: abre sem os da Steam, e eles entram depois.
+        let (tx, v) = varredura(&dir, vec![jogo(1, 1)]);
+        let t = std::time::Instant::now();
+        let (s, daqui, pendente) = v.para_a_abertura(false);
+        assert!(t.elapsed() < PRIMEIRA_VEZ * 3, "esperou a rede: {:?}", t.elapsed());
+        assert_eq!((s, daqui.len()), (Steam::default(), 1));
+        let pendente = pendente.unwrap();
+        assert!(pendente.chegou().is_none());
+        tx.send(steam(&[10, 20])).unwrap();
+        let nova = pendente.chegou().unwrap().unwrap();
+        assert_eq!(alvos(&acertar(&Library::default(), &pendente.usada, &nova)), alvos(&na_biblioteca(&steam(&[10, 20]))));
+        // As capturas e os testes esperam a de verdade, demore o que for.
+        let (tx, v) = varredura(&dir, vec![]);
+        let envia = std::thread::spawn(move || { std::thread::sleep(PRIMEIRA_VEZ + std::time::Duration::from_millis(200)); tx.send(steam(&[10])).unwrap(); });
+        let (s, _, pendente) = v.para_a_abertura(true);
+        envia.join().unwrap();
+        assert_eq!((s, pendente.is_none()), (steam(&[10]), true));
         // Com lista guardada e a Steam que não responde: a guardada, na hora.
         gravar(&dir, &steam(&[10, 20]));
         let (tx, v) = varredura(&dir, vec![]);
