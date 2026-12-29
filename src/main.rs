@@ -576,6 +576,12 @@ unsafe fn presentable_popup(window: HWND, game: Option<&bridge_model::Target>, i
 /// A janela de um console: o de sempre e o Terminal do Windows.
 fn console_preto(classe: &str) -> bool { matches!(classe, "ConsoleWindowClass" | "CASCADIA_HOSTING_WINDOW_CLASS" | "PseudoConsoleWindow") }
 
+/// Escondido, o Matrix não pode continuar com a frente: o Windows nem sempre a passa adiante sozinho, e
+/// as teclas iam para uma janela que ninguém vê.
+fn largar_a_frente(hwnd: HWND) {
+    unsafe { if GetForegroundWindow() == hwnd { let _ = SetForegroundWindow(GetShellWindow()); } }
+}
+
 /// Os controles mandados para outra tela deixam de comandar a Vitrine. Chamado ao abrir,
 /// ao trocar a escolha e quando os monitores ou os aparelhos mudam.
 fn aplicar_aparelhos(ui: &layout::UiState) {
@@ -9421,7 +9427,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     resume_auto=false;resume_de_novo=None;DASHBOARD_REQUESTED.with(|v|v.set(false));FOCUS_RETURN.with(|v|v.set(None));
                     mouse_controle::LIVRE.store(true,std::sync::atomic::Ordering::Release);
                     let _=SetWindowPos(hwnd,HWND_NOTOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
-                    let _=ShowWindow(hwnd,SW_HIDE);
+                    let _=ShowWindow(hwnd,SW_HIDE); largar_a_frente(hwnd);
                     ESCONDIDA.with(|v|v.set(true));VISIVEL.with(|v|v.set(false));
                 }
                 Action::Capa(lado)=>console_layout::passar_capa(&mut ui,&lib,&order,lado),
@@ -9506,7 +9512,7 @@ unsafe fn run() -> windows::core::Result<()> {
                             jogo_sem_foco::menu(false);
                             // Um pedido de foco ainda vivo mostraria a janela de novo logo depois.
                             DASHBOARD_REQUESTED.with(|v|v.set(false));FOCUS_RETURN.with(|v|v.set(None));
-                            let _=ShowWindow(hwnd,SW_HIDE);
+                            let _=ShowWindow(hwnd,SW_HIDE); largar_a_frente(hwnd);
                             ESCONDIDA.with(|v|v.set(true));VISIVEL.with(|v|v.set(false));
                             mouse_controle::LIVRE.store(true,std::sync::atomic::Ordering::Release);
                         }
@@ -10168,7 +10174,7 @@ unsafe fn run() -> windows::core::Result<()> {
                             DASHBOARD_REQUESTED.with(|v| v.set(false)); FOCUS_RETURN.with(|v| v.set(None));
                             mouse_controle::LIVRE.store(true, std::sync::atomic::Ordering::Release);
                             let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                            let _ = ShowWindow(hwnd, SW_HIDE);
+                            let _ = ShowWindow(hwnd, SW_HIDE); largar_a_frente(hwnd);
                             ESCONDIDA.with(|v| v.set(true)); VISIVEL.with(|v| v.set(false));
                         }
                         Janela::Reiniciar => { restart_requested = true; running = false; }

@@ -1484,7 +1484,9 @@ unsafe fn reservar(b: &mut Barra, t: &crate::encaixe::Tela, faixa: RECT, do_wind
 }
 
 unsafe fn cobre_a_tela(janela: HWND, tela: RECT) -> bool {
-    if janela.0.is_null() || crate::monitors::is_shell(janela) {
+    // Escondida não cobre nada: o Matrix, ao ir para a área de trabalho, às vezes continua sendo a janela
+    // da frente, e a barra não aparecia por causa dele.
+    if janela.0.is_null() || !IsWindowVisible(janela).as_bool() || crate::monitors::is_shell(janela) {
         return false;
     }
     // Um enfeite do tamanho da tela (o clique passa, ou nunca toma a frente) não é tela cheia.
@@ -2480,6 +2482,18 @@ mod tests {
     }
     fn fixo(lnk: &str, exe: &str, nome: &str) -> Fixado {
         Fixado { atalho: lnk.into(), exe: exe.into(), nome: nome.into(), aumid: String::new() }
+    }
+
+    /// Uma janela do tamanho da tela, mas escondida, não tira a barra da área de trabalho.
+    #[test]
+    fn janela_escondida_nao_cobre_a_tela() {
+        unsafe {
+            let t = crate::encaixe::telas()[0].tudo;
+            let h = CreateWindowExW(WINDOW_EX_STYLE(0), windows::core::w!("STATIC"), windows::core::w!(""), WS_POPUP, t.left, t.top, t.right - t.left, t.bottom - t.top, None, None, None, None).unwrap();
+            let cobre = cobre_a_tela(h, t);
+            let _ = DestroyWindow(h);
+            assert!(!cobre);
+        }
     }
 
     #[test]
