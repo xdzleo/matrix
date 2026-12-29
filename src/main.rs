@@ -451,6 +451,8 @@ thread_local! {
     static ATALHO_DO_JOGO:std::cell::Cell<Option<(usize,u64)>>=const{std::cell::Cell::new(None)};
 }
 thread_local! {static FOCUS_RETURN:std::cell::Cell<Option<(Instant,usize)>>=const{std::cell::Cell::new(None)};}
+// Os dois últimos B, em qualquer tela: (o de antes, o de agora).
+thread_local! {static B_ANTES:std::cell::Cell<(Option<Instant>,Option<Instant>)>=const{std::cell::Cell::new((None,None))};}
 thread_local! {static DASHBOARD_REQUESTED:std::cell::Cell<bool>=const{std::cell::Cell::new(true)};}
 thread_local! {static CONSOLE_MINUTE:std::cell::Cell<u32>=const{std::cell::Cell::new(u32::MAX)};}
 
@@ -660,6 +662,7 @@ fn save_prefs(ui: &layout::UiState) {
         win_setas: ui.win_setas,
         atalhos_sempre: ui.atalhos_sempre,
         sem_exclusiva: ui.sem_exclusiva,
+        b_area: ui.b_area,
         icones_relogio: ui.icones_relogio,
         avisos_de_fora: ui.avisos_de_fora,
         achar_arquivos: ui.achar_arquivos,
@@ -4073,6 +4076,7 @@ unsafe fn run() -> windows::core::Result<()> {
     ui.win_setas = preferences.win_setas;
     ui.atalhos_sempre = preferences.atalhos_sempre;
     ui.sem_exclusiva = preferences.sem_exclusiva;
+    ui.b_area = preferences.b_area;
     tela_cheia::sem_exclusiva(ui.sem_exclusiva);
     ui.icones_relogio = preferences.icones_relogio;
     ui.avisos_de_fora = preferences.avisos_de_fora;
@@ -8778,6 +8782,8 @@ unsafe fn run() -> windows::core::Result<()> {
          * Configurações, Social, Mods, Perfil, o assistente) tratam o botão e zeram o
          * `pending` inteiro antes de o som ser decidido, lá embaixo: andar, confirmar e
          * voltar ficavam mudos nelas. (andou, confirmou, voltou, trocou de aba) */
+        // Há quanto tempo foi o B de antes, em qualquer tela: ver `B_ANTES`.
+        if pending.back { let ja=Instant::now();B_ANTES.with(|b|b.set((b.get().1,Some(ja)))); }
         let som_apertos = (pending.up + pending.down + pending.left + pending.right > 0, pending.accept, pending.back,
             pending.tab_next || pending.tab_prev || pending.filter_next || pending.filter_prev);
         let gatilho = pending.filter_next || pending.filter_prev || pending.pagina_cima + pending.pagina_baixo > 0;
@@ -9120,6 +9126,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 };
                 xboxish::entrada_da_pagina(&ui,&mut entrada);
                 xboxish::entrada_da_pergunta(&mut ui,&mut entrada);
+                let na_inicial=ui.tema==temas::Tema::Tungsten&&ui.console.page==console_model::Page::Home&&!ui.console.cheia;
                 console_action=if ui.tema.do_360()&&ui.console.page==console_model::Page::Home{
                     // O Start do 360 abre a página do jogo em foco (noutro bloco, os ajustes).
                     dash360::chegar(&mut ui);
@@ -9146,6 +9153,12 @@ unsafe fn run() -> windows::core::Result<()> {
                 }else if ui.tema.do_360()&&ui.console.page==console_model::Page::Quick{
                     dash360::passo_do_guia(&mut ui,entrada,active_game.is_some())
                 }else{ui.console.step(entrada,ui.home_count,active_game.is_some())};
+                /* O B LEVA À ÁREA DE TRABALHO, se a pessoa pediu, e só de quem está mesmo parado na inicial. Quem sai de um
+                 * menu apertando B várias vezes não pode ser jogado para fora pelo último. */
+                if ui.b_area&&na_inicial&&pending.back&&active_game.is_none()&&console_action==console_model::Action::None
+                    &&B_ANTES.with(std::cell::Cell::get).0.is_none_or(|t|t.elapsed()>std::time::Duration::from_millis(700)) {
+                    console_action=console_model::Action::Desktop;
+                }
             }
             if console_test {eprintln!("console: page={:?} row={} selected={} action={:?}",ui.console.page,ui.console.row,ui.console.selected,console_action);}
             use console_model::Action;
@@ -11384,6 +11397,10 @@ unsafe fn run() -> windows::core::Result<()> {
                     }
                     /* TELA CHEIA SEMPRE. Desligar tira as marcas de escala que a
                      * Vitrine pôs; as resoluções corrigidas ficam (há a cópia .vitrine.bak). */
+                    (layout::SettingsSection::Tela, row) if row > settings_screen::screen_choices(&ui).len() + 18 => {
+                        ui.b_area = !ui.b_area;
+                        save_prefs(&ui);
+                    }
                     (layout::SettingsSection::Tela, row) if row > settings_screen::screen_choices(&ui).len() + 17 => {
                         ui.sem_exclusiva = !ui.sem_exclusiva;
                         tela_cheia::sem_exclusiva(ui.sem_exclusiva);
