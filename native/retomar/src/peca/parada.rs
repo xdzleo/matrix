@@ -116,7 +116,12 @@ pub unsafe fn parar() -> Result<(), i32> {
     ResetEvent(SEGUREI.load(Relaxed));
     PASSE.store(0, SeqCst);
     SEGURAR.store(true, SeqCst);
-    if WaitForSingleObject(SEGUREI.load(Relaxed), 5000) != WAIT_OBJECT_0 { soltar_quadros(); return Err(SEM_QUADRO); }
+    /* MINIMIZADO OU PAUSADO, ELE NÃO ENTREGA QUADRO NENHUM, e não há o que segurar: o que importa é a placa sem nada
+     * dele por fazer, e isso `parar_de_vez` confere do mesmo jeito. Só quem nunca desenhou fica de fora. */
+    if WaitForSingleObject(SEGUREI.load(Relaxed), 2000) != WAIT_OBJECT_0 {
+        if QUADROS.load(Relaxed) == 0 { soltar_quadros(); return Err(SEM_QUADRO); }
+        diz!("nenhum quadro em 2 s: ele está parado por conta própria");
+    }
     // Só agora: coberta antes, a janela faria o jogo parar de entregar quadros.
     janelas::esconder();
     let r = parar_de_vez(porfila, t0);

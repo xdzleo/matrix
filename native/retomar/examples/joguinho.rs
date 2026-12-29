@@ -123,6 +123,7 @@ fn main() -> Result<()> {
             na_placa.push(r);
         }
         let mut ram: Vec<Vec<u64>> = (0..mb_ram / (PEDACO >> 20)).map(|k| { let mut v = vec![0u64; PEDACO as usize / 8]; enche(&mut v, k); v }).collect();
+        let pausa = std::env::args().any(|a| a == "pausa");
         let (ini, mut quadro, mut ruim, mut quando) = (Instant::now(), 0u64, false, Instant::now());
         let mut m = MSG::default();
         while ini.elapsed().as_secs() < prazo {
@@ -144,7 +145,8 @@ fn main() -> Result<()> {
             lista.ResourceBarrier(&[muda(D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT)]);
             lista.Close()?;
             fila.ExecuteCommandLists(&[Some(lista.cast()?)]);
-            tela.Present(1, DXGI_PRESENT(0)).ok()?;
+            // `pausa`: como um jogo minimizado, que segue vivo sem entregar quadros.
+            if !pausa || ini.elapsed().as_secs() < 5 { tela.Present(1, DXGI_PRESENT(0)).ok()?; } else { std::thread::sleep(std::time::Duration::from_millis(16)); }
             espera.tudo()?;
             quadro += 1;
             // A cada quadro muda um pedaço da RAM, como um jogo faz.

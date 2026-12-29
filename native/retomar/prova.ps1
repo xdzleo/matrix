@@ -1,7 +1,7 @@
 ﻿# A prova do quick resume com o joguinho (`examples/joguinho.rs`): abre, guarda e volta, N vezes.
 #   prova.ps1 -Saida <pasta target\release> [-Vezes 3] [-Placa 256] [-Ram 512] [-Jogos 1] [-Nvidia] [-Nascem] [-Espera 5] [-Prova confere|falha-cedo|falha-tarde|cai-cedo|cai-tarde]
 # Sem -Nvidia, só toca no vídeo integrado.
-param([string]$Saida, [int]$Vezes = 3, [int]$Placa = 256, [int]$Ram = 512, [int]$Jogos = 1, [switch]$Nvidia, [int]$Espera = 5, [switch]$Nascem, [string]$Prova = '', [string]$Pasta = "$env:TEMP\matrix-retomar-prova")
+param([string]$Saida, [int]$Vezes = 3, [int]$Placa = 256, [int]$Ram = 512, [int]$Jogos = 1, [switch]$Nvidia, [int]$Espera = 5, [switch]$Nascem, [switch]$Pausa, [string]$Prova = '', [string]$Pasta = "$env:TEMP\matrix-retomar-prova")
 $ErrorActionPreference = 'Stop'
 $Pasta = [IO.Path]::GetFullPath($Pasta); $Saida = [IO.Path]::GetFullPath($Saida)
 $env:MATRIX_RETOMAR_TESTE = '1'
@@ -24,7 +24,7 @@ Add-Type -Namespace M -Name T -MemberDefinition @'
 $sono = [M.T]::GetProcAddress([M.T]::GetModuleHandleA('kernel32.dll'), 'Sleep')
 function Nasce($j) { if ($Nascem) { 1..8 | ForEach-Object { [void][M.T]::CreateRemoteThread($j.p.Handle, 0, 0, $sono, [IntPtr]1, 0, 0) } } }
 $todos = 1..$Jogos | ForEach-Object {
-    $a = @($Placa, $Ram, 3600); if ($Nvidia) { $a += 'nvidia' }
+    $a = @($Placa, $Ram, 3600); if ($Nvidia) { $a += 'nvidia' }; if ($Pausa) { $a += 'pausa' }
     $p = Start-Process "$Pasta\jogo\joguinho.exe" -ArgumentList $a -NoNewWindow -PassThru -RedirectStandardOutput "$Pasta\jogo$_.txt"
     [void]$p.Handle
     [pscustomobject]@{ p = $p; nasceu = $p.StartTime.ToFileTimeUtc(); n = $_; arq = "$Pasta\guardados\$_.mem" }

@@ -4,6 +4,12 @@
 //! O trabalho é de duas peças de `native/retomar`: uma que mora no jogo e um condutor de fora. Aqui
 //! ficam as decisões: em que jogo a peça entra, quais estão guardados, e o que fazer quando dá errado.
 //!
+//! DOIS JEITOS. O completo, com a peça: a memória e a placa ficam livres de verdade. E o LEVE, para todo jogo em que a
+//! peça não entra ou não conseguiu (32 bits, aberto por fora, outra placa, um que não parou): o Windows pausa os
+//! processos dele e manda a memória para o arquivo de paginação; a da placa sai quando o jogo da frente precisar.
+//! Nada entra no jogo. De fora ficam só os online e os com proteção contra trapaça: pausado, um cai do servidor, e o
+//! outro toma a pausa por trapaça.
+//!
 //! O PROCESSO DO JOGO CONTINUA ABERTO, parado e quase sem ocupar RAM. Por isso o jogo guardado não
 //! sobrevive a desligar o PC, e quem desliga pelo Matrix é avisado antes.
 use crate::{bridge_model::Target, session_store::Active};
@@ -20,6 +26,26 @@ pub fn ligado() -> bool { LIGADO.load(Acquire) }
 
 /// Os números de `erro`, em `native/retomar/src/condutor/main.rs`.
 const PERDIDO: i32 = 20;
+const NAO_GUARDADO: i32 = 17;
+/// O condutor não chegou a rodar, ou foi cortado.
+const SEM_CONDUTOR: i32 = -1;
+
+/* O DIÁRIO. Tudo o que o quick resume fez ou recusou, com a hora: o Matrix abre sem console, e o que ia para a saída
+ * de erros se perdia. Só nomes de executável e motivos; nada do que há no jogo. */
+fn diario() -> Option<PathBuf> { Some(pasta()?.join("quick-resume.log")) }
+fn anotar(o_que: &str) {
+    use std::io::Write;
+    eprintln!("quick resume: {o_que}");
+    if cfg!(test) { return; }
+    let Some(p) = diario() else { return };
+    // Meio MB chega para semanas; o de antes fica ao lado.
+    if p.metadata().is_ok_and(|m| m.len() > 512 << 10) { let _ = std::fs::rename(&p, p.with_extension("antes")); }
+    let _ = std::fs::create_dir_all(p.parent().unwrap_or(&p));
+    let t = unsafe { GetLocalTime() };
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+        let _ = writeln!(f, "{:02}/{:02} {:02}:{:02}:{:02} {o_que}", t.wDay, t.wMonth, t.wHour, t.wMinute, t.wSecond);
+    }
+}
 fn porque(codigo: i32) -> &'static str {
     match codigo {
         10 => "falta memória RAM livre",
@@ -43,10 +69,9 @@ fn placa_serve() -> bool {
         (0..).map_while(|i| unsafe { f.EnumAdapters1(i) }.ok()).any(|a| unsafe { a.GetDesc1() }.is_ok_and(|d| d.VendorId == 0x10DE))))
 }
 /// Por que este jogo não tem a peça, para quem pediu para guardá-lo.
-pub fn sem_peca() -> &'static str {
+pub fn sem_peca(pecas: &Pecas) -> &'static str {
     if !ligado() { "O quick resume está desligado nas Configurações." }
-    else if !placa_serve() { "Por enquanto o quick resume só funciona com placa NVIDIA." }
-    else { "O quick resume só entra em jogos de 64 bits, sem proteção contra trapaça, abertos pelo Matrix." }
+    else { pecas.porque.unwrap_or("Ele ainda está abrindo: tente de novo em alguns segundos.") }
 }
 fn pasta() -> Option<PathBuf> { Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Vitrine").join("guardados")) }
 fn condutor() -> Option<PathBuf> {
@@ -89,6 +114,9 @@ pub struct Guardado {
     /// MB que ele tinha, e quando foi guardado (segundos desde 1970).
     pub mb: u64,
     pub quando: u64,
+    /// Guardado do jeito leve: as janelas que foram minimizadas, para voltarem.
+    #[serde(default)]
+    pub leve: Option<Vec<isize>>,
 }
 static LISTA: Mutex<Vec<Guardado>> = Mutex::new(Vec::new());
 /// A tela pergunta a cada quadro: sem jogo guardado, nem pega a tranca.
@@ -116,16 +144,43 @@ fn salvar() {
     let novo = p.join("guardados.json.novo");
     if std::fs::write(&novo, texto).is_ok() { let _ = std::fs::rename(novo, p.join("guardados.json")); }
 }
+/// Os que o Matrix de antes começou a guardar, e desde quando se espera por eles.
+static A_CAMINHO: Mutex<Vec<(Guardado, Instant)>> = Mutex::new(Vec::new());
+/// O jogo está parado agora? `None`: acabou, ou não tem a peça.
+fn parado(g: &Guardado) -> Option<bool> { if g.leve.is_some() { return vivo(g.pid, g.nasceu).then_some(true); } ponte_de(g.pid, g.nasceu, |p| p.parado.load(Acquire) != 0) }
+/// Os que terminaram de parar entram na lista; os que seguiram andando, ou acabaram, saem da espera.
+fn chegaram() -> bool {
+    let mut v = A_CAMINHO.lock().unwrap_or_else(|e| e.into_inner());
+    let antes = quantos();
+    // Dos três primeiros instantes em diante, o condutor já teve de pará-lo; até lá, não se decide nada.
+    v.retain(|(g, desde)| match parado(g) {
+        Some(true) if ponte_de(g.pid, g.nasceu, |p| p.condutor.load(Acquire) == 0) == Some(true) && desde.elapsed() > Duration::from_secs(5) => {
+            anotar(&format!("{}: parou, e voltou para a lista", g.jogo.name));
+            com_lista(|l| if !l.iter().any(|o| o.pid == g.pid) { l.push(g.clone()) });
+            false
+        }
+        Some(_) => desde.elapsed() < Duration::from_secs(900),
+        None => false,
+    });
+    quantos() != antes
+}
+
 /// Ao abrir o Matrix: os que continuam parados na memória voltam para a lista; o resto é lixo.
 pub fn carregar() {
     let Some(p) = pasta() else { return };
-    let mut l: Vec<Guardado> = std::fs::read(p.join("guardados.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    l.retain(|g| ponte_de(g.pid, g.nasceu, |p| p.parado.load(Acquire) != 0) == Some(true));
-    let usados: Vec<_> = l.iter().filter_map(|g| arquivo(&g.jogo.target)).collect();
+    let l: Vec<Guardado> = std::fs::read(p.join("guardados.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let (l, resto): (Vec<_>, Vec<_>) = l.into_iter().partition(|g| parado(g) == Some(true));
+    /* O MATRIX FECHOU COM UM JOGO A CAMINHO DO SSD: o condutor termina sozinho, e o jogo só para daqui a pouco.
+     * Tirado da lista agora, ele ficaria parado para sempre, sem ninguém saber dele. */
+    let caminho: Vec<_> = resto.into_iter().filter(|g| parado(g) == Some(false)).collect();
+    for g in &caminho { anotar(&format!("{}: o Matrix fechou enquanto ele era guardado; espero ele parar", g.jogo.name)); }
+    let usados: Vec<_> = l.iter().chain(&caminho).filter_map(|g| arquivo(&g.jogo.target)).collect();
+    if !l.is_empty() { anotar(&format!("ao abrir, continuam guardados: {}", l.iter().map(|g| g.jogo.name.as_str()).collect::<Vec<_>>().join(", "))); }
     com_lista(|v| *v = l);
+    *A_CAMINHO.lock().unwrap_or_else(|e| e.into_inner()) = caminho.into_iter().map(|g| (g, Instant::now())).collect();
     for e in std::fs::read_dir(&p).into_iter().flatten().flatten() {
         let e = e.path();
-        if e.extension().is_some_and(|x| x == "mem" || x == "log") && !usados.contains(&e) { let _ = std::fs::remove_file(e); }
+        if e.extension().is_some_and(|x| x == "mem") && !usados.contains(&e) { let _ = std::fs::remove_file(e); }
     }
 }
 /// Lê a memória que a peça divide com o Matrix. `None`: ela não está nesse processo, ou ele acabou.
@@ -156,12 +211,20 @@ fn matar(jogo: &Active) {
     }
 }
 
+/// Há o que olhar em `podar`?
+pub fn ha_o_que_podar() -> bool { quantos() != 0 || !A_CAMINHO.lock().unwrap_or_else(|e| e.into_inner()).is_empty() }
 /// Os que fecharam por conta própria (ou pelo Gerenciador de Tarefas) saem da lista.
 pub fn podar() {
+    if chegaram() { salvar(); }
     if quantos() == 0 { return; }
-    let mortos = com_lista(|l| { let (v, m): (Vec<_>, Vec<_>) = std::mem::take(l).into_iter().partition(|g| vivo(g.pid, g.nasceu)); *l = v; m });
-    if mortos.is_empty() { return; }
-    for g in mortos { esquecer(&g.jogo.target); }
+    // O que voltou a andar por conta própria (o condutor caiu, e a peça o soltou) também sai: ele é um jogo aberto.
+    let fora = com_lista(|l| { let (v, m): (Vec<_>, Vec<_>) = std::mem::take(l).into_iter().partition(|g| parado(g) == Some(true)); *l = v; m });
+    if fora.is_empty() { return; }
+    for g in fora {
+        let vive = vivo(g.pid, g.nasceu);
+        anotar(&format!("{}: {}", g.jogo.name, if vive { "voltou a andar sozinho" } else { "fechou guardado" }));
+        if !vive { esquecer(&g.jogo.target); }
+    }
     salvar();
 }
 /// O jogo acabou: o arquivo dele não serve mais.
@@ -202,7 +265,7 @@ pub fn nota_ao_desligar() -> String {
 /// A `chave` da linha que guarda o jogo aberto.
 pub const O_ABERTO: &str = "+";
 /// Há o que mostrar: está ligado e a placa serve, ou ficou jogo guardado de antes.
-pub fn na_tela() -> bool { quantos() > 0 || ligado() && placa_serve() }
+pub fn na_tela() -> bool { quantos() > 0 || ligado() }
 /// "2 guardados", para o item do menu. Vazio: nenhum.
 pub fn resumo() -> String { match quantos() { 0 => String::new(), 1 => "1 guardado".into(), n => format!("{n} guardados") } }
 fn ha_quanto(quando: u64) -> String {
@@ -223,7 +286,7 @@ fn montar(guardados: &[Guardado], aberto: Option<&str>, armado: Option<usize>, r
         linhas.push(Linha::de_fora(if fechar { "Fechar?".into() } else { ha_quanto(g.quando) }, Textos {
             nome: g.jogo.name.clone(), chave: g.jogo.target.clone(),
             no_a: if fechar { "Fechar o jogo" } else { "Voltar ao jogo" }, no_x: if fechar { "" } else { "Fechar o jogo" },
-            explica: if fechar { "O jogo fecha, e o que não foi salvo nele se perde. O B desiste.".into() } else { format!("Guardado no SSD.{tamanho} Ele volta de onde parou.") },
+            explica: if g.leve.is_some() && !fechar { "Pausado no Windows. A memória dele sai da RAM, e a da placa é liberada quando outro jogo precisar. Ele volta de onde parou.".into() } else if fechar { "O jogo fecha, e o que não foi salvo nele se perde. O B desiste.".into() } else { format!("Guardado no SSD.{tamanho} Ele volta de onde parou.") },
         }));
     }
     // A linha do jogo aberto não se fecha por aqui.
@@ -236,7 +299,7 @@ fn montar(guardados: &[Guardado], aberto: Option<&str>, armado: Option<usize>, r
 }
 /// Para as fotos e os testes da tela.
 pub fn exemplo() -> crate::dlss5::Vista {
-    let g = |nome: &str, mb, ha| Guardado { jogo: Active { target: nome.into(), name: nome.into(), steam_id: 0, xbox_id: None, processes: Vec::new(), checkpoint: 0 }, pid: 0, nasceu: 0, mb, quando: crate::session_store::now() - ha };
+    let g = |nome: &str, mb, ha| Guardado { jogo: Active { target: nome.into(), name: nome.into(), steam_id: 0, xbox_id: None, processes: Vec::new(), checkpoint: 0 }, pid: 0, nasceu: 0, mb, quando: crate::session_store::now() - ha, leve: None };
     montar(&[g("Cyberpunk 2077", 19_400, 720), g("The Witcher 3: Wild Hunt - Game of the Year Edition", 9_100, 14_500), g("Hollow Knight", 900, 90_000)], Some("Sekiro: Shadows Die Twice"), None, "")
 }
 
@@ -246,24 +309,26 @@ pub enum Falha {
     /// O jogo fechou no caminho.
     Fechou(String),
 }
+const PRAZO: Duration = Duration::from_secs(900);
 /// Roda o condutor até o fim. `Err`: o código dele.
 fn conduzir(args: &[String]) -> Result<String, i32> {
-    let diario = || pasta().and_then(|p| { std::fs::create_dir_all(&p).ok()?; std::fs::OpenOptions::new().create(true).append(true).open(p.join("condutor.log")).ok() });
-    let mut filho = Command::new(condutor().ok_or(-1)?).args(args).creation_flags(0x0800_0000)
-        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(diario().map_or_else(Stdio::null, Stdio::from)).spawn().map_err(|_| -1)?;
+    let diario = || pasta().and_then(|p| { std::fs::create_dir_all(&p).ok()?; std::fs::OpenOptions::new().create(true).append(true).open(p.join("quick-resume.log")).ok() });
+    let mut filho = Command::new(condutor().ok_or(SEM_CONDUTOR)?).args(args).creation_flags(0x0800_0000)
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(diario().map_or_else(Stdio::null, Stdio::from)).spawn().map_err(|_| SEM_CONDUTOR)?;
     let inicio = Instant::now();
     let codigo = loop {
         match filho.try_wait() {
             Ok(Some(c)) => break c.code().unwrap_or(-1),
-            // Sem ele, a peça solta o jogo sozinha.
-            Ok(None) if inicio.elapsed() > Duration::from_secs(180) => { let _ = filho.kill(); let _ = filho.wait(); break -1; }
+            /* CORTAR AQUI PERDE O JOGO: no meio do caminho a peça não tem como soltá-lo, e o encerra. Cada passo do
+             * condutor já tem o prazo dele (90 s); este é só para o que ficou preso de verdade. */
+            Ok(None) if inicio.elapsed() > PRAZO => { let _ = filho.kill(); let _ = filho.wait(); break -1; }
             Ok(None) => std::thread::sleep(Duration::from_millis(15)),
             Err(_) => break -1,
         }
     };
     let mut dito = String::new();
     if let Some(mut s) = filho.stdout.take() { let _ = s.read_to_string(&mut dito); }
-    eprintln!("quick resume: {} {} -> {codigo} em {:.2} s: {}", args[0], args[1], inicio.elapsed().as_secs_f32(), dito.trim());
+    anotar(&format!("{} {} -> {codigo} em {:.2} s: {}", args[0], args[1], inicio.elapsed().as_secs_f32(), dito.trim()));
     if codigo == 0 { Ok(dito) } else { Err(codigo) }
 }
 fn valor(dito: &str, chave: &str) -> u64 {
@@ -280,11 +345,11 @@ pub fn guardar(jogo: Active, pid: u32, nasceu: u64) -> Result<(), Falha> {
     /* A ANOTAÇÃO VAI ANTES. Se o Matrix cair no meio, o condutor termina sozinho, e o jogo parado
      * ainda tem quem saiba dele: ver `carregar`. */
     let alvo = jogo.target.clone();
-    com_lista(|l| { l.retain(|g| !g.jogo.target.eq_ignore_ascii_case(&alvo)); l.push(Guardado { jogo, pid, nasceu, mb: 0, quando: crate::session_store::now() }); });
+    com_lista(|l| { l.retain(|g| !g.jogo.target.eq_ignore_ascii_case(&alvo)); l.push(Guardado { jogo, pid, nasceu, mb: 0, quando: crate::session_store::now(), leve: None }); });
     salvar();
     match conduzir(&["guardar".into(), pid.to_string(), nasceu.to_string(), arq.to_string_lossy().into_owned()]) {
         Ok(dito) => {
-            com_lista(|l| if let Some(g) = l.last_mut() { g.mb = valor(&dito, "jogo"); });
+            com_lista(|l| if let Some(g) = l.iter_mut().find(|g| (g.pid, g.nasceu) == (pid, nasceu)) { g.mb = valor(&dito, "jogo"); });
             salvar();
             Ok(())
         }
@@ -296,14 +361,112 @@ pub fn guardar(jogo: Active, pid: u32, nasceu: u64) -> Result<(), Falha> {
         }
     }
 }
-/// Traz o jogo de volta, andando. `None`: não voltou, e os processos dele foram encerrados.
-pub fn voltar(alvo: &str) -> Option<Guardado> {
-    let g = tirar(alvo)?;
-    let r = arquivo(&g.jogo.target).ok_or(-1)
-        .and_then(|a| conduzir(&["voltar".into(), g.pid.to_string(), g.nasceu.to_string(), a.to_string_lossy().into_owned()]));
-    if r.is_err() { matar(&g.jogo); esquecer(&g.jogo.target); }
+/* ---------------- o jeito leve ---------------- */
+
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtSuspendProcess(p: HANDLE) -> i32;
+    fn NtResumeProcess(p: HANDLE) -> i32;
+}
+/// As janelas à vista destes processos.
+fn janelas_de(pids: &[u32]) -> Vec<isize> {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    struct Busca<'a> { pids: &'a [u32], v: Vec<isize> }
+    unsafe extern "system" fn ver(h: HWND, l: LPARAM) -> BOOL {
+        let b = &mut *(l.0 as *mut Busca);
+        let mut pid = 0;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        if b.pids.contains(&pid) && IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() && GetWindow(h, GW_OWNER).unwrap_or_default().0.is_null() { b.v.push(h.0 as isize); }
+        true.into()
+    }
+    let mut b = Busca { pids, v: Vec::new() };
+    unsafe { let _ = EnumWindows(Some(ver), LPARAM(&mut b as *mut _ as isize)); }
+    b.v
+}
+/// Pausa ou solta os processos do jogo. `false`: nem todos obedeceram.
+fn mandar(jogo: &Active, pausa: bool) -> bool {
+    jogo.processes.iter().filter(|p| vivo(p.pid, p.created)).all(|p| com_processo(p.pid, p.created, PROCESS_SUSPEND_RESUME | PROCESS_SET_QUOTA, |h| unsafe {
+        let r = if pausa { NtSuspendProcess(h) } else { NtResumeProcess(h) };
+        // A RAM dele fica para o jogo da frente.
+        if pausa && r >= 0 { let _ = windows::Win32::System::ProcessStatus::K32EmptyWorkingSet(h); }
+        r >= 0
+    }) == Some(true))
+}
+/// Guarda sem peça nenhuma. `Err`: o jogo continua aberto e andando.
+pub fn guardar_leve(jogo: Active, pid: u32, nasceu: u64) -> Result<(), String> {
+    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, ShowWindowAsync, SW_MINIMIZE};
+    let pids: Vec<u32> = jogo.processes.iter().map(|p| p.pid).collect();
+    let janelas = janelas_de(&pids);
+    // Antes de pausar: parado, ele não teria como sair da tela, e a cobriria para sempre.
+    for h in &janelas { unsafe { let _ = ShowWindowAsync(HWND(*h as *mut _), SW_MINIMIZE); } }
+    let ate = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < ate && janelas.iter().any(|h| !unsafe { IsIconic(HWND(*h as *mut _)) }.as_bool()) { std::thread::sleep(Duration::from_millis(20)); }
+    // Um instante para ele terminar o que a minimizada pede (trocar de modo de tela, soltar o som).
+    std::thread::sleep(Duration::from_millis(if janelas.is_empty() { 0 } else { 400 }));
+    let (alvo, nome) = (jogo.target.clone(), jogo.name.clone());
+    // A anotação vai antes, como no completo: um processo pausado sempre tem quem saiba dele.
+    com_lista(|l| { l.retain(|g| !g.jogo.target.eq_ignore_ascii_case(&alvo)); l.push(Guardado { jogo: jogo.clone(), pid, nasceu, mb: 0, quando: crate::session_store::now(), leve: Some(janelas.clone()) }); });
     salvar();
-    r.is_ok().then_some(g)
+    if mandar(&jogo, true) { anotar(&format!("{nome}: guardado do jeito leve ({} processos)", pids.len())); return Ok(()); }
+    let _ = mandar(&jogo, false);
+    mostrar(&janelas);
+    tirar(&alvo);
+    salvar();
+    anotar(&format!("{nome}: o Windows não deixou pausar"));
+    Err("o Windows não deixou pausá-lo".into())
+}
+fn mostrar(janelas: &[isize]) {
+    use windows::Win32::UI::WindowsAndMessaging::{ShowWindowAsync, SW_RESTORE};
+    for h in janelas { unsafe { let _ = ShowWindowAsync(HWND(*h as *mut _), SW_RESTORE); } }
+}
+
+pub enum Volta {
+    Voltou(Guardado),
+    /// Não deu agora, e ele continua guardado, inteiro: dá para tentar de novo.
+    Continua(String),
+    /// Não tem mais volta. Os processos dele foram encerrados.
+    Perdido,
+}
+/// O que fazer depois do condutor, pelo código dele e pelo estado do jogo: `parado`, `None` se ele acabou.
+#[derive(Debug, PartialEq)]
+enum Depois { Voltou, Continua, Perdido }
+fn depois_de_voltar(r: Result<(), i32>, parado: Option<bool>) -> Depois {
+    match (r, parado) {
+        (Ok(()), _) => Depois::Voltou,
+        // Andando, ele está de volta, tenha o condutor dito o que for: o 17 é justamente "não está guardado".
+        (Err(_), Some(false)) => Depois::Voltou,
+        // O condutor nem mexeu nele: o arquivo e o jogo estão como estavam.
+        (Err(SEM_CONDUTOR), Some(true)) => Depois::Continua,
+        (Err(_), _) => Depois::Perdido,
+    }
+}
+/// Traz o jogo de volta, andando. ENCERRAR É O ÚLTIMO CASO: ali está o que a pessoa não salvou.
+pub fn voltar(alvo: &str) -> Volta {
+    let Some(g) = tirar(alvo) else { return Volta::Perdido };
+    if let Some(janelas) = g.leve.clone() {
+        let andou = mandar(&g.jogo, false);
+        mostrar(&janelas);
+        anotar(&format!("{}: voltou do jeito leve{}", g.jogo.name, if andou { "" } else { " (algum processo não obedeceu)" }));
+        let vive = vivo(g.pid, g.nasceu);
+        if !vive { matar(&g.jogo); esquecer(&g.jogo.target); }
+        salvar();
+        return if vive { Volta::Voltou(g) } else { Volta::Perdido };
+    }
+    let r = arquivo(&g.jogo.target).ok_or(SEM_CONDUTOR)
+        .and_then(|a| conduzir(&["voltar".into(), g.pid.to_string(), g.nasceu.to_string(), a.to_string_lossy().into_owned()]));
+    let depois = depois_de_voltar(r.map(|_| ()), parado(&g));
+    if depois != Depois::Voltou { anotar(&format!("{}: a volta não foi a de sempre ({depois:?})", g.jogo.name)); }
+    let volta = match depois {
+        Depois::Voltou => Volta::Voltou(g),
+        Depois::Continua => {
+            let nome = g.jogo.name.clone();
+            com_lista(|l| l.push(g));
+            Volta::Continua(format!("{nome} não voltou agora, mas continua guardado, inteiro. Tente de novo; se repetir, reabra o Matrix."))
+        }
+        Depois::Perdido => { matar(&g.jogo); esquecer(&g.jogo.target); Volta::Perdido }
+    };
+    salvar();
+    volta
 }
 
 /* A PEÇA ENTRA CEDO OU NÃO ENTRA: ela precisa ver o jogo criar tudo na placa. Um jogo aberto há mais
@@ -324,19 +487,37 @@ fn arquivo_das_quedas() -> Option<PathBuf> { Some(PathBuf::from(std::env::var_os
 /// O jogo caiu logo depois de a peça entrar: nele ela não entra mais.
 fn anotar_queda(exe: &str) {
     use std::io::Write;
-    eprintln!("quick resume: {exe} caiu logo depois de abrir; a peça não entra mais nele");
+    anotar(&format!("{exe} caiu logo depois de abrir; a peça não entra mais nele"));
     if let Some(mut f) = arquivo_das_quedas().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok()) { let _ = writeln!(f, "{exe}"); }
 }
 fn ja_caiu(exe: &str) -> bool {
     arquivo_das_quedas().and_then(|p| std::fs::read_to_string(p).ok()).is_some_and(|t| crate::jogo_sem_foco::quedas_em(&t, exe) > 0)
 }
 
+const PROTEGIDO: &str = "Ele tem proteção contra trapaça: pausado, seria tomado por trapaça.";
+const ONLINE: &str = "Ele é um jogo online: pausado, cairia do servidor.";
 /// A peça nos processos da sessão atual.
 #[derive(Default)]
-pub struct Pecas { v: Vec<Entrada>, recusados: Vec<(u32, u64)> }
+pub struct Pecas {
+    v: Vec<Entrada>, recusados: Vec<(u32, u64)>,
+    /// Por que a peça não está no jogo, para dizer a quem pediu.
+    porque: Option<&'static str>,
+    /// Nem do jeito leve: online, ou com proteção contra trapaça.
+    nunca: bool,
+}
+/// O que o condutor disse ao não pôr a peça.
+fn porque_nao_entrou(codigo: Option<i32>) -> &'static str {
+    match codigo {
+        Some(4) => "Ele é um jogo de 32 bits, e o quick resume só leva os de 64.",
+        Some(5) => "Ele tem proteção contra trapaça, e nesses o quick resume não entra.",
+        _ => "Ele não aceitou a peça do quick resume nesta abertura. Feche e abra de novo pelo Matrix.",
+    }
+}
 impl Pecas {
     /// Ainda não entrou em ninguém: vale olhar o jogo mais vezes.
     pub fn com_pressa(&self) -> bool { ligado() && placa_serve() && self.recusados.is_empty() && self.v.iter().all(|e| e.filho.is_some()) }
+    /// O jeito leve serve para o jogo desta sessão? Só depois de se saber que ele não é online nem protegido.
+    pub fn leve_serve(&self) -> bool { ligado() && !self.nunca && (self.porque.is_some() && !self.recusados.is_empty() || self.v.iter().any(|e| e.filho.is_none())) }
     pub fn pronta(&self, pid: u32, nasceu: u64) -> bool { self.v.iter().any(|e| (e.pid, e.nasceu) == (pid, nasceu) && e.pronta) }
     /// Chamada enquanto o jogo abre, e depois a cada olhada na sessão.
     pub fn cuidar(&mut self, alvo: &Target, raiz: Option<&Path>, origem: &str, steam_id: u32) {
@@ -346,18 +527,27 @@ impl Pecas {
                 Ok(None) if e.quando.elapsed() < Duration::from_secs(20) => {}
                 Ok(None) => { let _ = c.kill(); let _ = c.wait(); e.filho = None; }
                 r => {
-                    e.pronta = r.is_ok_and(|s| s.is_some_and(|s| s.success()));
-                    eprintln!("quick resume: a peça {} em {} ({} ms)", if e.pronta { "entrou" } else { "não entrou" }, e.exe, e.quando.elapsed().as_millis());
+                    let codigo = r.ok().flatten().and_then(|s| s.code());
+                    e.pronta = codigo == Some(0);
+                    self.porque = (!e.pronta).then(|| porque_nao_entrou(codigo));
+                    self.nunca |= codigo == Some(5);
+                    anotar(&format!("a peça {} em {} ({} ms{})", if e.pronta { "entrou" } else { "não entrou" }, e.exe, e.quando.elapsed().as_millis(), codigo.filter(|c| *c != 0).map_or(String::new(), |c| format!(", código {c}"))));
                     e.filho = None;
                 }
             }
         }
         let quem = (alvo.pid, alvo.born);
-        if !ligado() || !placa_serve() || self.recusados.contains(&quem) || self.v.iter().any(|e| (e.pid, e.nasceu) == quem) { return; }
+        if !ligado() || self.recusados.contains(&quem) || self.v.iter().any(|e| (e.pid, e.nasceu) == quem) { return; }
         match self.pode(alvo, origem, steam_id) {
-            Some(false) => { self.recusados.push(quem); return; }
-            None => return,
-            Some(true) => {}
+            Err((motivo, nunca)) => {
+                self.nunca |= nunca;
+                anotar(&format!("a peça não entra em {}: {motivo}", alvo.exe));
+                self.porque = Some(motivo);
+                self.recusados.push(quem);
+                return;
+            }
+            Ok(false) => { self.porque = Some("A loja ainda não respondeu se ele é um jogo online: tente de novo em alguns segundos."); return; }
+            Ok(true) => {}
         }
         let exe = Path::new(&alvo.exe);
         let raiz = raiz.map_or_else(|| crate::tela_cheia::raiz_do_exe(exe), Path::to_path_buf);
@@ -367,16 +557,25 @@ impl Pecas {
         let processo = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, alvo.pid).ok() };
         self.v.push(Entrada { pid: alvo.pid, nasceu: alvo.born, exe: alvo.exe.clone(), filho, quando: Instant::now(), pronta: false, processo });
     }
-    /// `None`: ainda não dá para saber (a loja não respondeu se o jogo é online).
-    fn pode(&self, alvo: &Target, origem: &str, steam_id: u32) -> Option<bool> {
+    /// `false`: ainda não dá para saber (a loja não respondeu se o jogo é online). `Err`: não, e por quê.
+    fn pode(&self, alvo: &Target, origem: &str, steam_id: u32) -> Result<bool, (&'static str, bool)> {
         use crate::{crack_hv::script_do_jogo, jogo_online::{de_loja, parecer, Parecer}, jogo_sem_foco::{arquitetura, protegido}};
         let agora = unsafe { let f = GetSystemTimeAsFileTime(); (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64 };
         let ja_tem = ponte_de(alvo.pid, alvo.born, |p| p.pronta.load(Acquire) == 1) == Some(true);
-        if !ja_tem && agora.saturating_sub(alvo.born) > RECEM_ABERTO { return Some(false); }
+        if !ja_tem && agora.saturating_sub(alvo.born) > RECEM_ABERTO {  // Aberto por fora, só serve o jeito leve; e online ou protegido, nem ele.
+            if protegido(origem) || protegido(&alvo.exe) { return Err((PROTEGIDO, true)); }
+            return match parecer(steam_id, de_loja(origem) || de_loja(&alvo.exe)) { Parecer::Pode => Err(("Ele já estava aberto antes de o Matrix cuidar dele.", false)), Parecer::NaoPode => Err((ONLINE, true)), Parecer::Esperando => Ok(false) };
+        }
         let exe = Path::new(&alvo.exe);
-        if arquitetura(exe) != Some("x64") || protegido(origem) || protegido(&alvo.exe) || ja_caiu(&alvo.exe) { return Some(false); }
-        if script_do_jogo(Path::new(origem)).is_some() || script_do_jogo(exe).is_some() { return Some(false); }
-        match parecer(steam_id, de_loja(origem) || de_loja(&alvo.exe)) { Parecer::Pode => Some(true), Parecer::NaoPode => Some(false), Parecer::Esperando => None }
+        if protegido(origem) || protegido(&alvo.exe) { return Err((PROTEGIDO, true)); }
+        let online = parecer(steam_id, de_loja(origem) || de_loja(&alvo.exe));
+        if matches!(online, Parecer::NaoPode) { return Err((ONLINE, true)); }
+        if matches!(online, Parecer::Esperando) { return Ok(false); }
+        if !placa_serve() { return Err(("O jeito completo só funciona com placa NVIDIA.", false)); }
+        if arquitetura(exe) != Some("x64") { return Err(("Ele é um jogo de 32 bits.", false)); }
+        if ja_caiu(&alvo.exe) { return Err(("Ele já caiu ao abrir com a peça do quick resume, e por isso abre sem ela.", false)); }
+        if script_do_jogo(Path::new(origem)).is_some() || script_do_jogo(exe).is_some() { return Err(("A proteção deste jogo não deixa a peça do quick resume entrar.", false)); }
+        Ok(true)
     }
 }
 
@@ -413,6 +612,51 @@ mod tests {
         let v = montar(&[], None, None, "");
         assert_eq!((v.linhas.len(), t(&v, 0).chave.as_str(), v.linhas[0].dicas().as_str()), (1, "", "[B] Voltar"));
     }
+    /// Encerrar um jogo guardado joga fora o que a pessoa não salvou: só quando não há outro jeito.
+    #[test]
+    fn so_se_encerra_o_que_nao_tem_volta() {
+        assert_eq!(depois_de_voltar(Ok(()), Some(false)), Depois::Voltou);
+        assert_eq!(depois_de_voltar(Err(NAO_GUARDADO), Some(false)), Depois::Voltou, "já tinha voltado sozinho");
+        assert_eq!(depois_de_voltar(Err(SEM_CONDUTOR), Some(true)), Depois::Continua, "o condutor nem rodou");
+        assert_eq!(depois_de_voltar(Err(PERDIDO), None), Depois::Perdido);
+        assert_eq!(depois_de_voltar(Err(PERDIDO), Some(true)), Depois::Perdido);
+        assert_eq!(depois_de_voltar(Err(SEM_CONDUTOR), None), Depois::Perdido, "ele acabou no meio");
+    }
+
+    /// Um programa de verdade: pausado ele não anda, e solto continua de onde estava.
+    #[test]
+    fn o_jeito_leve_pausa_e_solta() {
+        use std::os::windows::io::AsRawHandle;
+        let mut f = Command::new(r"C:\Windows\System32\ping.exe").args(["-n", "60", "127.0.0.1"]).creation_flags(0x0800_0000).stdin(Stdio::null()).stdout(Stdio::null()).spawn().unwrap();
+        let (pid, nasceu) = (f.id(), unsafe { ponte::nasceu(f.as_raw_handle()) });
+        let jogo = Active { target: "leve".into(), name: "leve".into(), steam_id: 0, xbox_id: None, processes: vec![crate::session_store::Identity { pid, created: nasceu, exe: r"C:\Windows\System32\ping.exe".into() }], checkpoint: 0 };
+        // Pausado de verdade: outro pedido de pausa soma um, e o contador de uma tarefa solta é zero.
+        let paradas = || unsafe {
+            use windows::Win32::System::Diagnostics::ToolHelp::*;
+            let foto = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0).unwrap();
+            let mut t = THREADENTRY32 { dwSize: std::mem::size_of::<THREADENTRY32>() as u32, ..Default::default() };
+            let (mut v, mut ok) = (Vec::new(), Thread32First(foto, &mut t).is_ok());
+            while ok {
+                if t.th32OwnerProcessID == pid {
+                    let h = OpenThread(THREAD_SUSPEND_RESUME, false, t.th32ThreadID).unwrap();
+                    v.push(SuspendThread(h));
+                    ResumeThread(h);
+                    let _ = CloseHandle(h);
+                }
+                ok = Thread32Next(foto, &mut t).is_ok();
+            }
+            let _ = CloseHandle(foto);
+            v
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(paradas().iter().all(|n| *n == 0));
+        assert!(mandar(&jogo, true) && paradas().iter().all(|n| *n == 1));
+        assert!(mandar(&jogo, false) && paradas().iter().all(|n| *n == 0) && f.try_wait().unwrap().is_none());
+        let _ = f.kill();
+        let _ = f.wait();
+        assert!(mandar(&jogo, true), "o que já acabou não atrapalha");
+    }
+
     #[test]
     fn o_que_o_condutor_diz() {
         let d = "OK jogo=17480 gravou=2661 arquivo=9000 total=5.72\n";

@@ -10,23 +10,32 @@ fn protegido(nome: &str) -> bool {
     let nome = nome.to_lowercase();
     PROTEGIDOS.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).any(|m| nome.contains(m))
 }
-/// Na dúvida, não: pasta que não dá para ler inteira, atalho para fora ou fundo demais.
-fn pasta_limpa(raiz: &Path) -> bool {
-    fn ver(p: &Path, fundo: usize, conta: &mut usize) -> bool {
+/// Na dúvida, não: pasta que não dá para ler inteira, atalho para fora ou fundo demais. `Err`: o código do porquê.
+fn conferir(raiz: &Path) -> Result<(), i32> {
+    if protegido(&raiz.to_string_lossy()) { return Err(erro::PROTEGIDO); }
+    let mut achou = false;
+    if pasta_limpa(raiz, &mut achou) { Ok(()) } else { Err(if achou { erro::PROTEGIDO } else { erro::INCERTA }) }
+}
+fn pasta_limpa(raiz: &Path, protecao: &mut bool) -> bool {
+    // O que não se conseguiu ler não encerra a procura: uma proteção mais adiante ainda tem de ser vista.
+    fn ver(p: &Path, fundo: usize, conta: &mut usize, protecao: &mut bool) -> bool {
         let Ok(d) = std::fs::read_dir(p) else { return false };
+        let mut limpa = true;
         for e in d {
-            let Ok(e) = e else { return false };
+            let Ok(e) = e else { limpa = false; continue };
             *conta += 1;
-            let Ok(m) = std::fs::symlink_metadata(e.path()) else { return false };
+            if protegido(&e.file_name().to_string_lossy()) { *protecao = true; return false; }
+            let Ok(m) = std::fs::symlink_metadata(e.path()) else { limpa = false; continue };
             let atalho = std::os::windows::fs::MetadataExt::file_attributes(&m) & FILE_ATTRIBUTE_REPARSE_POINT != 0;
-            if *conta > 30_000 || fundo > 10 || atalho || protegido(&e.file_name().to_string_lossy()) { return false; }
-            if m.is_dir() && !ver(&e.path(), fundo + 1, conta) { return false; }
+            if *conta > 300_000 { return false; }
+            if fundo > 10 || atalho { limpa = false; continue; }
+            if m.is_dir() && !ver(&e.path(), fundo + 1, conta, protecao) { if *protecao { return false; } limpa = false; }
         }
-        true
+        limpa
     }
     raiz.is_absolute() && raiz.parent().is_some() && !protegido(&raiz.to_string_lossy())
         && std::fs::symlink_metadata(raiz).is_ok_and(|m| std::os::windows::fs::MetadataExt::file_attributes(&m) & FILE_ATTRIBUTE_REPARSE_POINT == 0)
-        && ver(raiz, 0, &mut 0)
+        && ver(raiz, 0, &mut 0, protecao)
 }
 fn texto(t: &[u16]) -> String { String::from_utf16_lossy(&t[..t.iter().position(|c| *c == 0).unwrap_or(t.len())]) }
 /// Os módulos do jogo: nome, caminho e onde. Vazio enquanto ele nasce.
@@ -63,7 +72,9 @@ pub fn entrar(pid: u32, nasc: u64, exe: &Path, raiz: &Path, dll: &Path) -> R<()>
         let mut wow = 0;
         if IsWow64Process(h, &mut wow) == 0 || wow != 0 { return falta(erro::ARQUITETURA, "jogo de 32 bits"); }
         let dentro = real.to_string_lossy().to_lowercase().starts_with(&format!("{}\\", raiz.to_string_lossy().trim_end_matches('\\').to_lowercase()));
-        if !dentro || protegido(&real.to_string_lossy()) || !pasta_limpa(raiz) { return falta(erro::PROTEGIDO, "a pasta do jogo não passou na conferência"); }
+        if protegido(&real.to_string_lossy()) { return falta(erro::PROTEGIDO, "o jogo tem proteção"); }
+        if !dentro { return falta(erro::INCERTA, "o executável não está na pasta do jogo"); }
+        if let Err(c) = conferir(raiz) { return falta(c, "a pasta do jogo não passou na conferência"); }
 
         // Um processo que está nascendo ainda não tem a lista de módulos: espero por ela aqui.
         let kernel = GetModuleHandleW("kernel32.dll\0".encode_utf16().collect::<Vec<_>>().as_ptr());
@@ -128,9 +139,9 @@ mod tests {
         let d = std::env::temp_dir().join(format!("retomar-politica-{}", std::process::id()));
         std::fs::create_dir_all(d.join("bin")).unwrap();
         std::fs::write(d.join("bin/jogo.exe"), "x").unwrap();
-        assert!(pasta_limpa(&d) && !pasta_limpa(Path::new("C:\\")) && !pasta_limpa(&d.join("nada")));
+        assert_eq!((conferir(&d), conferir(&d.join("nada"))), (Ok(()), Err(erro::INCERTA)));
         std::fs::write(d.join("bin/EasyAntiCheat_x64.dll"), "x").unwrap();
-        assert!(!pasta_limpa(&d));
+        assert_eq!(conferir(&d), Err(erro::PROTEGIDO));
         std::fs::remove_dir_all(d).unwrap();
     }
 }

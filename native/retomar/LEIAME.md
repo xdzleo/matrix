@@ -26,6 +26,8 @@ Sai com `OK jogo=… total=…` ou `ERRO motivo`; os códigos estão no `erro` d
 - **Não sobrevive a desligar o PC.** O processo continua aberto, parado e quase sem RAM. Só o conteúdo
   está no disco; os objetos dele no Windows e no driver, não.
 - Só entra em jogo de 64 bits, sem proteção contra trapaça e que não seja online, aberto pelo Matrix.
+- O que fica de fora daqui (32 bits, aberto por fora, outra placa) o Matrix guarda do jeito leve, sem a peça: ver
+  `src/retomar.rs`.
 - No Matrix, só com placa NVIDIA. `MATRIX_RETOMAR_TESTE=1` libera as outras, para a prova.
 - O Windows mantém a promessa de memória de cada guardado. O Matrix não guarda mais um quando sobram
   menos de 16 GB dela.
@@ -41,6 +43,9 @@ Sai com `OK jogo=… total=…` ou `ERRO motivo`; os códigos estão no `erro` d
   A cópia da RAM só é solta com folga na placa e com o Windows dizendo que o lote voltou inteiro.
 - **Tarefa nova com o jogo parado** corrompia a memória dele: o carregador aloca antes de avisar as DLLs.
   Entre preparar e seguir, `LdrInitializeThunk` segura quem nasce.
+
+- **Exigir um quadro para parar** recusava todo jogo minimizado ou pausado em segundo plano, que é como ele está
+  quando a pessoa escolhe outro no menu. O quadro só é segurado se vier; o que decide é a placa à toa.
 
 ## A prova
 

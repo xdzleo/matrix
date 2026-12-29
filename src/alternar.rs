@@ -170,7 +170,8 @@ unsafe fn na_troca(hwnd: HWND, nosso: u32) -> bool {
     }
     let mut pid = 0u32;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    if pid == 0 || pid == nosso || InternalGetWindowText(hwnd, &mut [0u16; 2]) == 0 || crate::monitors::is_shell(hwnd) {
+    // A janela de um jogo guardado não responde a ninguém: ela volta pelo quick resume, e não pela troca de janela.
+    if pid == 0 || pid == nosso || crate::retomar::e_guardado(pid) || InternalGetWindowText(hwnd, &mut [0u16; 2]) == 0 || crate::monitors::is_shell(hwnd) {
         return false;
     }
     // As abas do Edge no Alt+Tab são janelas falsas do Explorer, uma por aba.

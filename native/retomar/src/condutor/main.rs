@@ -28,6 +28,8 @@ pub mod erro {
     pub const PROTEGIDO: i32 = 5;
     pub const RECUSOU: i32 = 6;
     pub const SEM_PECA: i32 = 7;
+    /// A pasta não deu para conferir inteira (arquivos demais, um atalho): a peça não entra, mas não se viu proteção.
+    pub const INCERTA: i32 = 8;
     pub const POUCA_RAM: i32 = 10;
     pub const DISCO_CHEIO: i32 = 11;
     pub const SEM_PLACA: i32 = 12;

@@ -246,8 +246,11 @@ impl Service {
                         if let Some(s)=active.as_mut(){
                             match s.guardavel(&pecas){
                                 Some(quem)=>if guardar(s,quem,&mut store,&events)!=Ficou::Aberto{active=None;},
-                                None=>{let _=events.send(Event::Error(format!("{} não pode ser guardado. {}",s.game.name,crate::retomar::sem_peca())));}
+                                None=>{let _=events.send(Event::Error(format!("{} não pode ser guardado. {}",s.game.name,crate::retomar::sem_peca(&pecas))));}
                             }
+                        } else {
+                            // Sem resposta, o menu ficaria ocupado para sempre.
+                            let _=events.send(Event::Error("Não há jogo aberto para guardar.".into()));
                         }
                     }
                     Some((_,Command::Biblioteca(jogos)))=>onde.receber(jogos),
@@ -312,13 +315,28 @@ impl Service {
                         pecas = crate::retomar::Pecas::default();
                         let _=events.send(Event::Preparing(game.name.clone(),launch_deadline(&game).as_secs() as u8));
                         if crate::retomar::guardado(&game.target) {
-                            let voltou=crate::retomar::voltar(&game.target).and_then(|g|Session::de_volta(&g.jogo,&game));
+                            use crate::retomar::Volta;
+                            let volta=crate::retomar::voltar(&game.target);
                             let _=events.send(Event::Guardados);
+                            let voltou=match volta {
+                                // Continua inteiro no SSD. Abrir do começo criaria um segundo processo do mesmo jogo.
+                                Volta::Continua(aviso)=>{let _=events.send(Event::Error(aviso));continue;}
+                                Volta::Voltou(g)=>{let s=Session::de_volta(&g.jogo,&game);
+                                    // Ele anda, só a janela não foi achada: a procura de sempre o adota, em vez de outro abrir.
+                                    if s.is_none()&&g.jogo.processes.iter().any(|p|Process::open(p.pid).is_some_and(|q|q.alive()&&process_times(&q).is_some_and(|t|t.0==p.created))){
+                                        let _=events.send(Event::Error(format!("{} voltou, mas a janela dele ainda não apareceu.",game.name)));continue;
+                                    }
+                                    s}
+                                Volta::Perdido=>None,
+                            };
                             if let Some(s)=voltou {
                                 if let Some(store)=store.as_mut(){
-                                    if let Err(e)=store.begin(s.saved(now())){let _=events.send(Event::Notice(e.to_string()));}
+                                    // É a mesma partida que continua: ela não conta como outra.
+                                    if let Err(e)=store.de_novo(s.saved(now())){let _=events.send(Event::Notice(e.to_string()));}
                                     let _=events.send(Event::History(store.history()));
                                 }
+                                // A janela dele é a mesma de antes, e tem de ser posta na tela outra vez.
+                                mostrada=None;olhada=None;
                                 checkpoint=Instant::now();guarda=crate::tela_cheia::Guarda::default();
                                 let _=events.send(Event::Started(game));
                                 s.resume(next_focus(),&events);
@@ -602,7 +620,7 @@ impl Service {
                 }
                 if active.is_some() { acabou=Instant::now(); }
                 if active.is_none() { sem_foco = crate::jogo_sem_foco::Sessao::default(); pecas=crate::retomar::Pecas::default(); crate::guarda_tv::alvo(0, &[]); }
-                if crate::retomar::quantos()!=0 && podei.elapsed()>=Duration::from_secs(2) {
+                if crate::retomar::ha_o_que_podar() && podei.elapsed()>=Duration::from_secs(2) {
                     podei=Instant::now();
                     let antes=crate::retomar::quantos();
                     crate::retomar::podar();
@@ -638,21 +656,32 @@ fn finish(store:&mut Option<crate::session_store::Store>,s:&Session,events:&crat
         if let Err(e)=result{let _=events.send(Event::Notice(e.to_string()));}
         let _=events.send(Event::History(store.history()));
     }
-    crate::retomar::esquecer(&s.game.target);
+    // Aberto atrás de outro, ele ainda pode ser guardado de novo, e o arquivo dele poupa quase todo o trabalho.
+    if !s.alive(){crate::retomar::esquecer(&s.game.target);}
 }
 #[derive(PartialEq)]
 enum Ficou { Aberto, Guardado, Fechado }
+/// O processo que o quick resume guarda, e se a peça está nele.
+#[derive(Clone, Copy)]
+struct Quem { pid:u32, nasceu:u64, completo:bool }
 /// Leva o jogo da sessão para o SSD. O que ficar aberto segue como estava, e a pessoa sabe por quê.
-fn guardar(s:&mut Session,(pid,nasceu):(u32,u64),store:&mut Option<crate::session_store::Store>,events:&crate::wake::Sender<Event>)->Ficou{
+fn guardar(s:&mut Session,Quem{pid,nasceu,completo}:Quem,store:&mut Option<crate::session_store::Store>,events:&crate::wake::Sender<Event>)->Ficou{
     use crate::retomar::Falha;
     let _=events.send(Event::Guardando(s.game.name.clone()));
     s.refresh();
-    match crate::retomar::guardar(s.saved(crate::session_store::now()),pid,nasceu){
+    let salvo=s.saved(crate::session_store::now());
+    // O completo que não deu certo deixa o jogo andando, como estava: o leve ainda serve, e ninguém perde nada.
+    let r=if completo{crate::retomar::guardar(salvo.clone(),pid,nasceu)}else{Err(Falha::Fica(String::new()))};
+    let r=match r{
+        Err(Falha::Fica(motivo))=>crate::retomar::guardar_leve(salvo,pid,nasceu).map_err(|e|Falha::Fica(if motivo.is_empty(){e}else{format!("{motivo}, e {e}")})),
+        r=>r,
+    };
+    match r{
         Ok(())=>{finish(store,s,events);let _=events.send(Event::Guardado(s.game.clone()));Ficou::Guardado}
         Err(Falha::Fica(motivo))=>{
-            // Da próxima vez é como sempre foi: abrir outro jogo fecha este.
-            s.nao_guarda=true;
-            let _=events.send(Event::Error(format!("Não consegui guardar {}: {motivo}. Ele continua aberto; se abrir outro jogo assim mesmo, ele fecha.",s.game.name)));
+            // Logo em seguida é como sempre foi: abrir outro jogo fecha este. Passado um tempo, tenta-se guardar de novo.
+            s.nao_guarda=Some(Instant::now());
+            let _=events.send(Event::Error(format!("Não consegui guardar {}: {motivo}. Ele continua aberto; se abrir outro jogo no próximo minuto, ele fecha.",s.game.name)));
             Ficou::Aberto
         }
         Err(Falha::Fechou(motivo))=>{
@@ -725,13 +754,18 @@ fn pasta_da_loja(steam_id: u32, target: &str) -> Option<PathBuf> {
 /// `waiting` é de onde o prazo de abertura conta: recomeça enquanto um launcher
 /// visível espera a pessoa (Batman: Arkham, configurações antes do Play).
 struct Session { game: Game, root: Option<PathBuf>, processes: Vec<Process>, last_alive: Instant, opened:Instant, waiting:Instant, started:bool, counted:Instant,
-    /// O quick resume já não deu certo com este jogo nesta abertura.
-    nao_guarda:bool }
+    /// Quando o quick resume não deu certo com este jogo. Quase sempre é do momento (uma tela de carregamento, a RAM
+    /// cheia): valer para sempre fazia o jogo fechar da próxima vez, com o que não foi salvo.
+    nao_guarda:Option<Instant> }
+/// Por quanto tempo abrir outro jogo "assim mesmo" fecha o que não pôde ser guardado.
+const ASSIM_MESMO: Duration = Duration::from_secs(60);
 impl Session {
     /// O processo que o quick resume pode levar: o da janela do jogo, com a peça dentro.
-    fn guardavel(&self,pecas:&crate::retomar::Pecas)->Option<(u32,u64)>{
-        if !crate::retomar::ligado()||self.nao_guarda||!self.started{return None;}
-        self.window().map(|t|(t.pid,t.born)).filter(|&(p,n)|pecas.pronta(p,n))
+    fn guardavel(&self,pecas:&crate::retomar::Pecas)->Option<Quem>{
+        if !crate::retomar::ligado()||self.nao_guarda.is_some_and(|t|t.elapsed()<ASSIM_MESMO)||!self.started{return None;}
+        let t=self.window()?;
+        if pecas.pronta(t.pid,t.born){return Some(Quem{pid:t.pid,nasceu:t.born,completo:true});}
+        pecas.leve_serve().then_some(Quem{pid:t.pid,nasceu:t.born,completo:false})
     }
     /// A sessão de um jogo que voltou do SSD. A janela dele reaparece um instante depois.
     fn de_volta(salvo:&crate::session_store::Active,pedido:&Game)->Option<Self>{
@@ -827,7 +861,7 @@ impl Session {
         // O emulador que já rodava: o que ele tem aberto agora é que diz o jogo.
         let emulador=processes.iter().filter_map(Process::path).find(|p|crate::emulador_aberto::sistema(p).is_some()).map(Path::to_path_buf);
         Some(Self{game:Game{target:saved.target.clone(),name:saved.name.clone(),steam_id:saved.steam_id,xbox_id:saved.xbox_id,emulador,..Default::default()},
-            root,processes,last_alive:Instant::now(),opened:Instant::now(),waiting:Instant::now(),started:true,counted:Instant::now(),nao_guarda:false})
+            root,processes,last_alive:Instant::now(),opened:Instant::now(),waiting:Instant::now(),started:true,counted:Instant::now(),nao_guarda:None})
     }
     fn launch(game: Game) -> Result<Self, String> {
         let root = if pela_loja(&game) {
@@ -837,7 +871,7 @@ impl Session {
             None // Local targets are tracked by returned handle, never by a broad folder.
         };
         let handle = if let (Some(n),Some(id))=(game.inicio,crate::inicio_steam::appid(&game.target)){crate::foco_trava::liberar();crate::inicio_steam::abrir(id,n);HANDLE::default()}else if game.target.starts_with(crate::emulators::PREFIX){crate::emulators::start(&game.target)?}else{crate::launch::start_tracked(&game.target).ok_or("Nao consegui abrir esse jogo")?};
-        let mut session = Self { game, root, processes: Vec::new(), last_alive: Instant::now(),opened:Instant::now(),waiting:Instant::now(),started:false,counted:Instant::now(),nao_guarda:false };
+        let mut session = Self { game, root, processes: Vec::new(), last_alive: Instant::now(),opened:Instant::now(),waiting:Instant::now(),started:false,counted:Instant::now(),nao_guarda:None };
         // Steam's returned process is the client or a temporary launcher, never the game.
         if !handle.is_invalid() {
             if !pela_loja(&session.game) {
