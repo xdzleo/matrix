@@ -172,7 +172,7 @@ pub fn opcoes(appid: u32, jogo: &str) -> Vec<Opcao> {
     let Some(ficha) = ficha(&steam, appid) else { return Vec::new() };
     let pasta = std::cell::OnceCell::new();
     let v = filtrar(&ficha, jogo, |exe| {
-        pasta.get_or_init(|| crate::installed::steam_games().into_iter().find(|g| g.app_id == appid).map(|g| g.install_dir))
+        pasta.get_or_init(|| crate::installed::steam_game_by_id(appid).map(|g| g.install_dir))
             // Pela rede, a resposta demorava segundos (visto com o Elden Ring): o extra fica de fora.
             .as_ref().filter(|p| !crate::jogos_no_disco::em_outro_pc(p)).is_some_and(|p| p.join(exe.replace('/', "\\")).is_file())
     });
@@ -186,7 +186,7 @@ pub fn executavel(appid: u32, numero: Option<u32>) -> Option<PathBuf> {
     let n = numero.or_else(|| filtrar(&ficha, "", |_| false).first().map(|o| o.numero))?;
     let raiz = ficha.em("appinfo").unwrap_or(&ficha);
     let exe = raiz.em("config")?.em("launch")?.em(&n.to_string())?.dito("executable").replace('/', "\\");
-    let pasta = crate::installed::steam_games().into_iter().find(|g| g.app_id == appid)?.install_dir;
+    let pasta = crate::installed::steam_game_by_id(appid)?.install_dir;
     if exe.is_empty() || crate::jogos_no_disco::em_outro_pc(&pasta) { return None; }
     Some(pasta.join(exe.trim_start_matches('\\'))).filter(|p| p.is_file())
 }

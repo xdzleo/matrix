@@ -412,7 +412,7 @@ fn preparar(dir: &Path) -> Option<Achado> {
 
 fn dir_do_jogo(nome: &str, alvo: &str, steam: u32) -> Option<PathBuf> {
     let exe = if steam != 0 {
-        let pasta = crate::installed::steam_games().into_iter().find(|j| j.app_id == steam)?.install_dir;
+        let pasta = crate::installed::steam_game_by_id(steam)?.install_dir;
         crate::renodx::executavel_do_jogo(&pasta, nome, None)?
     } else { Some(PathBuf::from(alvo)).filter(|p| p.is_file())? };
     exe.parent().map(Path::to_path_buf)

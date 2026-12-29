@@ -92,10 +92,10 @@ impl Servico {
         let (saida, rx) = std::sync::mpsc::channel();
         let _ = std::thread::Builder::new().name("matrix-dlss5-ficha".into()).spawn(move || for c in entrada {
             let estado = match c {
-                Comando::Consultar(j) => consultar(&j),
-                Comando::Instalar(j) => mexer(&j, Faz::Instalar),
-                Comando::Remover(j) => mexer(&j, Faz::Remover),
-                Comando::Ligar(j, liga) => ligar(&j, liga),
+                Comando::Consultar(j) => consultar(&j.com_pasta()),
+                Comando::Instalar(j) => mexer(&j.com_pasta(), Faz::Instalar),
+                Comando::Remover(j) => mexer(&j.com_pasta(), Faz::Remover),
+                Comando::Ligar(j, liga) => ligar(&j.com_pasta(), liga),
             };
             if saida.send(estado).is_err() { break; }
             crate::wake::notify();

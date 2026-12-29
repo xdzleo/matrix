@@ -6639,7 +6639,7 @@ unsafe fn run() -> windows::core::Result<()> {
                         let (nome, alvo, steam, tx) = (game.name.clone(), game.target.clone(), game.steam_id, overlay_tx.clone());
                         let _ = std::thread::Builder::new().name("vitrine-overlay".into()).spawn(move || {
                             let (pasta, exe) = if steam != 0 {
-                                (installed::steam_games().into_iter().find(|j| j.app_id == steam).map(|j| j.install_dir), None)
+                                (installed::steam_game_by_id(steam).map(|j| j.install_dir), None)
                             } else {
                                 let caminho = std::path::PathBuf::from(&alvo);
                                 if caminho.is_file() { (caminho.parent().map(saves::raiz_do_jogo), Some(caminho)) } else { (None, None) }
@@ -17389,8 +17389,9 @@ fn jogo_de_renodx(lib: &library::Library, g: usize) -> renodx::Jogo {
     // varrer a pasta aqui travava a ficha (ver `renodx::consultar`).
     let steam_id = if lib.source[g] == library::Source::Steam { lib.title_id[g] as u32 } else { 0 };
     let (pasta, exe) = if lib.source[g] == library::Source::Steam && steam_id != 0 {
-        // Jogo da Steam: a pasta é a do `appmanifest` (o alvo é um `steam://`).
-        (installed::steam_game_by_id(steam_id).map(|j| j.install_dir), None)
+        // Jogo da Steam: a pasta é a do `appmanifest`, e quem a procura é o serviço (`Jogo::com_pasta`). Aqui
+        // é a tela: com a biblioteca num PC desligado, a ficha congelava por 21 s.
+        (None, None)
     } else {
         let caminho = std::path::Path::new(&alvo);
         if caminho.is_file() {

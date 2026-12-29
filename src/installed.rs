@@ -211,21 +211,27 @@ pub fn steam_root() -> Option<PathBuf> {
 /// sempre e remover repetição é mais barato que descobrir qual versão escreveu
 /// o arquivo.
 pub fn steam_libraries(root: &Path) -> Vec<PathBuf> {
+    let mut out = steam_bibliotecas_ditas(root);
+    out.retain(|path| path.is_dir());
+    out
+}
+
+/// As mesmas, só pelo que está escrito: não pergunta a nenhuma se ela existe.
+fn steam_bibliotecas_ditas(root: &Path) -> Vec<PathBuf> {
     let mut out = vec![root.join("steamapps")];
 
     let list = root.join("steamapps").join("libraryfolders.vdf");
     if let Ok(text) = std::fs::read_to_string(&list) {
         for pair in parse_vdf(&text) {
             if pair.key.eq_ignore_ascii_case("path") {
-                let apps = PathBuf::from(pair.value.replace("\\\\", "\\")).join("steamapps");
+                // As barras já vêm simples do `parse_vdf`: trocar de novo comia uma do `\\pc\jogos`.
+                let apps = PathBuf::from(&pair.value).join("steamapps");
                 if !out.contains(&apps) {
                     out.push(apps);
                 }
             }
         }
     }
-
-    out.retain(|path| path.is_dir());
     out
 }
 
@@ -385,8 +391,15 @@ pub fn steam_game_by_id(app_id: u32) -> Option<Game> {
     if app_id == 0 {
         return None;
     }
-    let root = steam_root()?;
-    steam_game_in(&steam_libraries(&root), app_id)
+    steam_game_nas(steam_bibliotecas_ditas(&steam_root()?), app_id)
+}
+
+/// PRIMEIRO OS DISCOS DAQUI. Uma biblioteca em outro PC que está desligado prende por 21 s quem pergunta
+/// por ela (medido: é o prazo do Windows), e o jogo quase sempre está num disco deste. Ela só é
+/// consultada quando ele não está em nenhum.
+fn steam_game_nas(bibliotecas: Vec<PathBuf>, app_id: u32) -> Option<Game> {
+    let (fora, daqui): (Vec<_>, Vec<_>) = bibliotecas.into_iter().partition(|b| crate::jogos_no_disco::em_outro_pc(b));
+    steam_game_in(&daqui, app_id).or_else(|| steam_game_in(&fora, app_id))
 }
 
 /// A primeira biblioteca (na ordem de `steam_libraries`) com o jogo instalado.
@@ -776,6 +789,44 @@ mod tests {
         assert!(steam_game_in(&libs, 71).is_none());
         assert!(steam_game_by_id(0).is_none());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `cargo test ... medida_do_pc_desligado -- --ignored --nocapture`: cinco PCs que não existem, um por
+    /// vez para cada jeito de procurar (o Windows lembra por uns segundos do que não respondeu).
+    #[test]
+    #[ignore]
+    fn medida_do_pc_desligado() {
+        let raiz = std::env::temp_dir().join(format!("matrix-steam-medida-{}", std::process::id()));
+        std::fs::create_dir_all(raiz.join("steamapps")).unwrap();
+        let medir = |de: u8, f: fn(Vec<PathBuf>)| -> Vec<u128> {
+            (0..5u8).map(|n| std::thread::spawn({
+                let v = vec![raiz.join("steamapps"), PathBuf::from(format!(r"\\192.0.2.{}\jogos\steamapps", de + n))];
+                move || { let t = std::time::Instant::now(); f(v); t.elapsed().as_millis() }
+            })).collect::<Vec<_>>().into_iter().map(|t| t.join().unwrap()).collect()
+        };
+        println!("perguntar a todas: {:?} ms", medir(10, |mut v| v.retain(|p| p.is_dir())));
+        println!("separar as daqui:  {:?} ms", medir(30, |v| { let _ = v.into_iter().partition::<Vec<_>, _>(|b| crate::jogos_no_disco::em_outro_pc(b)); }));
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    /// Com uma biblioteca num PC que não responde (192.0.2.1 é reservado: não existe), o jogo dos discos
+    /// daqui é achado na hora, e nos dois jeitos de ordenar.
+    #[test]
+    fn o_pc_desligado_nao_atrasa_o_jogo_daqui() {
+        let raiz = std::env::temp_dir().join(format!("matrix-steam-rede-{}", std::process::id()));
+        let apps = raiz.join("steamapps");
+        std::fs::create_dir_all(apps.join("common").join("Daqui")).unwrap();
+        std::fs::write(apps.join("appmanifest_77.acf"), "\"AppState\"\n{\n\"appid\" \"77\"\n\"name\" \"Daqui\"\n\"installdir\" \"Daqui\"\n\"StateFlags\" \"4\"\n}\n").unwrap();
+        std::fs::write(apps.join("libraryfolders.vdf"), "\"libraryfolders\"\n{\n\"0\"\n{\n\"path\" \"\\\\\\\\192.0.2.1\\\\jogos\"\n}\n}\n").unwrap();
+        let ditas = steam_bibliotecas_ditas(&raiz);
+        assert_eq!(ditas.len(), 2, "{ditas:?}");
+        assert!(crate::jogos_no_disco::em_outro_pc(&ditas[1]), "{ditas:?}");
+        for b in [ditas.clone(), ditas.into_iter().rev().collect()] {
+            let t = std::time::Instant::now();
+            assert_eq!(steam_game_nas(b, 77).map(|g| g.name).as_deref(), Some("Daqui"));
+            assert!(t.elapsed() < std::time::Duration::from_secs(2), "esperou a rede: {:?}", t.elapsed());
+        }
+        let _ = std::fs::remove_dir_all(&raiz);
     }
 }
 
