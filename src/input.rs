@@ -708,6 +708,77 @@ fn guia(queue: &EventQueue, at: u64, fonte: u8) {
     queue.push(InputEvent::new(Kind::Guide, at));
 }
 
+/* A LEITURA PRINCIPAL PODE FICAR MUDA SEM CAIR: o GameInput continua dizendo que o controle está ligado
+ * e não entrega mais nada. As vigias do botão central já leem o mesmo controle por outro caminho; o
+ * aperto que elas veem e ela não é a prova, e aí a leitura troca de caminho. */
+/// O último aperto visto por uma vigia: o instante (QPC) nos bits altos e a origem nos três de baixo.
+static VISTO: AtomicU64 = AtomicU64::new(0);
+/// A origem que não é um lugar do XInput: o controle da Sony, lido direto.
+const DA_SONY: u8 = 4;
+const MUDA_DEPOIS_MS: u64 = 400;
+/// Um controle reserva parado há isto pode dar lugar a outro.
+const CONFERIR_RESERVA: std::time::Duration = std::time::Duration::from_millis(500);
+
+fn vi_aperto(origem: u8) {
+    VISTO.store(qpc() << 3 | u64::from(origem), Ordering::Release);
+}
+
+/// O aperto que a vigia viu já devia ter chegado aqui, e nada chegou? Devolve de onde ele veio.
+fn leitura_muda(visto: u64, desde: u64, ultima: u64, agora: u64, por_segundo: u64) -> Option<u8> {
+    let (quando, ms) = (visto >> 3, por_segundo / 1000);
+    (visto != 0 && quando > desde && agora.saturating_sub(quando) >= MUDA_DEPOIS_MS * ms && ultima.saturating_add(100 * ms) < quando).then_some((visto & 7) as u8)
+}
+
+/// Outro lugar do XInput foi apertado depois de `desde`?
+fn outro_lugar(visto: u64, desde: u64, meu: u32) -> bool {
+    let de = (visto & 7) as u32;
+    visto >> 3 > desde && de < 4 && de != meu
+}
+
+/// O GameInput espiado enquanto a leitura está num caminho reserva. Sem isto, quem caía na reserva
+/// por um instante ficava nela até o aparelho de lá sumir, mesmo mudo ou parado.
+struct Espia {
+    p: *mut std::ffi::c_void,
+    /// Veio de uma leitura muda: a última guardada não conta, só uma nova.
+    so_nova: bool,
+    olhada: std::time::Instant,
+}
+impl Espia {
+    unsafe fn nova(so_nova: bool) -> Self {
+        let mut e = Self { p: vgi_open(), so_nova, olhada: std::time::Instant::now() };
+        if so_nova { e.leu(); }
+        e
+    }
+    unsafe fn leu(&mut self) -> bool {
+        if self.p.is_null() { self.p = vgi_open(); }
+        if self.p.is_null() { return false; }
+        let mut estado = GameInputState::default();
+        let mut alguma = false;
+        for _ in 0..256 {
+            match vgi_read(self.p, &mut estado) {
+                1 => alguma = true,
+                n => {
+                    // O controle dela saiu: recomeça na próxima olhada, e o que vier já é novo.
+                    if n < 0 { vgi_close(self.p); self.p = std::ptr::null_mut(); self.so_nova = false; }
+                    break;
+                }
+            }
+        }
+        alguma
+    }
+    /// Já é hora de olhar de novo?
+    fn hora(&mut self) -> bool {
+        if self.olhada.elapsed() < CONFERIR_RESERVA { return false; }
+        self.olhada = std::time::Instant::now();
+        true
+    }
+}
+impl Drop for Espia {
+    fn drop(&mut self) {
+        if !self.p.is_null() { unsafe { vgi_close(self.p) } }
+    }
+}
+
 const GUIA_PROCURA: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Sem nenhum controle no XInput não há guia para ler: a vigia só volta na próxima procura, em
@@ -737,6 +808,7 @@ unsafe fn vigiar_guia(queue: &EventQueue, stop: &AtomicBool) {
     }
     let mut segurado: [Segurado; 4] = Default::default();
     let mut ligado = [false; 4];
+    let mut apertado = [false; 4];
     let mut procurado: Option<std::time::Instant> = None;
     while !stop.load(Ordering::Acquire) {
         // Controle desligado é conferido uma vez por segundo; ligado, a cada 8 ms.
@@ -750,6 +822,9 @@ unsafe fn vigiar_guia(queue: &EventQueue, stop: &AtomicBool) {
             let mut state = XINPUT_STATE::default();
             ligado[slot] = ler(slot as u32, &mut state) == 0;
             let down = ligado[slot] && state.Gamepad.wButtons.0 & 0x0400 != 0;
+            let algum = ligado[slot] && state.Gamepad.wButtons.0 & !0x0400 != 0;
+            if algum && !apertado[slot] { vi_aperto(slot as u8); }
+            apertado[slot] = algum;
             // O toque sai do `Segurado`, ao soltar.
             segurado[slot].update(down && !bloqueado, qpc(), queue, FONTE_VIGIA);
         }
@@ -776,12 +851,17 @@ unsafe fn vigiar_guia_sony(queue: &EventQueue, stop: &AtomicBool) {
         let Ok(event) = CreateEventW(None, true, false, None) else { return };
         let mut report = vec![0u8; controle.report_len];
         let mut segurado = Segurado::default();
+        let mut apertado = false;
         while vale() {
             // Só o estado de agora interessa: o que se juntou nos 8 ms sai da fila do Windows.
             let _ = HidD_FlushQueue(controle.handle);
             match controle.ler(event, &mut report) {
                 Leitura::Dados(n) => {
-                    let baixo = sony_estado(controle.product, controle.report_len, &report[..n]).is_some_and(|(_, guia)| guia);
+                    let estado = sony_estado(controle.product, controle.report_len, &report[..n]);
+                    let baixo = estado.as_ref().is_some_and(|(_, guia)| *guia);
+                    let algum = estado.is_some_and(|(b, _)| b.botoes != 0);
+                    if algum && !apertado { vi_aperto(DA_SONY); }
+                    apertado = algum;
                     segurado.update(baixo, qpc(), queue, FONTE_VIGIA);
                 }
                 Leitura::Nada => {}
@@ -793,15 +873,19 @@ unsafe fn vigiar_guia_sony(queue: &EventQueue, stop: &AtomicBool) {
     }
 }
 
-unsafe fn run_gameinput(queue:&EventQueue,stats:&Stats,stop:&AtomicBool,nav:&mut Navigator)->bool {
-    let p=vgi_open();if p.is_null(){return false;}
+/// Como a leitura pelo GameInput acabou.
+enum Saida { Nada, Acabou, Muda(u8) }
+
+unsafe fn run_gameinput(queue:&EventQueue,stats:&Stats,stop:&AtomicBool,nav:&mut Navigator)->Saida {
+    let p=vgi_open();if p.is_null(){return Saida::Nada;}
     let mut state=GameInputState::default();
     if vgi_read(p,&mut state)!=1 {
         // The device enumeration callback may not have delivered its initial report yet.
         vgi_wait(p,250);
         // Só controles de outra tela ligados: fica aqui, parado, sem cair no XInput.
-        if vgi_read(p,&mut state)!=1 && !ALGUM_BLOQUEADO.load(Ordering::Acquire) {vgi_close(p);return false;}
+        if vgi_read(p,&mut state)!=1 && !ALGUM_BLOQUEADO.load(Ordering::Acquire) {vgi_close(p);return Saida::Nada;}
     }
+    let desde=qpc();let mut ultima=desde;let mut saida=Saida::Acabou;
     stats.set_source(Source::GameInput);
     let mut sony=u32::MAX;let mut at_previous=0;let mut fresh=true;let mut segurado=Segurado::default();
     *nav=Navigator::default();
@@ -811,6 +895,7 @@ unsafe fn run_gameinput(queue:&EventQueue,stats:&Stats,stop:&AtomicBool,nav:&mut
         // consumer drained a backlog. GameInput timestamps are microseconds.
         let at=if fresh {now.saturating_sub(api_now.saturating_sub(state.timestamp).saturating_mul(qpc_frequency())/1_000_000)}else{now};
         if fresh {
+            ultima=now;
             publicar(Bruto{botoes:state.buttons,lx:state.x,ly:state.y,rx:state.rx,ry:state.ry,lt:state.left_trigger,rt:state.right_trigger,ligado:true});
             stats.record(if at_previous==0{0}else{state.timestamp.saturating_sub(at_previous).saturating_mul(qpc_frequency())/1_000_000});at_previous=state.timestamp;
             if sony!=state.sony {sony=state.sony;SONY_NO_GAMEINPUT.store(sony!=0,Ordering::Release);queue.push(InputEvent::new(Kind::ControllerChanged(if sony!=0 {crate::controller_glyphs::Family::PlayStation}else{crate::controller_glyphs::Family::Xbox}),at));}
@@ -830,12 +915,16 @@ unsafe fn run_gameinput(queue:&EventQueue,stats:&Stats,stop:&AtomicBool,nav:&mut
         let next=vgi_read(p,&mut state);
         if next<0{break;}
         fresh=next==1;
+        // Com controle em outra tela, o aperto visto pode ser do que não manda aqui.
+        if !fresh && !ALGUM_BLOQUEADO.load(Ordering::Acquire) {
+            if let Some(de)=leitura_muda(VISTO.load(Ordering::Acquire),desde,ultima,qpc(),qpc_frequency()) {saida=Saida::Muda(de);break;}
+        }
         // Com o guia apertado, acorda a cada 8 ms: é assim que o segurado é medido.
         if !fresh {vgi_wait(p,if nav.latched.is_some()||guia_baixo||nav.gatilho_segurado(){8}else{250});}
     }
     SONY_NO_GAMEINPUT.store(false,Ordering::Release);
     publicar(Bruto::default());
-    nav.publish_axis(0.,0.,qpc(),queue);*nav=Navigator::default();vgi_close(p);true
+    nav.publish_axis(0.,0.,qpc(),queue);*nav=Navigator::default();vgi_close(p);saida
 }
 
 pub fn spawn(queue: Arc<EventQueue>, stats: Arc<Stats>) -> InputShutdown {
@@ -865,23 +954,32 @@ pub fn spawn(queue: Arc<EventQueue>, stats: Arc<Stats>) -> InputShutdown {
             let mut hid_usable = true;
 
             while !stop.load(Ordering::Acquire) {
-                if run_gameinput(&queue,&stats,&stop,&mut state) {continue;}
-                let hid = if hid_usable { HidGamepad::find() } else { None };
+                let muda = match run_gameinput(&queue,&stats,&stop,&mut state) {
+                    Saida::Acabou => continue,
+                    Saida::Nada => None,
+                    Saida::Muda(de) => Some(de),
+                };
+                let hid = match muda {
+                    Some(DA_SONY) => HidGamepad::find_que(|c| c.family == crate::controller_glyphs::Family::PlayStation),
+                    Some(_) => None,
+                    None if hid_usable => HidGamepad::find(),
+                    None => None,
+                };
 
                 if let Some(device) = hid {
                     stats.set_source(Source::Hid);
                     queue.push(InputEvent::new(Kind::ControllerChanged(device.family),qpc()));
                     let before = stats.reports();
-                    device.run(&queue, &stats, &stop, &mut state);
+                    device.run(&queue, &stats, &stop, &mut state, &mut Espia::nova(muda.is_some()));
                     queue.push(InputEvent::new(Kind::Axis{x:0.,y:0.},qpc()));
                     state=Navigator::default();
                     if stats.reports() == before {
                         hid_usable = false;
                     }
-                } else if let Some(slot) = xinput_present() {
+                } else if let Some(slot) = lugar_do_xinput() {
                     stats.set_source(Source::XInput);
                     queue.push(InputEvent::new(Kind::ControllerChanged(crate::controller_glyphs::Family::Xbox),qpc()));
-                    run_xinput(&queue, &stats, &stop, &mut state, slot);
+                    run_xinput(&queue, &stats, &stop, &mut state, slot, &mut Espia::nova(muda.is_some()));
                     queue.push(InputEvent::new(Kind::Axis{x:0.,y:0.},qpc()));
                     state=Navigator::default();
                 } else {
@@ -1161,6 +1259,15 @@ unsafe fn xinput_present() -> Option<u32> {
     (0..4).find(|&slot| XInputGetState(slot, &mut state) == 0)
 }
 
+/// O lugar do último controle apertado, se ainda está ligado; senão, o primeiro ligado.
+unsafe fn lugar_do_xinput() -> Option<u32> {
+    let visto = VISTO.load(Ordering::Acquire);
+    let de = (visto & 7) as u32;
+    let mut state = XINPUT_STATE::default();
+    if visto != 0 && de < 4 && XInputGetState(de, &mut state) == 0 { return Some(de); }
+    xinput_present()
+}
+
 /// Lê o primeiro slot conectado, na cadência do temporizador.
 ///
 /// POR QUE UM TEMPORIZADOR DE ALTA RESOLUÇÃO E NÃO `Sleep(1)`: a granularidade
@@ -1179,7 +1286,10 @@ unsafe fn run_xinput(
     stop: &AtomicBool,
     navigator: &mut Navigator,
     slot: u32,
+    espia: &mut Espia,
 ) {
+    let desde = qpc();
+    let mut parado = true;
     let timer = match CreateWaitableTimerExW(
         None,
         None,
@@ -1252,6 +1362,12 @@ unsafe fn run_xinput(
         navigator.gatilhos(state.Gamepad.bLeftTrigger as f32 / 255., state.Gamepad.bRightTrigger as f32 / 255., qpc(), queue);
         if state.dwPacketNumber == previous_packet {
             if let Some(direction)=navigator.latched {navigator.step(direction,qpc(),queue);}
+            // Só larga este com tudo solto: trocar no meio de um aperto o faria valer duas vezes.
+            if parado && espia.hora() && (espia.leu() || outro_lugar(VISTO.load(Ordering::Acquire), desde, slot)) {
+                publicar(Bruto::default());
+                navigator.release();
+                break;
+            }
             continue;
         }
         previous_packet = state.dwPacketNumber;
@@ -1268,6 +1384,8 @@ unsafe fn run_xinput(
 
         let pad = &state.Gamepad;
         let buttons = pad.wButtons.0 as u32;
+        parado = buttons == 0 && pad.bLeftTrigger < TRIGGER_ON && pad.bRightTrigger < TRIGGER_ON
+            && (pad.sThumbLX as f32).hypot(pad.sThumbLY as f32) < STICK_RELEASE * 32767.;
         {
             let eixo = |v: i16| (v as f32 / 32767.).clamp(-1., 1.);
             publicar(Bruto { botoes: de_xinput(pad.wButtons.0), lx: eixo(pad.sThumbLX), ly: -eixo(pad.sThumbLY), rx: eixo(pad.sThumbRX), ry: -eixo(pad.sThumbRY),
@@ -1635,7 +1753,9 @@ impl HidGamepad {
         stats: &Stats,
         stop: &AtomicBool,
         navigator: &mut Navigator,
+        espia: &mut Espia,
     ) {
+        let (desde, mut parado) = (qpc(), true);
         let event = match CreateEventW(None, true, false, None) {
             Ok(event) => event,
             Err(_) => return,
@@ -1649,6 +1769,10 @@ impl HidGamepad {
         let mut direito_vale = None;
 
         while !stop.load(Ordering::Acquire) {
+            /* HÁ APARELHO QUE SE DIZ CONTROLE E NUNCA FALA. Esperar por ele prendia a leitura, e o
+             * controle de verdade ligado depois não era visto até o Matrix abrir de novo. */
+            if parado && espia.hora() && (espia.leu() || outro_lugar(VISTO.load(Ordering::Acquire), desde, u32::MAX)
+                || previous_at == 0 && xinput_present().is_some()) { break; }
             let transferred = match self.ler(event, &mut report) {
                 Leitura::Dados(n) => n,
                 Leitura::Nada => continue,
@@ -1679,6 +1803,7 @@ impl HidGamepad {
              * controle do PS5 andava nos menus e, na área de trabalho e nos aplicativos, não
              * mexia nada (nem o cursor, nem o clique, nem o teclado). */
             publicar(estado);
+            parado = estado.botoes == 0 && estado.lt < 0.2 && estado.rt < 0.2 && estado.lx.hypot(estado.ly) < STICK_RELEASE;
 
             match direcional(estado.botoes) {
                 Some(direction) => navigator.step(direction, at, queue),
@@ -1776,6 +1901,51 @@ mod tests {
             println!("{:.3} milhões de ciclos por segundo", (ciclos() - antes) as f64 / 4e6);
         }
         stop.store(true, Ordering::Release);
+    }
+
+    #[test]
+    fn a_leitura_so_e_muda_com_um_aperto_que_nao_chegou() {
+        let (seg, ms) = (10_000_000u64, 10_000u64);
+        let visto = (1000 * ms) << 3 | 2;
+        assert_eq!(leitura_muda(0, 0, 0, 9000 * ms, seg), None, "ninguém apertou nada");
+        assert_eq!(leitura_muda(visto, 500 * ms, 500 * ms, 1399 * ms, seg), None, "ainda pode chegar");
+        assert_eq!(leitura_muda(visto, 500 * ms, 500 * ms, 1400 * ms, seg), Some(2), "não chegou");
+        assert_eq!(leitura_muda(visto, 500 * ms, 990 * ms, 9000 * ms, seg), None, "chegou um pouco antes da vigia");
+        assert_eq!(leitura_muda(visto, 500 * ms, 1004 * ms, 9000 * ms, seg), None, "chegou um pouco depois");
+        assert_eq!(leitura_muda(visto, 1100 * ms, 1100 * ms, 9000 * ms, seg), None, "aperto de antes de começar");
+        assert_eq!((outro_lugar(visto, 0, 2), outro_lugar(visto, 0, 1), outro_lugar(visto, 2000 * ms, 1)), (false, true, false));
+        assert!(!outro_lugar((1000 * ms) << 3 | u64::from(DA_SONY), 0, 1), "o da Sony não é do XInput");
+    }
+
+    /// Com um controle virtual (`scripts/controle-perdido-smoke.py` aperta os botões): mostra por onde cada
+    /// aperto chegou. `calar`/`falar` na entrada deixam o GameInput mudo com o controle ligado.
+    #[test]
+    #[ignore]
+    fn controle_perdido_ao_vivo() {
+        use std::io::BufRead;
+        let (fila, stats) = (EventQueue::new(), Stats::new());
+        let parar = spawn(fila.clone(), stats.clone());
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || for l in std::io::stdin().lock().lines().map_while(Result::ok) { let _ = tx.send(l); });
+        let ate = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        println!("pronto");
+        while std::time::Instant::now() < ate {
+            while let Some(e) = fila.pop() {
+                if matches!(e.kind, Kind::Move(_)) { println!("chegou {:?} por {:?}", e.kind, stats.snapshot().source); }
+            }
+            match rx.try_recv().as_deref() {
+                Ok("fim") => break,
+                Ok("calar") => {
+                    let ids: Vec<u8> = controles().iter().flat_map(|c| (0..32).map(|i| u8::from_str_radix(&c.id[i * 2..i * 2 + 2], 16).unwrap()).collect::<Vec<_>>()).collect();
+                    unsafe { vgi_block(ids.as_ptr(), (ids.len() / 32) as u32) };
+                    println!("calado {}", ids.len() / 32);
+                }
+                Ok("falar") => { unsafe { vgi_block(std::ptr::null(), 0) }; println!("falando"); }
+                _ => {}
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        parar.signal();
     }
 
     #[test]
