@@ -669,6 +669,12 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
                 ),
             }
         }
+        (Section::Tela, i) if i > screen_choices(ui).len() + 18 => (
+            "B na tela inicial abre a área de trabalho",
+            "No começo da tela inicial e sem jogo aberto, o B esconde o Matrix, em qualquer tema. O botão Xbox ou PS traz de volta.",
+            icon::MONITOR,
+            End::Toggle(ui.b_area),
+        ),
         (Section::Tela, i) if i > screen_choices(ui).len() + 17 => (
             "Tela cheia sem borda no lugar da exclusiva",
             "Nos jogos Unreal e Unity abertos pelo Matrix. A imagem é a mesma, e o menu, os avisos e o Alt+Tab do Matrix aparecem por cima do jogo.",
@@ -956,7 +962,7 @@ pub fn action_count(section: Section, ui: &UiState) -> usize {
     match section {
         Section::Fontes => FONTES_ACTIONS + ui.sources.len(),
         Section::Xbox => XBOX_ACTIONS + ui.loja_contas.len() + ui.xbox_contas.len(),
-        Section::Tela => screen_choices(ui).len() + 19,
+        Section::Tela => screen_choices(ui).len() + 20,
         Section::Bloqueio => ui.tranca.bloqueio.len(),
         Section::Energia => ui.tranca.energia.len(),
         Section::Controle => section.actions() + ui.aparelhos.len() + crate::baterias::sem_linha(&ui.aparelhos, &ui.baterias).count(),

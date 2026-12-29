@@ -41,6 +41,7 @@ pub fn vivo(ui: &UiState) -> bool { laminas(ui) && blades::vivo(ui) }
 pub fn camadas(ui: &UiState) -> u8 { rota!(ui, camadas(ui)) }
 pub fn abrir_no_som(ui: &mut UiState) { rota!(ui, abrir_no_som(ui)) }
 pub fn abriu_a_ficha(ui: &mut UiState, abriu: bool) { rota!(ui, abriu_a_ficha(ui, abriu)) }
+pub fn lugar(ui: &UiState) -> [usize; 4] { rota!(ui, lugar(ui)) }
 pub fn passo(ui: &mut UiState, i: Input, menu: bool, aberto: bool) -> Action { rota!(ui, passo(ui, i, menu, aberto)) }
 pub fn passo_do_guia(ui: &mut UiState, i: Input, aberto: bool) -> Action { rota!(ui, passo_do_guia(ui, i, aberto)) }
 pub fn passo_da_ficha(ui: &mut UiState, cima: u32, baixo: u32, esquerda: u32, direita: u32, abas: i32, aceitar: bool) -> bool {
