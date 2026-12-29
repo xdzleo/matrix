@@ -3962,7 +3962,8 @@ unsafe fn run() -> windows::core::Result<()> {
     // Os ports já montados ficam onde nasceram, mesmo com a pasta de downloads trocada.
     let recomps: Vec<_> = prefs_download.pastas_de_jogos(&raiz_vitrine).into_iter().map(|p| p.join("Recomp")).collect();
     let pasta_do_recomp = jogos_abertura::Pergunta::nova(move || recomps.into_iter().find(|p| std::fs::read_dir(p).is_ok_and(|mut d| d.next().is_some())));
-    let so_a_de_verdade = shot.is_some() || background_test || console_test || frame_limit.is_some() || bench_entrada > 0;
+    // `MATRIX_ABERTURA_DE_VERDADE`: um teste do programa inteiro que quer a abertura como a da pessoa.
+    let so_a_de_verdade = std::env::var_os("MATRIX_ABERTURA_DE_VERDADE").is_none() && (shot.is_some() || background_test || console_test || frame_limit.is_some() || bench_entrada > 0);
     let jogos_abertura::Abertura { steam: jogos_steam, daqui: mut jogos_daqui, mut steam_pendente, mut daqui_pendente } = varredura.para_a_abertura(so_a_de_verdade);
     let pasta_do_recomp = pasta_do_recomp.resposta().flatten().unwrap_or_else(|| pasta_download.join("Recomp"));
     let mut game_roots = jogos_abertura::pastas_de_jogos(&jogos_steam, &jogos_daqui);
