@@ -963,6 +963,23 @@ impl Execucao {
         }
     }
 
+    /// Com um jogo aberto, o instalador e tudo o que ele abriu ficam só com o processador que
+    /// sobra; sem jogo, voltam ao normal. Pelo job: vale para os que ainda vão nascer.
+    pub fn ceder(&self, sim: bool) {
+        let Some(job) = self.job else { return };
+        unsafe {
+            let mut limite = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            let tamanho = std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
+            let onde = &mut limite as *mut _ as *mut core::ffi::c_void;
+            if QueryInformationJobObject(job, JobObjectExtendedLimitInformation, onde, tamanho, None).is_err() {
+                return;
+            }
+            limite.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PRIORITY_CLASS;
+            limite.BasicLimitInformation.PriorityClass = if sim { IDLE_PRIORITY_CLASS } else { NORMAL_PRIORITY_CLASS }.0;
+            let _ = SetInformationJobObject(job, JobObjectExtendedLimitInformation, onde, tamanho);
+        }
+    }
+
     pub fn desistiu(&self) -> Option<String> {
         self.estado.desistiu.lock().ok().and_then(|g| g.clone())
     }

@@ -303,6 +303,7 @@ mod arte_cheia;
 mod artes_loja;
 mod deep_link;
 mod hatch;
+mod freearc;
 mod instalador;
 mod imagem_disco;
 #[cfg(test)]
