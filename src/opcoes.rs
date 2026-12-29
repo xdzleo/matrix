@@ -200,6 +200,39 @@ impl Juntando {
     }
 }
 
+/// As opções de um catálogo inteiro, em pedaços para o disco (ver `catalogo_guardado`).
+pub struct Pedacos<'a> { textos: &'a Textos, jogos: &'a [&'a Opcoes] }
+
+impl<'a> Pedacos<'a> {
+    /// Nada quando os jogos não são todos de um catálogo montado de uma vez.
+    pub fn de(jogos: &'a [&'a Opcoes]) -> Option<Self> {
+        let textos = jogos.first()?.de.as_ref()?;
+        jogos.iter().all(|o| o.de.as_ref().is_some_and(|d| Arc::ptr_eq(d, textos))).then_some(Self { textos, jogos })
+    }
+
+    pub fn blocos(&self) -> &'a [Vec<u8>] { self.textos.blocos.inteiros() }
+
+    /// Os nomes repetidos, onde está cada opção, e de qual a qual vai cada jogo.
+    pub fn tabelas(&self) -> [Vec<u8>; 3] {
+        let mut nomes = Vec::new();
+        por_tamanho(&mut nomes, self.textos.nomes.len());
+        for n in &self.textos.nomes { por_texto(&mut nomes, n); }
+        let onde = self.textos.onde.iter().flat_map(|o| o.to_le_bytes()).collect();
+        [nomes, onde, self.jogos.iter().flat_map(|o| [o.ini, o.fim]).flat_map(u32::to_le_bytes).collect()]
+    }
+
+    /// O contrário de `tabelas` e `blocos`. Nada quando os números não cabem uns nos outros.
+    pub fn voltar(jogos: usize, [nomes, onde, trechos]: &[Vec<u8>; 3], blocos: Vec<Vec<u8>>) -> Option<Vec<Opcoes>> {
+        let quatro = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        let mut em = 0;
+        let nomes = (0..tirar_tamanho(nomes, &mut em)).map(|_| tirar_texto(nomes, &mut em).into()).collect();
+        let onde: Vec<u32> = onde.chunks_exact(4).map(quatro).collect();
+        if trechos.len() != jogos * 8 || trechos.chunks_exact(8).any(|t| quatro(t) > quatro(&t[4..]) || quatro(&t[4..]) as usize > onde.len()) { return None; }
+        let de = Arc::new(Textos { blocos: Blocos::de_inteiros(blocos), nomes, onde });
+        Some(trechos.chunks_exact(8).map(|t| Opcoes { de: Some(de.clone()), ini: quatro(t), fim: quatro(&t[4..]) }).collect())
+    }
+}
+
 impl Textos {
     fn nome(&self, n: usize) -> &str { self.nomes.get(n).map_or("", |n| n) }
 

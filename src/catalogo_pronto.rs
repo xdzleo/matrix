@@ -47,12 +47,14 @@ pub struct Peca {
 
 impl Pronto {
     pub fn novo(titulos: Arc<Vec<sources::Entry>>) -> Self {
-        Self {
-            nomes: recomp::Fontes::novo(&titulos),
-            por_uri: PorEndereco::novo(titulos.iter().map(|e| &e.options)),
-            peca: Some(Peca::nova(&titulos)),
-            titulos,
-        }
+        // Três contas que não dependem uma da outra: lado a lado, o tempo é o da maior.
+        let (nomes, por_uri, peca) = std::thread::scope(|s| {
+            let nomes = s.spawn(|| { crate::prioridade::abaixo_da_tela(); recomp::Fontes::novo(&titulos) });
+            let por_uri = s.spawn(|| { crate::prioridade::abaixo_da_tela(); PorEndereco::novo(titulos.iter().map(|e| &e.options)) });
+            let peca = Peca::nova(&titulos);
+            (nomes.join().unwrap(), por_uri.join().unwrap(), peca)
+        });
+        Self { nomes, por_uri, peca: Some(peca), titulos }
     }
 
     /// O jogo do catálogo cuja primeira opção é este endereço. Repetido, vale o último.

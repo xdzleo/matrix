@@ -386,7 +386,7 @@ impl Catalogue {
         let _ = self.write_states(&states);
     }
 
-    fn cache_path(&self, url: &str) -> PathBuf {
+    pub fn cache_path(&self, url: &str) -> PathBuf {
         self.root
             .join("fontes")
             .join(format!("{}.json", crate::covers::Cache::file_name(url)))
@@ -953,6 +953,8 @@ impl Service {
                                 if com_fontes && steam.is_none() && !crate::steam::Index::cache_path(catalogue.root()).is_file() {
                                     publish_cached(&worker, &catalogue, None);
                                 }
+                                // O catálogo guardado aparece já; o índice da Steam, que serve às buscas, vem depois.
+                                let guardado = if com_fontes && montado.is_none() { publicar_guardado(&worker, &catalogue) } else { None };
                                 if com_fontes {
                                     ensure_steam(&worker, &catalogue, &mut steam).await;
                                 }
@@ -967,7 +969,10 @@ impl Service {
                                     continue;
                                 }
                                 montado = agora;
-                                publish_cached(&worker, &catalogue, steam.as_ref());
+                                // Enquanto ele era lido, algo mudou no disco: monta, como sempre.
+                                if guardado.is_none() || guardado != crate::catalogo_guardado::de_agora(&catalogue) {
+                                    publish_cached(&worker, &catalogue, steam.as_ref());
+                                }
                                 quer_capas = true;
                                 /* Fonte bloqueada que ficou sem jogos e agora tem para onde ir:
                                  * uma tentativa por abertura, e não a cada vez que os ajustes
@@ -1521,60 +1526,64 @@ fn publish_cached(
     catalogue: &Catalogue,
     steam: Option<&crate::steam::Index>,
 ) {
-    /* Uma linha por endereço cadastrado, INCLUSIVE os que nunca baixaram. A
-     * pessoa precisa ver que a fonte está lá e não veio; sem essa linha, a
-     * única pista de um download que falhou seria a ausência de títulos, e
-     * ausência não distingue "falhou" de "essa fonte é pequena". */
-    let states = catalogue.states();
+    use crate::catalogo_guardado as guardado;
+    // Só se guarda o que uma abertura nova montaria igual: o índice como está no disco.
+    let marca = steam.and_then(|s| s.origem.as_ref()).and_then(|o| guardado::marca(catalogue, &guardado::programa()?, o));
+    let (fontes, titles, inteiro) = montar(catalogue, steam);
+    let titles = std::sync::Arc::new(titles);
+    entregar(shared, catalogue, fontes.clone(), titles.clone());
+    if titles.is_empty() { return guardado::apagar(catalogue.root()); }
+    let Some(marca) = marca.filter(|_| inteiro).map(|m| m.texto) else { return };
+    if guardado::de_agora(catalogue).as_ref() == Some(&marca) { guardado::guardar(catalogue.root().to_path_buf(), marca, fontes, &titles); }
+}
+
+/// O catálogo do arquivo pronto, na tela. Devolve a marca dele; nada quando não há ou não serve.
+fn publicar_guardado(shared: &std::sync::Arc<Shared>, catalogue: &Catalogue) -> Option<String> {
+    let marca = crate::catalogo_guardado::de_agora(catalogue)?;
+    let (fontes, titles) = crate::catalogo_guardado::ler(catalogue.root(), &marca)?;
+    entregar(shared, catalogue, fontes, std::sync::Arc::new(titles));
+    Some(marca)
+}
+
+/// Monta o catálogo das fontes do disco. O último diz se todas as que existem foram lidas.
+fn montar(catalogue: &Catalogue, steam: Option<&crate::steam::Index>) -> (Vec<crate::catalogo_guardado::Fonte>, Vec<Entry>, bool) {
+    use crate::catalogo_guardado::Fonte;
     // Cada fonte é lida uma vez só, e solta antes da próxima: são centenas de megabytes.
     let mut juntos = Agrupador::default();
-    let rows: Vec<Row> = catalogue
-        .urls()
-        .into_iter()
-        .map(|url| {
-            let state = states.get(&url).cloned().unwrap_or_default();
-            let protected = state.problem == CHALLENGE;
-            let bytes = std::fs::read(catalogue.cache_path(&url)).unwrap_or_default();
-            match serde_json::from_slice::<Lida>(&bytes) {
-                Ok(fonte) => {
-                    let titles = fonte.downloads.iter().filter(|d| {
-                        let baixar = Baixar { title: &d.title, file_size: d.file_size.as_deref().unwrap_or_default(), upload_date: d.upload_date.as_deref().unwrap_or_default(), platform: &d.platform };
-                        juntos.por(&fonte.name, baixar, d.uris.iter().map(|u| &**u), steam)
-                    }).count();
-                    Row {
-                        name: fonte.name.to_string(),
-                        titles,
-                        cached: true,
-                        updated: state.updated,
-                        problem: state.problem,
-                        protected,
-                        url,
-                    }
-                }
-                Err(_) => Row {
-                    name: String::new(),
-                    titles: 0,
-                    cached: false,
-                    updated: state.updated,
-                    problem: state.problem,
-                    protected,
-                    url,
-                },
-            }
-        })
-        .collect();
-    // A marca sobrevive a fechar e abrir: vem do estado gravado, não da memória.
-    let protected: Vec<String> = rows.iter().filter(|r| r.protected).map(|r| r.url.clone()).collect();
-    shared.publish(move |s| s.protected = protected);
-
+    let mut inteiro = true;
+    let fontes = catalogue.urls().into_iter().map(|url| {
+        let bytes = std::fs::read(catalogue.cache_path(&url)).unwrap_or_else(|e| { inteiro &= e.kind() == std::io::ErrorKind::NotFound; Vec::new() });
+        let Ok(fonte) = serde_json::from_slice::<Lida>(&bytes) else { return Fonte { url, ..Default::default() } };
+        let titles = fonte.downloads.iter().filter(|d| {
+            let baixar = Baixar { title: &d.title, file_size: d.file_size.as_deref().unwrap_or_default(), upload_date: d.upload_date.as_deref().unwrap_or_default(), platform: &d.platform };
+            juntos.por(&fonte.name, baixar, d.uris.iter().map(|u| &**u), steam)
+        }).count();
+        Fonte { url, name: fonte.name.to_string(), titles, cached: true }
+    }).collect();
     /* UM CARTÃO POR JOGO, com as opções de todas as fontes dentro — o mesmo
      * jogo aparece em várias fontes e às vezes várias vezes na mesma. A arte
      * vem do catálogo da Steam, casada pelo nome; sem casamento, degradê. */
     let mut titles = juntos.pronto(Some(catalogue.root()));
     por_as_capas(&mut titles, catalogue.root());
+    (fontes, titles, inteiro)
+}
+
+/// Põe o catálogo e a lista das fontes na tela.
+fn entregar(shared: &std::sync::Arc<Shared>, catalogue: &Catalogue, fontes: Vec<crate::catalogo_guardado::Fonte>, titles: std::sync::Arc<Vec<Entry>>) {
+    /* Uma linha por endereço cadastrado, INCLUSIVE os que nunca baixaram. A
+     * pessoa precisa ver que a fonte está lá e não veio; sem essa linha, a
+     * única pista de um download que falhou seria a ausência de títulos, e
+     * ausência não distingue "falhou" de "essa fonte é pequena". */
+    let states = catalogue.states();
+    let rows: Vec<Row> = fontes.into_iter().map(|f| {
+        let state = states.get(&f.url).cloned().unwrap_or_default();
+        Row { protected: state.problem == CHALLENGE, url: f.url, name: f.name, titles: f.titles, cached: f.cached, updated: state.updated, problem: state.problem }
+    }).collect();
+    // A marca sobrevive a fechar e abrir: vem do estado gravado, não da memória.
+    let protected: Vec<String> = rows.iter().filter(|r| r.protected).map(|r| r.url.clone()).collect();
+    shared.publish(move |s| s.protected = protected);
 
     let total = titles.len();
-    let titles = std::sync::Arc::new(titles);
     // A tela já tem este (mesma assinatura, e ela tirou o último daqui): nada a preparar.
     let ja_tem = {
         let (antes, entrega) = {
@@ -1801,15 +1810,26 @@ async fn ensure_steam(
     if index.is_some() {
         return;
     }
+    let antes = crate::catalogo_guardado::da_steam(catalogue.root());
     carregar_lista_da_steam(shared, catalogue, index).await;
     if let Some(index) = index.as_mut() {
         aprender_buscas(index, catalogue.root());
+        // O mesmo antes e depois de ler: é dele que o índice é feito.
+        index.origem = antes.filter(|a| crate::catalogo_guardado::da_steam(catalogue.root()).as_ref() == Some(a));
     }
+}
+
+/// O que a busca da loja achou, na ordem em que o índice aprende: (título, número, nome na loja).
+pub fn buscas_achadas(raiz: &std::path::Path) -> impl Iterator<Item = (String, u32, String)> {
+    ler_buscas(raiz).into_iter().filter_map(|(titulo, achado)| {
+        let (id, nome) = (achado[0].as_u64().filter(|id| *id != 0)?, achado[1].as_str()?);
+        Some((titulo, id as u32, nome.to_string()))
+    })
 }
 
 /// O que a busca da loja já respondeu: `{"chave do título": [appid, "nome"]}`, com
 /// appid 0 para "não achou", para não perguntar de novo a cada abertura.
-fn caminho_das_buscas(raiz: &std::path::Path) -> std::path::PathBuf {
+pub fn caminho_das_buscas(raiz: &std::path::Path) -> std::path::PathBuf {
     raiz.join("steam-busca.json")
 }
 
@@ -1832,13 +1852,7 @@ fn aprender_buscas(index: &mut crate::steam::Index, raiz: &std::path::Path) {
     // A lista da Steam não traz o GTA V de 2015, e na loja ele virou "Legacy": a busca pelo
     // nome só acha o Enhanced, que é outro produto.
     index.aprender("Grand Theft Auto V", 271590, "Grand Theft Auto V");
-    for (titulo, achado) in ler_buscas(raiz) {
-        if let (Some(id), Some(nome)) = (achado[0].as_u64(), achado[1].as_str()) {
-            if id != 0 {
-                index.aprender(&titulo, id as u32, nome);
-            }
-        }
-    }
+    for (titulo, id, nome) in buscas_achadas(raiz) { index.aprender(&titulo, id, &nome); }
 }
 
 /// A versão das formas de nome usadas na busca. Uma resposta "não achei" de versão
@@ -4167,3 +4181,7 @@ fn a_marca_do_catalogo_muda_so_com_o_disco() {
 #[cfg(test)]
 #[path = "medida_fichas.rs"]
 mod medida;
+
+#[cfg(test)]
+#[path = "catalogo_guardado_testes.rs"]
+mod guardado_testes;
