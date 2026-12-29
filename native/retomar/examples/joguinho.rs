@@ -54,8 +54,10 @@ impl Espera {
 fn main() -> Result<()> {
     let a: Vec<String> = std::env::args().collect();
     let n = |i: usize, d: u64| a.get(i).and_then(|t| t.parse().ok()).unwrap_or(d);
-    let (mb_placa, mb_ram, prazo) = (n(1, 256), n(2, 512), n(3, 600));
-    let quer = if a.iter().any(|t| t == "nvidia") { 0x10DE } else { 0x1002 };
+    // Aberto pelo Matrix ele não recebe argumentos: o tamanho vem do ambiente ("14000 8000", na NVIDIA).
+    let grande: Vec<u64> = std::env::var("JOGUINHO_GRANDE").unwrap_or_default().split(' ').filter_map(|t| t.parse().ok()).collect();
+    let (mb_placa, mb_ram, prazo) = (n(1, grande.first().copied().unwrap_or(256)), n(2, grande.get(1).copied().unwrap_or(512)), n(3, 600));
+    let quer = if !grande.is_empty() || a.iter().any(|t| t == "nvidia") { 0x10DE } else { 0x1002 };
     unsafe { SetUnhandledExceptionFilter(Some(queda)); }
     if let Some(d) = std::env::var_os("JOGUINHO_DIARIO") {
         use std::os::windows::io::IntoRawHandle;

@@ -1575,11 +1575,11 @@ mod tests {
             std::fs::copy(std::env::var("JOGUINHO").unwrap(), &exe).unwrap();
             Game { name: nome.into(), target: exe.to_string_lossy().into_owned(), ..Default::default() }
         };
-        let (a, b) = (jogo("alfa"), jogo("beta"));
+        let (a, b, c) = (jogo("alfa"), jogo("beta"), jogo("gama"));
         let s = Service::start();
         let ate = |oque: &str, quer: &dyn Fn(&Event) -> bool| {
             let t = Instant::now();
-            while t.elapsed() < Duration::from_secs(60) {
+            while t.elapsed() < Duration::from_secs(120) {
                 match s.poll() {
                     Some(e) => {
                         if !matches!(e, Event::History(_) | Event::Preparing(..) | Event::Metrics(_)) { eprintln!("  {:.1} s {e:?}", t.elapsed().as_secs_f32()); }
@@ -1619,6 +1619,26 @@ mod tests {
                 certo(volta);
             }
         }
+        // TRÊS: o terceiro entra, e cada um volta inteiro, estivesse ele pausado ou no SSD.
+        s.send(Command::Launch(c.clone()));
+        ate("guardar beta para o terceiro", &foi(&b));
+        ate("abrir gama", &abriu(&c));
+        std::thread::sleep(Duration::from_secs(8));
+        certo(&c);
+        assert_eq!(crate::retomar::quantos(), 2);
+        let mut na_frente = &c;
+        for volta in [&a, &b, &c, &b, &a, &b] {
+            let t = Instant::now();
+            s.send(Command::Launch(volta.clone()));
+            ate("guardar o da frente", &foi(na_frente));
+            ate("voltar", &abriu(volta));
+            eprintln!("TROCA {} -> {}: {:.2} s", na_frente.name, volta.name, t.elapsed().as_secs_f64());
+            assert!(crate::retomar::quantos() == 2 && !crate::retomar::guardado(&volta.target));
+            certo(volta);
+            na_frente = volta;
+        }
+        s.send(Command::Descartar(c.target.clone()));
+        ate("fechar gama", &|e| matches!(e, Event::Guardados));
         // Pelo menu: guarda o que está aberto, e a sessão fica vazia.
         s.send(Command::Guardar);
         ate("guardar pelo menu", &foi(&b));

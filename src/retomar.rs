@@ -33,6 +33,8 @@ pub fn ligado() -> bool { LIGADO.load(Acquire) }
 /// Os números de `erro`, em `native/retomar/src/condutor/main.rs`.
 const PERDIDO: i32 = 20;
 const NAO_GUARDADO: i32 = 17;
+/// Do `soltar`: a memória dele está no arquivo.
+const NO_SSD: i32 = 13;
 /// O condutor não chegou a rodar, ou foi cortado.
 const SEM_CONDUTOR: i32 = -1;
 
@@ -568,12 +570,17 @@ pub fn voltar(alvo: &str) -> Volta {
         salvar();
         return if vive { Volta::Voltou(g) } else { Volta::Perdido };
     }
-    let r = if g.quente { conduzir(&["soltar".into(), g.pid.to_string(), g.nasceu.to_string()]) } else {
-        arquivo(&g.jogo.target).ok_or(SEM_CONDUTOR)
-            .and_then(|a| conduzir(&["voltar".into(), g.pid.to_string(), g.nasceu.to_string(), a.to_string_lossy().into_owned()]))
-    };
-    // Pausado com tudo no lugar, uma recusa não estraga nada: ele continua inteiro.
-    let r = r.map_err(|c| if g.quente && c != PERDIDO { SEM_CONDUTOR } else { c });
+    let do_ssd = || arquivo(&g.jogo.target).ok_or(SEM_CONDUTOR)
+        .and_then(|a| conduzir(&["voltar".into(), g.pid.to_string(), g.nasceu.to_string(), a.to_string_lossy().into_owned()]));
+    let r = if g.quente {
+        match conduzir(&["soltar".into(), g.pid.to_string(), g.nasceu.to_string()]) {
+            // O Matrix caiu enquanto ele esfriava: a anotação diz quente, e ele já está no SSD.
+            Err(NO_SSD) => do_ssd(),
+            // Pausado com tudo no lugar, uma recusa não estraga nada: ele continua inteiro.
+            Err(c) if c != PERDIDO && c != NAO_GUARDADO => Err(SEM_CONDUTOR),
+            r => r,
+        }
+    } else { do_ssd() };
     let depois = depois_de_voltar(r.map(|_| ()), parado(&g));
     if depois != Depois::Voltou { anotar(&format!("{}: a volta não foi a de sempre ({depois:?})", g.jogo.name)); }
     let volta = match depois {
