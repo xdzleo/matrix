@@ -547,8 +547,8 @@ impl Service {
                      * para a próxima abertura. */
                     // O emulador aberto por fora fica como a pessoa o deixou: em janela é em janela.
                     if s.started && s.game.emulador.is_none() && crate::tela_cheia::ligada() {
-                        // Nos primeiros segundos ele ainda está pondo a própria tela cheia: mexer na janela nesse meio podia travá-lo.
-                        if let Some(t)=s.window().filter(|_|s.opened.elapsed()>=Duration::from_secs(2)){guarda.conferir(crate::bridge_win::hwnd(&t));}
+                        // Uma folga para ele pôr a própria tela cheia. Curta: até aqui a janela com borda está à vista.
+                        if let Some(t)=s.window().filter(|_|s.opened.elapsed()>=Duration::from_millis(300)){guarda.conferir(crate::bridge_win::hwnd(&t));}
                         for p in s.processes.iter().filter(|p|p.was_game) {
                             if let Some(exe)=p.path(){ if marcados.insert(exe.to_path_buf()){crate::tela_cheia::marcar_dpi(exe);} }
                         }

@@ -122,7 +122,7 @@ fn no_clique(alvo: &str) {
 const ARQUIVOS: GUID = GUID::from_u128(0xEDD08927_9CC4_4E65_B970_C2560FB5C289);
 const SESSAO: &str = "Matrix.Abertura";
 #[derive(Default)]
-struct Anotado { nomes: HashMap<u64, String>, lidos: Vec<(u32, String, u64, u64)>, /** Os que não se traz: escritos, abertos só para um, ou lidos sem passar pela reserva do Windows. */ fora: std::collections::HashSet<String>, cheio: bool }
+struct Anotado { nomes: Vec<String>, abertos: HashMap<u64, u32>, /** (processo, o número do nome, de, quanto): o PC inteiro passa por aqui, e só no fim se sabe quem é o jogo. */ lidos: Vec<(u32, u32, u64, u64)>, /** Os que não se traz: escritos, abertos só para um, ou lidos sem passar pela reserva do Windows. */ fora: std::collections::HashSet<u32>, cheio: bool }
 #[repr(C)]
 struct Propriedades { p: EVENT_TRACE_PROPERTIES, nome: [u16; 64] }
 fn propriedades() -> Propriedades {
@@ -131,7 +131,7 @@ fn propriedades() -> Propriedades {
     p.p.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
     p.p.Wnode.ClientContext = 1;
     p.p.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
-    (p.p.BufferSize, p.p.MinimumBuffers, p.p.MaximumBuffers, p.p.FlushTimer) = (128, 32, 128, 1);
+    (p.p.BufferSize, p.p.MinimumBuffers, p.p.MaximumBuffers, p.p.FlushTimer) = (128, 64, 512, 1);
     p.p.LoggerNameOffset = std::mem::offset_of!(Propriedades, nome) as u32;
     p
 }
@@ -148,11 +148,12 @@ unsafe extern "system" fn evento(e: *mut EVENT_RECORD) {
             let (jeito, divide) = (q(16) >> 32, q(24) >> 32);
             const SEM_RESERVA: u64 = 8;
             const LER_JUNTO: u64 = 1;
-            if jeito & SEM_RESERVA != 0 || divide & LER_JUNTO == 0 { a.fora.insert(nome.clone()); }
-            a.nomes.insert(q(8), nome);
+            if jeito & SEM_RESERVA != 0 || divide & LER_JUNTO == 0 { a.fora.insert(a.nomes.len() as u32); }
+            a.abertos.insert(q(8), a.nomes.len() as u32);
+            a.nomes.push(nome);
         }
-        16 if d.len() >= 40 => if let Some(n) = a.nomes.get(&q(16)) { a.fora.insert(n.clone()); },
-        15 if d.len() >= 40 => if a.lidos.len() >= 400_000 { a.cheio = true; } else if let Some(n) = a.nomes.get(&q(16)) { a.lidos.push((e.EventHeader.ProcessId, n.clone(), q(0), q(32) >> 32)); },
+        16 if d.len() >= 40 => if let Some(n) = a.abertos.get(&q(16)) { a.fora.insert(*n); },
+        15 if d.len() >= 40 => if a.lidos.len() >= 2_000_000 { a.cheio = true; } else if let Some(n) = a.abertos.get(&q(16)) { a.lidos.push((e.EventHeader.ProcessId, *n, q(0), q(32) >> 32)); },
         _ => {}
     }
 }
@@ -183,11 +184,13 @@ fn deste_jogo(a: Anotado, raiz: &Path, discos: &[(String, String)], programa_de:
     let dos = |p: &str| discos.iter().find_map(|(d, l)| p.strip_prefix(d.as_str()).map(|r| format!("{l}{r}")));
     let raiz = format!("{}\\", raiz.to_string_lossy().trim_end_matches('\\').to_lowercase());
     let dela = |p: &str| p.to_lowercase().starts_with(&raiz);
-    let (mut donos, mut bons): (HashMap<u32, bool>, HashMap<String, Option<String>>) = Default::default();
+    // O mesmo arquivo aberto duas vezes tem dois números: escrito num deles, não serve em nenhum.
+    let fora: std::collections::HashSet<&String> = a.fora.iter().map(|n| &a.nomes[*n as usize]).collect();
+    let (mut donos, mut bons): (HashMap<u32, bool>, HashMap<u32, Option<String>>) = Default::default();
     let mut lidos = Vec::new();
     for (pid, p, de, n) in a.lidos {
         if n == 0 || !*donos.entry(pid).or_insert_with(|| programa_de(pid).is_some_and(|p| dela(&p))) { continue; }
-        let arquivo = bons.entry(p).or_insert_with_key(|p| dos(p).filter(|d| dela(d) && !programa(d) && !a.fora.contains(p) && tamanho(d) >= PEQUENO));
+        let arquivo = bons.entry(p).or_insert_with(|| { let p = &a.nomes[p as usize]; dos(p).filter(|d| dela(d) && !programa(d) && !fora.contains(p) && tamanho(d) >= PEQUENO) });
         if let Some(arquivo) = arquivo { lidos.push(Trecho { arquivo: arquivo.clone(), de, n }); }
     }
     juntar(lidos)
@@ -254,9 +257,8 @@ mod tests {
     }
     #[test]
     fn so_entra_o_que_o_jogo_leu() {
-        let k = |p: &str| format!("\\Device\\V1\\{p}");
-        let a = Anotado { lidos: vec![(9, k("Jogo\\d.bin"), 0, 70), (9, k("Jogo\\j.dll"), 0, 7), (9, k("Fora\\save.dat"), 0, 7), (9, k("Jogo\\escrito.log"), 0, 7), (9, k("Jogo\\mini.ini"), 0, 7), (8, k("Jogo\\d.bin"), 500_000, 700), (7, k("Jogo\\d.bin"), 900_000, 7)],
-            fora: [k("Jogo\\escrito.log")].into(), ..Default::default() };
+        let nomes = ["Jogo\\d.bin", "Jogo\\j.dll", "Fora\\save.dat", "Jogo\\escrito.log", "Jogo\\mini.ini", "Jogo\\escrito.log"].map(|p| format!("\\Device\\V1\\{p}")).to_vec();
+        let a = Anotado { nomes, lidos: vec![(9, 0, 0, 70), (9, 1, 0, 7), (9, 2, 0, 7), (9, 3, 0, 7), (9, 4, 0, 7), (8, 0, 500_000, 700), (7, 0, 900_000, 7)], fora: [5].into(), ..Default::default() };
         // O 8 é um antivírus, e o 7 já fechou.
         let quem = |p| match p { 9 => Some("C:\\jogo\\bin\\J.exe".into()), 8 => Some("C:\\Windows\\av.exe".into()), _ => None };
         assert_eq!(deste_jogo(a, Path::new("c:\\jogo"), &[("\\Device\\V1\\".into(), "C:\\".into())], quem, |p| if p.ends_with("ini") { 9 } else { 2 << 20 }), [t("C:\\Jogo\\d.bin", 0, 70)]);
