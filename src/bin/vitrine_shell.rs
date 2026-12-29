@@ -138,7 +138,7 @@ impl Running {
     fn handle(&self) -> HANDLE {
         HANDLE(self.child.as_raw_handle())
     }
-    fn start(exe: &Path, args: &[std::ffi::OsString], safe: bool, base: &Path, login: Option<&str>) -> std::io::Result<Self> {
+    fn start(exe: &Path, args: &[std::ffi::OsString], safe: bool, base: &Path, login: Option<&str>, disco: &do_login::Disco) -> std::io::Result<Self> {
         let prefix = format!("Local\\Vitrine.Child.{}.{}", std::process::id(), unsafe {
             windows::Win32::System::SystemInformation::GetTickCount64()
         });
@@ -161,6 +161,7 @@ impl Running {
         /* NO LOGIN, NA FRENTE DA FILA. Umas vinte tarefas e programas nascem junto com ele e disputam
          * o processador. O painel larga a prioridade no primeiro quadro (ver `do_login`). */
         if let Some(passos) = login {
+            disco.contar(&mut command);
             command.env(do_login::PASSOS, passos).creation_flags(CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS.0);
         }
         if safe {
@@ -648,6 +649,7 @@ fn main() {
     }
 }
 unsafe fn run() -> windows::core::Result<()> {
+    let mut disco = do_login::Disco::no_normal();
     let comecou = do_login::agora();
     let mut args: Vec<_> = std::env::args_os().skip(1).collect();
     /* JOGO ABERTO PELO ATALHO DA STEAM: só o número dele é lido, e o resto da linha não é
@@ -832,6 +834,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut do_login = !recovery && tomar_marca_escondida();
     // Só na primeira abertura: reinícios (troca de tela, queda) voltam à vista.
     let mut escondida = do_login && !preferencias.login_na_tela;
+    if escondida { disco.devolver(); }
     let abrir = |safe: bool, do_login: bool, escondida: bool| {
         let chosen=if updates_enabled{
             match update_store::begin(&update_store::root(),&base){Ok(v)=>v,Err(_)=>{record(&data,"update-state-unavailable",0,None);update_store::Launch{exe:exe.clone(),slot:None,trial:false}}}
@@ -839,8 +842,8 @@ unsafe fn run() -> windows::core::Result<()> {
         let mut argumentos = child_args.clone();
         if escondida { argumentos.push("--minimizado".into()); }
         else if do_login { argumentos.push(do_login::ARG.into()); }
-        let passos = (do_login && !escondida).then(|| do_login::escrever(&[("supervisor nasceu", do_login::nasci()), ("supervisor começou", comecou), ("painel pedido", do_login::agora())]));
-        let aberto = Running::start(&chosen.exe, &argumentos, safe, &base, passos.as_deref());
+        let passos = (do_login && !escondida).then(|| do_login::escrever(&[("supervisor nasceu", do_login::nasci()), ("supervisor começou", comecou), (disco.nasceu(), comecou), ("painel pedido", do_login::agora())]));
+        let aberto = Running::start(&chosen.exe, &argumentos, safe, &base, passos.as_deref(), &disco);
         (chosen, aberto)
     };
     let mut adiantado = (!recovery).then(|| abrir(false, do_login, escondida));
