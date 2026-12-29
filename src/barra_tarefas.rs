@@ -334,6 +334,31 @@ pub fn manter(telas: &[windows::Win32::Graphics::Gdi::HMONITOR]) {
     }
 }
 
+/// Quanto a vontade de devolver a barra precisa durar para valer.
+const SOLTA_DEPOIS: std::time::Duration = std::time::Duration::from_millis(700);
+
+/// UMA TROCA DE JANELA NÃO DEVOLVE A BARRA. Entre uma janela e outra o Windows fica um instante sem
+/// ninguém na frente, e um programa que abre e fecha passa por ela: cada uma dessas soltava a barra, que
+/// piscava por cima do Matrix. Prender é na hora; soltar, só quando a vontade dura.
+#[derive(Default)]
+pub struct SemPiscar<T> {
+    telas: Vec<T>,
+    desde: Option<std::time::Instant>,
+}
+impl<T: Clone> SemPiscar<T> {
+    pub fn decidir(&mut self, quer: Vec<T>, agora: std::time::Instant) -> Vec<T> {
+        if !quer.is_empty() || self.telas.is_empty() {
+            *self = Self { telas: quer.clone(), desde: None };
+            return quer;
+        }
+        if agora.duration_since(*self.desde.get_or_insert(agora)) < SOLTA_DEPOIS {
+            return self.telas.clone();
+        }
+        *self = Self { telas: Vec::new(), desde: None };
+        Vec::new()
+    }
+}
+
 /// Solta todas: o Tungsten está fechando.
 pub fn soltar_tudo() {
     manter(&[]);
@@ -458,6 +483,11 @@ mod tests {
             super::manter(&[tela]);
             assert!(!visivel(), "presa e escondida");
             ouve();
+            // O Explorer a mostra sem o aviso de antes (SWP_NOSENDCHANGING): some de novo na hora, e ao
+            // ser solta fica à vista, como ele pediu.
+            let sem_avisar = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOSENDCHANGING;
+            SetWindowPos(barra, HWND::default(), 0, 0, 0, 0, sem_avisar | SWP_SHOWWINDOW).unwrap();
+            assert!(!visivel(), "apareceu sem avisar e ficou");
             // Outra cópia entra com esta ainda viva: fica uma só.
             let outra = super::carregar_de(&copias[1]).unwrap();
             assert!(super::prender(&outra, barra, GetWindowThreadProcessId(barra, None), std::process::id() as usize).unwrap());
@@ -551,6 +581,21 @@ mod tests {
         let visivel = unsafe { IsWindowVisible(barra).as_bool() };
         super::soltar_tudo();
         eprintln!("antes {:?}\npresa {:?} visivel={visivel}", antes, presa);
+    }
+
+    #[test]
+    fn a_barra_nao_pisca_na_troca_de_janela() {
+        let (mut s, t) = (super::SemPiscar::default(), std::time::Instant::now());
+        let em = |ms| t + std::time::Duration::from_millis(ms);
+        assert!(s.decidir(Vec::<u8>::new(), em(0)).is_empty(), "nunca foi presa: nada a segurar");
+        assert_eq!(s.decidir(vec![1], em(10)), [1], "prende na hora");
+        assert_eq!(s.decidir(vec![], em(200)), [1], "ninguém na frente por um instante");
+        assert_eq!(s.decidir(vec![], em(800)), [1]);
+        assert_eq!(s.decidir(vec![1, 2], em(850)), [1, 2], "voltou: a contagem recomeça");
+        assert_eq!(s.decidir(vec![], em(900)), [1, 2]);
+        assert_eq!(s.decidir(vec![], em(1599)), [1, 2]);
+        assert!(s.decidir(vec![], em(1600)).is_empty(), "saiu de verdade");
+        assert!(s.decidir(vec![], em(1700)).is_empty());
     }
 
     #[test]

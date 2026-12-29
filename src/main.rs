@@ -5368,6 +5368,7 @@ unsafe fn run() -> windows::core::Result<()> {
     // A última volta da barra de tarefas, da barra do console e da frente trancada.
     let mut barras_em=Instant::now()-std::time::Duration::from_secs(1);
     let mut barras_mudou = false;
+    let mut sem_piscar = barra_tarefas::SemPiscar::default();
     let mut barras_frente = HWND::default();
     let mut lembrar_em = Instant::now();
     let mut barra_acoes:Vec<barra_console::Acao>=Vec::new();
@@ -5767,8 +5768,9 @@ unsafe fn run() -> windows::core::Result<()> {
             barras_mudou = false;
             barras_em = Instant::now();
             if saida_da_pessoa::pelo_pc() && is_game_window(console_guard::foreground_root(), game_window.as_ref(), &game_roots) { saida_da_pessoa::voltar(); }
-            // Quem saiu pelo teclado ou mouse fica com a barra do Windows, e não com a do console.
-            let livre = mouse_controle::LIVRE.load(std::sync::atomic::Ordering::Relaxed) && !saida_da_pessoa::pelo_pc();
+            // Quem saiu pelo teclado ou mouse fica com a barra do Windows, e não com a do console. Com a área
+            // de trabalho do Matrix ligada não: ali não sobra nada do Windows, e a barra é sempre a nossa.
+            let livre = mouse_controle::LIVRE.load(std::sync::atomic::Ordering::Relaxed) && (ui.area_de_trabalho || !saida_da_pessoa::pelo_pc());
             /* A BARRA DO CONSOLE (`barra_console`) no lugar da do Windows: à vista no modo
              * livre; por cima do jogo, só quando chamada (o toque no Xbox/PS). */
             let tela_console = monitors::of_window(hwnd);
@@ -5845,12 +5847,12 @@ unsafe fn run() -> windows::core::Result<()> {
             }
             let quer = ui.esconder_barra && !background_test && !console_test
                 && (livre || barra_console::focada() || !IsIconic(hwnd).as_bool()
-                && {
+                && (ui.area_de_trabalho || {
                     let frente = console_guard::foreground_root();
                     let mut pid = 0u32;
                     if !frente.0.is_null() { GetWindowThreadProcessId(frente, Some(&mut pid)); }
                     frente == hwnd || pid == std::process::id() || is_game_window(frente, game_window.as_ref(), &game_roots)
-                });
+                }));
             let mut sem_barra: Vec<_> = if quer { vec![tela_console] } else { Vec::new() };
             if quer && outras && (livre || barra_console::focada()) {
                 sem_barra = encaixe::telas().iter().map(|t| t.monitor()).collect();
@@ -5860,6 +5862,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 if !sem_barra.contains(&tv) { sem_barra.push(tv); }
             }
             if frame == 0 { boot_mark("laco: barra do console"); }
+            let sem_barra = if ui.esconder_barra { sem_piscar.decidir(sem_barra, Instant::now()) } else { sem_piscar = Default::default(); sem_barra };
             barra_tarefas::manter(&sem_barra);
             if frame == 0 { boot_mark("laco: barra do Windows"); }
             // A tela que some e volta (`memoria_telas`). Com outra pessoa no outro monitor, não.

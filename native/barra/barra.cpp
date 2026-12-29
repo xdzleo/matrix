@@ -137,6 +137,7 @@ static bool numa_tela(HWND hwnd) {
 }
 
 static void soltar(HWND hwnd, Guarda* g);
+static void esconder(HWND hwnd);
 
 static LRESULT CALLBACK tratador(HWND hwnd, UINT msg, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR dado) {
     Chamada chamada;
@@ -165,6 +166,16 @@ static LRESULT CALLBACK tratador(HWND hwnd, UINT msg, WPARAM w, LPARAM l, UINT_P
         if (IsWindowVisible(hwnd)) pos->flags |= SWP_HIDEWINDOW;
         return r;
     }
+    /* ELA TAMBÉM APARECE SEM AVISAR. Com SWP_NOSENDCHANGING o Windows pula o aviso de antes, e a barra
+     * ficava à vista. O de depois vem sempre: escondida de novo ali mesmo, antes de ser desenhada. */
+    if (msg == WM_WINDOWPOSCHANGED && l && !mexendo) {
+        const UINT flags = reinterpret_cast<const WINDOWPOS*>(l)->flags;
+        if (flags & SWP_SHOWWINDOW) g->a_vista = true;
+        LRESULT r = DefSubclassProc(hwnd, msg, w, l);
+        DWORD_PTR ainda = 0;
+        if (GetWindowSubclass(hwnd, tratador, ID, &ainda) && ainda == dado && dono_vivo(g->dono)) esconder(hwnd);
+        return r;
+    }
     if (msg == WM_SHOWWINDOW) {
         // l == 0: um ShowWindow direto (os outros valores vêm de um dono ou pai minimizando).
         if (l == 0 && !mexendo) g->a_vista = w != 0;
@@ -172,6 +183,7 @@ static LRESULT CALLBACK tratador(HWND hwnd, UINT msg, WPARAM w, LPARAM l, UINT_P
     } else if (msg == WM_TIMER && w == ID) {
         // Sem esperar alguém mexer na barra: o Tungsten caiu, ela volta em até 1 s.
         if (!dono_vivo(g->dono)) soltar(hwnd, g);
+        else esconder(hwnd);
         return 0;
     } else if (msg == WM_NCDESTROY) {
         // Sem janela não há como saber quando a thread saiu daqui: o módulo fica.
@@ -217,9 +229,10 @@ static void prender(HWND hwnd, DWORD pid) {
             if (HANDLE novo = OpenProcess(SYNCHRONIZE, FALSE, pid)) {
                 if (g->dono) CloseHandle(g->dono);
                 g->dono = novo;
-                esconder(hwnd);
             }
         }
+        // Presa e à vista: escapou. Responder só "já está presa" a deixava na tela para sempre.
+        if (g && dono_vivo(g->dono)) esconder(hwnd);
         return;
     }
     // A guarda de outra cópia sai, e devolve a barra como o Explorer a queria. Só um tratador
