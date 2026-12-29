@@ -259,5 +259,19 @@ fn com_os_dados_de_verdade_volta_igual() {
     assert_eq!(f, fontes);
     iguais(&t, &titulos);
     iguais(&t, &do_disco(c.root()));
+    // Os dois caminhos da abertura, um depois do outro, com o disco já lido nos dois.
+    let (mut montando, mut lendo, mut pronto) = (Vec::new(), Vec::new(), Vec::new());
+    for _ in 0..5 {
+        let t = std::time::Instant::now();
+        drop(montar(&c, Some(&indice(&c))));
+        montando.push(t.elapsed().as_millis());
+        let t = std::time::Instant::now();
+        let (_, lidos) = guardado::ler(c.root(), &guardado::de_agora(&c).unwrap()).unwrap();
+        lendo.push(t.elapsed().as_millis());
+        let t = std::time::Instant::now();
+        drop(crate::catalogo_pronto::Pronto::novo(std::sync::Arc::new(lidos)));
+        pronto.push(t.elapsed().as_millis());
+    }
+    println!("montar das fontes {montando:?} ms; ler o guardado {lendo:?} ms; preparar para a tela {pronto:?} ms");
     println!("{} cartões e {} opções iguais; {} bytes em disco", t.len(), t.iter().map(|e| e.options.len()).sum::<usize>(), guardado::caminho(c.root()).metadata().unwrap().len());
 }
