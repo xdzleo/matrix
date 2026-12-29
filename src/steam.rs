@@ -946,6 +946,9 @@ pub struct Index {
     names: HashMap<u32, u32>,
     /// Onde os nomes oficiais estão guardados.
     textos: Blocos,
+    /// De que arquivos este índice é feito (ver `catalogo_guardado::da_steam`). Nada depois de aprender
+    /// um jogo com o programa aberto: relido do disco, um empate pode cair para o outro lado.
+    pub origem: Option<String>,
 }
 
 impl Index {
@@ -1000,7 +1003,7 @@ impl Index {
         let winners: std::collections::HashSet<u32> = by_name.iter().chain(exatos.iter()).map(|(_, id)| id).collect();
         by_name.enxugar();
         exatos.enxugar();
-        let mut index = Self { by_name, exatos, names: HashMap::with_capacity(winners.len()), textos: Blocos::default() };
+        let mut index = Self { by_name, exatos, names: HashMap::with_capacity(winners.len()), textos: Blocos::default(), origem: None };
         for app in apps.iter().filter(|a| !a.name.is_empty() && winners.contains(&a.appid)) {
             index.por_nome(app.appid, &app.name);
         }
@@ -1044,6 +1047,7 @@ impl Index {
     /// Guarda o que a busca da loja achou: a lista espelhada não tem tudo (faltam
     /// DiRT Rally, Blood Bowl 3, Ravenlok...).
     pub fn aprender(&mut self, titulo: &str, appid: u32, nome: &str) {
+        self.origem = None;
         for forma in candidatos(titulo).iter().take(1).cloned().chain(formas_na_loja(nome)) {
             let key = chave(&forma);
             if !key.is_empty() {
