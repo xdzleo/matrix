@@ -920,7 +920,8 @@ mod tests {
         ligar(true, false);
         espera("a nossa janela por cima", || primeira().0 as usize == JANELA.load(Ordering::Acquire) && nossa(primeira()));
         let minha = primeira();
-        assert_eq!(GetPropW(minha, LISTA_DE_BOTOES).0, explorer.h.0, "os botões da barra continuam do Explorer");
+        // Ela sobe e só depois recebe a lista: é outra thread.
+        espera("os botões da barra continuarem do Explorer", || GetPropW(minha, LISTA_DE_BOTOES).0 == explorer.h.0);
         let (mut a, mut b) = (RECT::default(), RECT::default());
         let _ = (GetWindowRect(minha, &mut a), GetWindowRect(explorer.h, &mut b));
         assert_eq!(a, b, "a medida da barra é a dele");
