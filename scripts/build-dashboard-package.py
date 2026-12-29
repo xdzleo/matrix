@@ -21,6 +21,9 @@ def main():
     if a.output.exists():raise SystemExit('Output exists; release packages are immutable')
     files={}
     for name,info in build['files'].items():
+        # A mesma regra de `update_store::file_name`: um nome fora dela faz o menu recusar o pacote inteiro.
+        if len(name)>220 or not all(re.fullmatch(r'[A-Za-z0-9._-]*[A-Za-z0-9_-]',p) for p in name.split('/')):
+            raise SystemExit('O atualizador recusaria este nome: '+name)
         data=(a.payload/name).read_bytes()
         if len(data)!=info['bytes'] or hashlib.sha256(data).hexdigest()!=info['sha256']:
             raise SystemExit('Payload does not match BUILD.json: '+name)

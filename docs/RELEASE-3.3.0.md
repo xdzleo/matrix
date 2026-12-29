@@ -61,6 +61,7 @@ E também: **gerenciador de tarefas** pelo controle e **desinstalar programas** 
 
 ## Consertos
 
+- **"Atualizar" pelo menu recusava o pacote baixado**, por causa do nome de dois arquivos de licença. O desta versão passa.
 - Animações do Matrix podiam derrubar o compositor do Windows, e a tela piscava ou apagava por um instante.
 
 ## O que saber

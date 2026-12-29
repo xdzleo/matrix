@@ -794,7 +794,7 @@ mod tests {
         let root=PathBuf::from(std::env::var_os("VITRINE_RELEASE_TEST_ROOT").expect("isolated root"));
         assert!(root.starts_with(Path::new(env!("CARGO_MANIFEST_DIR")).join("artifacts")));
         assert!(!root.exists(),"Never reuse an update store for this test");
-        let slot=stage(&root,&package,&sha256(&package).unwrap(),"1.8.0").unwrap();
+        let slot=stage(&root,&package,&sha256(&package).unwrap(),"1.10.0").unwrap();
         verify_slot(&root,&slot).unwrap();let manifest=manifest(&root,&slot).unwrap();
         assert!(manifest.files.contains_key("media/hydra_torrent_bridge.dll"));
         assert!(load(&root).unwrap().active.is_none());

@@ -127,7 +127,8 @@ def main():
             path=RELEASE/destinos[name] if name in destinos else ROOT/'vendor'/pasta/name
             data=path.read_bytes()
             if len(data)!=expected['bytes'] or hashlib.sha256(data).hexdigest()!=expected['sha256']: raise SystemExit('Unverified DODI tool: '+name)
-            payload[destinos.get(name,'licenses/'+pasta+'/'+name)]=data
+            # O atualizador recusa '+' em nome de arquivo (ver `update_store::file_name`): libstdc++ vira libstdcxx.
+            payload[destinos.get(name,'licenses/'+pasta+'/'+name.replace('+','x'))]=data
         add(ROOT/'vendor'/pasta/'provenance.json','licenses/'+pasta+'/provenance.json')
     add(ROOT/'vendor/innoextract/NOTICES.md','licenses/innoextract/NOTICES.md')
     add(ROOT/'vendor/xodus/LICENSE-GPL-3.0.txt','licenses/xodus/LICENSE-GPL-3.0.txt')
