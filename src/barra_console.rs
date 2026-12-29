@@ -1820,6 +1820,12 @@ pub fn entrada(kind: crate::input::Kind) -> Option<Acao> {
             }
             _ => None,
         };
+        // O cursor parado em cima da barra não deixa um segundo destaque aceso; se ele andar, volta.
+        if matches!(kind, Kind::Move(_)) && b.cursor.sobre.take().is_some() {
+            if let Some(v) = &mut b.vidro {
+                v.cursor(None, None);
+            }
+        }
         b.repintar();
         b.previa_do_foco();
         acao

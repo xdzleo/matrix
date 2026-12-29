@@ -262,6 +262,11 @@ pub fn lado_do_icone(altura: i32) -> i32 {
     (altura as f32 / ALTURA * ICONE * CRESCE).ceil() as i32
 }
 
+/// A mola do foco do controle na barra: chega logo e para, sem balanço.
+fn passo_do_foco(m: &Motion) -> Option<Spring> {
+    m.follow().map(|s| Spring::new(s.omega * 2., 1.))
+}
+
 /// O destaque que escorre: a beirada da frente corre na mola rápida e a de trás na lenta, então
 /// ele estica no caminho e se junta ao chegar, como uma gota.
 pub struct Gota {
@@ -319,6 +324,21 @@ impl Gota {
         }
         if antes.is_none() {
             fade(&self.visual, None, 1., m.content_in(), Duration::ZERO)?;
+        }
+        Ok(())
+    }
+
+    /// O foco do controle na barra: um toque é UM movimento. As quatro beiradas correm juntas na
+    /// mesma mola, que não passa do ponto. Com a gota, a de trás chegava bem depois da da frente
+    /// e ainda balançava, e um toque só parecia dois.
+    pub fn ir_junto(&mut self, r: Rect, m: &Motion) -> Result<()> {
+        let mola = passo_do_foco(m);
+        if self.em.is_none() || self.em == Some(r) {
+            return self.ir(r, m);
+        }
+        self.em = Some(r);
+        for (n, v) in [(h!("e"), r.x), (h!("d"), r.right()), (h!("y"), r.y), (h!("a"), r.h)] {
+            go(&self.p, n, None, v, mola, Duration::ZERO)?;
         }
         Ok(())
     }
@@ -1356,10 +1376,10 @@ impl Vidro {
         match lugar {
             Some(r) => {
                 let chegou = anel.em.is_none();
-                anel.ir(r, m)?;
+                anel.ir_junto(r, m)?;
                 if self.sobre.is_none() {
                     // Chegando agora, a lente já nasce no lugar; depois ela corre junto do anel.
-                    go(&self.lente.props, h!("x"), None, r.cx(), m.follow().filter(|_| !chegou), Duration::ZERO)?;
+                    go(&self.lente.props, h!("x"), None, r.cx(), passo_do_foco(m).filter(|_| !chegou), Duration::ZERO)?;
                     self.lente_anda = true;
                     self.lente.strength(1., m.popover())?;
                 }
@@ -1529,6 +1549,18 @@ mod tests {
         }
         unsafe { f.soltar() };
         soltar_rascunho();
+    }
+
+    /// Um toque no controle é um movimento só: chega rápido e nunca passa do ponto.
+    #[test]
+    fn o_foco_do_controle_anda_uma_vez_e_para() {
+        let s = passo_do_foco(&Motion::default()).unwrap();
+        let em = |ms: i32| s.sample(0., 0., 1., ms as f32 / 1000.).0;
+        for ms in 1..1000 {
+            assert!(em(ms) >= em(ms - 1) - 1e-4 && em(ms) <= 1.0001, "aos {ms} ms ele voltou ou passou do ponto: {}", em(ms));
+        }
+        assert!(em(130) > 0.97, "{}", em(130));
+        assert_eq!(passo_do_foco(&Motion { reduced: true, ..Motion::default() }), None);
     }
 
     #[test]
