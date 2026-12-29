@@ -38,7 +38,7 @@ with open(sys.argv[1], 'wb') as f:
     linha = ctypes.create_unicode_buffer(subprocess.list2cmdline(sys.argv[2:]))
     if not k.CreateProcessW(None, linha, None, None, True, 0x08000000, None, None, ctypes.byref(si), ctypes.byref(pi)):
         raise ctypes.WinError(ctypes.get_last_error())
-    if k.WaitForSingleObject(w.HANDLE(pi.p), 180000):
+    if k.WaitForSingleObject(w.HANDLE(pi.p), int(__import__('os').environ.get('AREA_PRAZO', '180')) * 1000):
         k.TerminateProcess(w.HANDLE(pi.p), 9)
     codigo = w.DWORD()
     k.GetExitCodeProcess(w.HANDLE(pi.p), ctypes.byref(codigo))

@@ -10,14 +10,14 @@
 //! Nada entra no jogo. De fora ficam só os online e os com proteção contra trapaça: pausado, um cai do servidor, e o
 //! outro toma a pausa por trapaça.
 //!
-//! TRÊS TEMPERATURAS no completo, e o Matrix escolhe a cada troca (medido na 5090, um jogo de 14 GB na placa e 8 na RAM):
-//! - QUENTE: ele e o próximo cabem juntos. Só pausa, com tudo no lugar: 0,2 s para ir, 0,02 s para voltar.
-//! - MORNO: cabem juntos na placa, e não na RAM. Só a RAM vai para o SSD: 2 s e 0,9 s.
-//! - FRIO: não cabem. Vai tudo: 8 a 14 s e 4 s. É também o do menu, que é pedido para liberar o PC.
-//! O que estava quente esfria sozinho quando um terceiro jogo precisa do lugar.
+//! O JOGO GUARDADO VAI INTEIRO PARA O SSD, e nada dele fica na placa nem na RAM. O que muda é quando:
+//! - Ele e o próximo cabem juntos: ele só pausa (0,2 s), o próximo já entra, e ele vai para o SSD logo atrás, sozinho.
+//! - Não cabem: ele vai antes (8 a 14 s numa placa cheia), porque o próximo precisa do lugar.
+//! QUENTE é o que ainda não foi: escolhido de novo nesse meio-tempo, ele volta na hora.
 //!
-//! O PROCESSO DO JOGO CONTINUA ABERTO, parado e quase sem ocupar RAM. Por isso o jogo guardado não
-//! sobrevive a desligar o PC, e quem desliga pelo Matrix é avisado antes.
+//! O PROCESSO DO JOGO CONTINUA ABERTO, parado e vazio: os objetos dele no Windows e no driver não cabem em arquivo.
+//! Por isso DESLIGAR COM JOGO GUARDADO É HIBERNAR: a energia é cortada do mesmo jeito, e ele volta com o PC. Reiniciar
+//! fecha os guardados, e quem reinicia pelo Matrix é avisado antes.
 use crate::{bridge_model::Target, session_store::Active};
 use serde::{Deserialize, Serialize};
 use std::{io::Read, os::windows::process::CommandExt, path::{Path, PathBuf}, process::{Child, Command, Stdio}, sync::{atomic::{AtomicBool, AtomicUsize, Ordering::*}, Mutex}, time::{Duration, Instant}};
@@ -136,6 +136,9 @@ pub struct Guardado {
     #[serde(default)]
     pub precisa: (u64, u64),
 }
+/// Um condutor por vez: quem guarda, traz de volta ou esfria segura isto até acabar.
+static OBRA: Mutex<()> = Mutex::new(());
+fn obra() -> std::sync::MutexGuard<'static, ()> { OBRA.lock().unwrap_or_else(|e| e.into_inner()) }
 static LISTA: Mutex<Vec<Guardado>> = Mutex::new(Vec::new());
 /// A tela pergunta a cada quadro: sem jogo guardado, nem pega a tranca.
 static QUANTOS: AtomicUsize = AtomicUsize::new(0);
@@ -233,6 +236,8 @@ fn matar(jogo: &Active) {
 pub fn ha_o_que_podar() -> bool { quantos() != 0 || !A_CAMINHO.lock().unwrap_or_else(|e| e.into_inner()).is_empty() }
 /// Os que fecharam por conta própria (ou pelo Gerenciador de Tarefas) saem da lista.
 pub fn podar() {
+    // No meio de uma ida ao SSD o jogo pode parecer solto por um instante.
+    let _obra = match OBRA.try_lock() { Ok(o) => o, Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(), Err(_) => return };
     if chegaram() { salvar(); }
     if quantos() == 0 { return; }
     // O que voltou a andar por conta própria (o condutor caiu, e a peça o soltou) também sai: ele é um jogo aberto.
@@ -262,20 +267,43 @@ pub fn encerrar_todos() {
     for g in &todos { matar(&g.jogo); esquecer(&g.jogo.target); }
     salvar();
 }
-/// O que a confirmação de desligar diz a mais.
-pub fn aviso_ao_desligar() -> Option<String> {
+/// O que a confirmação de energia diz a mais. Só reiniciar fecha os guardados: ver `energia`.
+pub fn aviso_ao_desligar(reinicia: bool) -> Option<String> {
     let l = lista();
-    match &l[..] {
-        [] => None,
-        [g] => Some(format!("{} está guardado no quick resume e vai fechar.", g.jogo.name)),
-        _ => Some(format!("{} jogos guardados no quick resume vão fechar.", l.len())),
+    Some(match (&l[..], reinicia) {
+        ([], _) => return None,
+        ([g], true) => format!("{} está guardado no quick resume e vai fechar.", g.jogo.name),
+        (_, true) => format!("{} jogos guardados no quick resume vão fechar.", l.len()),
+        ([g], false) => format!("{} está guardado: o PC hiberna, e ele volta de onde parou.", g.jogo.name),
+        (_, false) => format!("{} jogos guardados: o PC hiberna, e eles voltam de onde pararam.", l.len()),
+    })
+}
+/// O texto da confirmação de desligar ou reiniciar.
+pub fn nota_ao_desligar(reinicia: bool) -> String {
+    match aviso_ao_desligar(reinicia) {
+        None => "Salve seu progresso. Os aplicativos receberão o pedido de encerramento.".into(),
+        Some(a) if reinicia => format!("{a} O que não foi salvo se perde."),
+        Some(a) => a,
     }
 }
 
-/// O texto da confirmação de desligar ou reiniciar.
-pub fn nota_ao_desligar() -> String {
-    let base = "Salve seu progresso. Os aplicativos receberão o pedido de encerramento.";
-    aviso_ao_desligar().map_or_else(|| base.into(), |a| format!("{a} O que não foi salvo se perde."))
+/// Todo pedido de energia do Matrix passa por aqui. DESLIGAR COM JOGO GUARDADO HIBERNA; se não der, o erro volta para a
+/// pessoa e o PC continua ligado: desligar assim mesmo jogaria fora justamente o que ela mandou guardar.
+pub fn energia(a: crate::console_model::PowerAction) -> windows::core::Result<()> {
+    if a != crate::console_model::PowerAction::Shutdown || quantos() == 0 { return crate::console_power::execute(a); }
+    let _obra = obra();
+    for g in lista().into_iter().filter(|g| g.quente) { esfriar(&g); }
+    use crate::bloqueio::energia::*;
+    if !sabe().hibernacao_ligada {
+        hibernacao(true).map_err(|e| { anotar(&format!("a hibernação não ligou: {e}")); windows::core::Error::new(E_FAIL, e) })?;
+        // Inteiro: o tamanho de sempre (40% da RAM) pode não caber um jogo grande aberto na frente.
+        let r = Command::new("powercfg.exe").args(["/hibernate", "/size", "100"]).creation_flags(0x0800_0000).status();
+        anotar(&format!("hibernação ligada; tamanho inteiro: {}", r.is_ok_and(|s| s.success())));
+    }
+    anotar(&format!("desligando com {} guardados: hibernar", quantos()));
+    let r = crate::bloqueio::chamar::dormir(Acao::Hibernar);
+    if let Err(e) = &r { anotar(&format!("o Windows não hibernou: {e}")); }
+    r
 }
 
 /* ---------------- a página dele no menu rápido ---------------- */
@@ -304,7 +332,7 @@ fn montar(guardados: &[Guardado], aberto: Option<&str>, armado: Option<usize>, r
         linhas.push(Linha::de_fora(if fechar { "Fechar?".into() } else { ha_quanto(g.quando) }, Textos {
             nome: g.jogo.name.clone(), chave: g.jogo.target.clone(),
             no_a: if fechar { "Fechar o jogo" } else { "Voltar ao jogo" }, no_x: if fechar { "" } else { "Fechar o jogo" },
-            explica: if g.quente && !fechar { "Pausado, com tudo pronto na placa e na RAM: ele volta na hora. Se outro jogo precisar do lugar, vai para o SSD sozinho.".into() } else if g.leve.is_some() && !fechar { "Pausado no Windows. A memória dele sai da RAM, e a da placa é liberada quando outro jogo precisar. Ele volta de onde parou.".into() } else if fechar { "O jogo fecha, e o que não foi salvo nele se perde. O B desiste.".into() } else { format!("Guardado no SSD.{tamanho} Ele volta de onde parou.") },
+            explica: if g.quente && !fechar { "Acabou de pausar, e está indo inteiro para o SSD. A placa e a memória ficam livres em instantes.".into() } else if g.leve.is_some() && !fechar { "Pausado no Windows. A memória dele sai da RAM, e a da placa é liberada quando outro jogo precisar. Ele volta de onde parou.".into() } else if fechar { "O jogo fecha, e o que não foi salvo nele se perde. O B desiste.".into() } else { format!("Guardado no SSD.{tamanho} Ele volta de onde parou.") },
         }));
     }
     // A linha do jogo aberto não se fecha por aqui.
@@ -312,7 +340,7 @@ fn montar(guardados: &[Guardado], aberto: Option<&str>, armado: Option<usize>, r
         linhas.push(Linha::de_fora(String::new(), Textos { nome: "Nenhum jogo guardado".into(),
             explica: "Com um jogo aberto, abra outro: o primeiro vem para cá em vez de fechar, e volta de onde parou.".into(), ..Default::default() }));
     }
-    let aviso = if recado.is_empty() { "Experimental: salve antes. Desligar ou reiniciar o PC fecha os jogos guardados." } else { recado };
+    let aviso = if recado.is_empty() { "Experimental: salve antes. Desligar pelo Matrix hiberna o PC, e os guardados voltam. Reiniciar fecha todos." } else { recado };
     Vista { linhas, aviso: aviso.into() }
 }
 /// Para as fotos e os testes da tela.
@@ -395,17 +423,16 @@ fn ram_livre() -> u64 {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Jeito { Quente, Morno, Frio }
+enum Jeito { Quente, Frio }
 /// `cabem`: o tamanho da placa. `parados`: o que os outros guardados ainda têm nela. Tudo em MB.
 fn escolher(cabem: u64, parados: u64, este: u64, proximo: (u64, u64), livre: u64) -> Jeito {
-    if cabem == 0 || parados + este + proximo.0 + FOLGA.0 > cabem { Jeito::Frio }
-    else if livre < proximo.1 + FOLGA.1 { Jeito::Morno }
-    else { Jeito::Quente }
+    if cabem == 0 || parados + este + proximo.0 + FOLGA.0 > cabem || livre < proximo.1 + FOLGA.1 { Jeito::Frio } else { Jeito::Quente }
 }
 
-/// Leva o jogo para o SSD, ou só o pausa. `proximo`: o que vai abrir no lugar dele; sem um, vai tudo.
+/// Leva o jogo para o SSD, ou só o pausa e deixa a ida para `esfriar_os_pausados`. `proximo`: o que vai abrir no lugar.
 /// Só volta quando ele está parado, com o lugar livre para o próximo.
 pub fn guardar(jogo: Active, pid: u32, nasceu: u64, proximo: Option<&str>) -> Result<(), Falha> {
+    let _obra = obra();
     let mut m = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
     if unsafe { GlobalMemoryStatusEx(&mut m) }.is_ok() && m.ullAvailPageFile < RESERVA {
         return Err(Falha::Fica(if quantos() == 0 { "falta memória no Windows para mais um jogo".into() } else { "já há jogos guardados demais: feche um deles".into() }));
@@ -434,12 +461,10 @@ pub fn guardar(jogo: Active, pid: u32, nasceu: u64, proximo: Option<&str>) -> Re
             anotar(&format!("{nome}: {jeito:?}. Ele tem {} + {} MB, o próximo quer {} + {}, os outros têm {parados}; placa de {cabem}, RAM livre {}", precisa.0, precisa.1, quer.0, quer.1, ram_livre()));
         }
         if jeito == Jeito::Quente { return Ok(()); }
-        let mut args = vec!["guardar".into(), quem[0].clone(), quem[1].clone(), arq.clone()];
-        if jeito == Jeito::Morno { args.push("fica".into()); }
-        let dito = conduzir(&args)?;
+        let dito = conduzir(&["guardar".into(), quem[0].clone(), quem[1].clone(), arq.clone()])?;
         mudar(&|g| {
             g.quente = false;
-            if jeito == Jeito::Frio { g.na_placa = 0; }
+            g.na_placa = 0;
             let vram = valor(&dito, "vram");
             if g.precisa == (0, 0) { g.precisa = (vram, valor(&dito, "jogo").saturating_sub(vram)); g.mb = valor(&dito, "jogo"); }
         });
@@ -459,24 +484,48 @@ pub fn guardar(jogo: Active, pid: u32, nasceu: u64, proximo: Option<&str>) -> Re
 fn abrir_lugar(cabem: u64, quer: (u64, u64), menos: &[&str]) {
     for g in lista().into_iter().rev().filter(|g| g.quente && !menos.iter().any(|m| g.jogo.target.eq_ignore_ascii_case(m))) {
         let na_placa: u64 = com_lista(|l| l.iter().map(|g| g.na_placa).sum());
-        let (placa, ram) = (na_placa + quer.0 + FOLGA.0 > cabem, ram_livre() < quer.1 + FOLGA.1);
-        if !placa && !ram { return; }
-        let Some(arq) = arquivo(&g.jogo.target) else { return };
-        let mut args = vec!["guardar".into(), g.pid.to_string(), g.nasceu.to_string(), arq.to_string_lossy().into_owned()];
-        if !placa { args.push("fica".into()); }
-        match conduzir(&args) {
-            Ok(_) => {
-                anotar(&format!("{}: esfriou para dar lugar", g.jogo.name));
-                com_lista(|l| if let Some(o) = l.iter_mut().find(|o| o.pid == g.pid) { o.quente = false; if placa { o.na_placa = 0; } });
-            }
-            // Desfeito, ele voltou a andar atrás do outro: pausa-se de novo, do jeito leve.
-            Err(c) => {
-                anotar(&format!("{}: não esfriou ({c})", g.jogo.name));
-                if vivo(g.pid, g.nasceu) && parado(&g) == Some(false) { tirar(&g.jogo.target); let _ = guardar_leve(g.jogo.clone(), g.pid, g.nasceu); }
-            }
-        }
-        salvar();
+        if na_placa + quer.0 + FOLGA.0 <= cabem && ram_livre() >= quer.1 + FOLGA.1 { return; }
+        esfriar(&g);
     }
+}
+/// Um pausado vai inteiro para o SSD. Quem chama tem a `obra`.
+fn esfriar(g: &Guardado) -> bool {
+    let Some(arq) = arquivo(&g.jogo.target) else { return false };
+    let r = conduzir(&["guardar".into(), g.pid.to_string(), g.nasceu.to_string(), arq.to_string_lossy().into_owned()]);
+    // O Matrix pode ter caído depois de ele ir, e a anotação ainda dizer quente.
+    let ja_estava = || parado(g) == Some(true) && ponte_de(g.pid, g.nasceu, |p| p.sem_volta.load(Acquire) != 0) == Some(true);
+    let foi = r.is_ok() || r == Err(NO_SSD) && ja_estava();
+    if foi {
+        anotar(&format!("{}: foi inteiro para o SSD", g.jogo.name));
+        com_lista(|l| if let Some(o) = l.iter_mut().find(|o| (o.pid, o.nasceu) == (g.pid, g.nasceu)) { o.quente = false; o.na_placa = 0; });
+    } else {
+        anotar(&format!("{}: não foi para o SSD ({:?})", g.jogo.name, r.err()));
+        // Desfeito, ele voltou a andar atrás do outro: pausa-se de novo, do jeito leve.
+        if !vivo(g.pid, g.nasceu) { tirar_este(g); esquecer(&g.jogo.target); }
+        else if parado(g) == Some(false) && tirar_este(g) { let _ = guardar_leve(g.jogo.clone(), g.pid, g.nasceu); }
+    }
+    salvar();
+    foi
+}
+/// Só se ainda for ele: no meio da ida, a pessoa pode tê-lo fechado.
+fn tirar_este(g: &Guardado) -> bool { com_lista(|l| { let n = l.len(); l.retain(|o| (o.pid, o.nasceu) != (g.pid, g.nasceu)); l.len() != n }) }
+
+static ESFRIANDO: AtomicBool = AtomicBool::new(false);
+/// Depois de uma recusa (pouca RAM livre, quase sempre), quando tentar de novo.
+static DE_NOVO: Mutex<Option<Instant>> = Mutex::new(None);
+/// OS QUE SÓ PAUSARAM VÃO PARA O SSD, um por vez, com o próximo jogo já na tela. Chamada de tempos em tempos.
+pub fn esfriar_os_pausados() {
+    let proximo = || lista().into_iter().rev().find(|g| g.quente && ponte_de(g.pid, g.nasceu, |p| p.condutor.load(Acquire) == 0) == Some(true));
+    if quantos() == 0 || DE_NOVO.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| Instant::now() < t) { return; }
+    if proximo().is_none() || ESFRIANDO.swap(true, AcqRel) { return; }
+    std::thread::spawn(move || {
+        /* SEM FILA: com a pessoa trocando de jogo, quem espera pela obra é ela. Esperando aqui também, a ida de um jogo ao
+         * SSD entrava entre guardar um e trazer o outro, e a troca de 3 s levava 12. Fica para a próxima chamada. */
+        if let Ok(_obra) = OBRA.try_lock() {
+            if proximo().is_some_and(|g| !esfriar(&g)) { *DE_NOVO.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + Duration::from_secs(20)); }
+        }
+        ESFRIANDO.store(false, Release);
+    });
 }
 
 /* ---------------- o jeito leve ---------------- */
@@ -560,6 +609,8 @@ fn depois_de_voltar(r: Result<(), i32>, parado: Option<bool>) -> Depois {
 }
 /// Traz o jogo de volta, andando. ENCERRAR É O ÚLTIMO CASO: ali está o que a pessoa não salvou.
 pub fn voltar(alvo: &str) -> Volta {
+    // Se ele está a caminho do SSD, termina de ir e volta de lá.
+    let _obra = obra();
     let Some(g) = tirar(alvo) else { return Volta::Perdido };
     if let Some(janelas) = g.leve.clone() {
         let andou = mandar(&g.jogo, false);
@@ -720,13 +771,14 @@ mod tests {
             jogo: Active { target: alvo.into(), name: nome.into(), steam_id: 0, xbox_id: None, processes: vec![crate::session_store::Identity { pid, created: 1, exe: alvo.into() }], checkpoint: 0 },
             pid, nasceu: 1, mb: 0, quando: 0, leve: None, quente: false, na_placa: 0, precisa: (0, 0),
         };
-        assert!(!guardado("C:\\A\\a.exe") && aviso_ao_desligar().is_none());
+        assert!(!guardado("C:\\A\\a.exe") && aviso_ao_desligar(true).is_none());
         com_lista(|l| l.push(g("C:\\A\\a.exe", "Alfa", 11)));
         assert!(guardado("c:\\a\\A.EXE") && !guardado("C:\\B\\b.exe") && e_guardado(11) && !e_guardado(12));
-        assert_eq!(aviso_ao_desligar().unwrap(), "Alfa está guardado no quick resume e vai fechar.");
+        assert_eq!(aviso_ao_desligar(true).unwrap(), "Alfa está guardado no quick resume e vai fechar.");
+        assert_eq!(nota_ao_desligar(false), "Alfa está guardado: o PC hiberna, e ele volta de onde parou.");
         com_lista(|l| l.push(g("C:\\B\\b.exe", "Beta", 12)));
         assert_eq!(lista().iter().map(|g| g.jogo.name.as_str()).collect::<Vec<_>>(), ["Beta", "Alfa"], "o mais novo primeiro");
-        assert!(aviso_ao_desligar().unwrap().starts_with("2 jogos"));
+        assert!(aviso_ao_desligar(true).unwrap().starts_with("2 jogos"));
         assert_eq!(tirar("c:\\b\\b.exe").unwrap().pid, 12);
         com_lista(|l| l.clear());
         assert!(!e_guardado(11));
@@ -749,7 +801,7 @@ mod tests {
         // Os números da 5090 com 32 GB de RAM: dois grandes cabem juntos na placa.
         let livre_ram = 14_000;
         assert_eq!(escolher(32_187, 0, 14_079, (12_000, 8_000), livre_ram), Jeito::Quente);
-        assert_eq!(escolher(32_187, 0, 14_079, (14_000, 14_000), livre_ram), Jeito::Morno, "a RAM não dá para os dois");
+        assert_eq!(escolher(32_187, 0, 14_079, (14_000, 14_000), livre_ram), Jeito::Frio, "a RAM não dá para os dois");
         assert_eq!(escolher(32_187, 14_000, 14_079, (12_000, 8_000), livre_ram), Jeito::Frio, "um terceiro grande não cabe");
         assert_eq!(escolher(32_187, 14_000, 14_079, (0, 0), livre_ram), Jeito::Quente, "voltar para um que já está na placa");
         assert_eq!(escolher(8_000, 0, 5_000, (4_000, 4_000), livre_ram), Jeito::Frio);

@@ -207,7 +207,7 @@ impl Foto<'_> {
     }
 }
 
-pub struct Feito { pub vram: u64, pub novos: u64, pub gravados: u64, pub arquivo: u64, pub vivo: u64, pub parar: f64, pub placa_livre: f64, pub total: f64 }
+pub struct Feito { pub vram: u64, pub novos: u64, pub gravados: u64, pub arquivo: u64, pub vivo: u64, pub parar: f64, pub placa_livre: f64, pub total: f64, /** O que ele ainda tem na placa e na RAM no fim, em MB. */ pub ficou: (u64, u64) }
 
 /// As panes de mentira da `prova.ps1`: `falha-…` dá erro naquele ponto, `cai-…` derruba o condutor.
 fn pane(prova: &str, ponto: &str) -> R<()> {
@@ -282,13 +282,14 @@ pub fn guardar(pid: u32, nasc: u64, caminho: &Path, prova: &str) -> R<Feito> {
         j.pede(cmd::GUARDADO)?;
         Ok(Feito {
             vram: j.p().da_placa.load(SeqCst).max(0) as u64, novos: foto.novos.load(Relaxed), gravados: foto.gravados.load(Relaxed), arquivo,
-            vivo: regs.iter().map(|r| r.ctam as u64).sum(), parar, placa_livre, total: 0.0,
+            vivo: regs.iter().map(|r| r.ctam as u64).sum(), parar, placa_livre, total: 0.0, ficou: (0, 0),
         })
     });
     match r {
         Ok(mut f) => {
             if !j.congelar() { eprintln!("o Windows não suspendeu o jogo; ele continua parado pela peça"); }
             unsafe { K32EmptyWorkingSet(j.h); }
+            f.ficou = (placa.do_jogo_nela() as u64, j.na_ram());
             f.total = t.elapsed().as_secs_f64();
             eprintln!("preparar {preparar:.2}, parar {parar:.2}, placa livre em {:.2}; RAM livre {ram:.1} -> {:.1} GB", f.placa_livre, livre());
             Ok(f)

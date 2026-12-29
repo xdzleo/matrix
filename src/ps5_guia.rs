@@ -1279,7 +1279,7 @@ fn confirmar(t: &mut Tela, acao: PowerAction, w: f32, h: f32) {
     let ui = t.ui;
     let (rw, rh, s) = (t.r.w, t.r.h, t.r.s);
     t.list.rect(0.0, 0.0, w, h, argb(if ui.jogo_atras.is_some() { 0xb8050609 } else { 0xe6050609 }), 0.0);
-    let desligar = crate::retomar::nota_ao_desligar();
+    let desligar = crate::retomar::nota_ao_desligar(acao == PowerAction::Restart);
     let (pergunta, nota) = match acao {
         PowerAction::CloseGame => (format!("Fechar {}?", if jogando(ui) { ui.running_name.as_str() } else { "o jogo" }), "O que não foi salvo vai ser perdido."),
         PowerAction::Shutdown => ("Desligar o PC?".into(), desligar.as_str()),

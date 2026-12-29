@@ -25,8 +25,9 @@ Sai com `OK jogo=… total=…` ou `ERRO motivo`; os códigos estão no `erro` d
 
 ## O que ele não faz
 
-- **Não sobrevive a desligar o PC.** O processo continua aberto, parado e quase sem RAM. Só o conteúdo
-  está no disco; os objetos dele no Windows e no driver, não.
+- **Não sobrevive a reiniciar o PC.** O processo continua aberto, parado e quase sem RAM. Só o conteúdo
+  está no disco; os objetos dele no Windows e no driver, não. Por isso o desligar do Matrix hiberna quando
+  há jogo guardado. Reiniciar, atualizar o driver ou faltar energia com o PC ligado encerram os guardados.
 - Só entra em jogo de 64 bits, sem proteção contra trapaça e que não seja online, aberto pelo Matrix.
 - O que fica de fora daqui (32 bits, aberto por fora, outra placa) o Matrix guarda do jeito leve, sem a peça: ver
   `src/retomar.rs`.

@@ -897,7 +897,7 @@ impl Feito {
 
 fn aviso(i: usize) -> String {
     let base = if i == 1 { "Aperte de novo para reiniciar." } else { "Aperte de novo para desligar." };
-    crate::retomar::aviso_ao_desligar().map_or_else(|| base.into(), |a| format!("{base} {a}"))
+    crate::retomar::aviso_ao_desligar(i == 1).map_or_else(|| base.into(), |a| format!("{base} {a}"))
 }
 
 fn pedir_teclado() {

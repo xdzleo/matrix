@@ -87,6 +87,8 @@ fn atender(porta: u16) {
     };
     if porta == PORTA { celular_base::anotar_endereco(&chave); }
     let do_matrix = chave.clone();
+    let _ = celular_pc::DESLIGAR.set(Box::new(move || desligar(&do_matrix)));
+    let do_matrix = chave.clone();
     let casa = Casa { chave, matrix: Box::new(move |r| pelo_matrix(r, &do_matrix)), publica: true };
     celular_base::servir(ouvinte, Arc::new(AtomicBool::new(false)), Arc::new(casa));
 }
@@ -138,6 +140,20 @@ fn repassar(req: &Requisicao, chave: &str) -> Option<Resposta> {
     let mut tudo = Vec::new();
     c.take(16 << 20).read_to_end(&mut tudo).ok()?;
     ler_resposta(&tudo)
+}
+
+/// NA DÚVIDA, NÃO DESLIGA: um jogo guardado se perderia, e só o Matrix sabe hibernar com ele.
+fn desligar(chave: &str) -> Result<(), String> {
+    if celular_pc::janela_do_matrix().is_some() {
+        return match repassar(&Requisicao::nova("POST", "/api/desligar", json!({})), chave) {
+            Some(r) if r.ok() => Ok(()),
+            _ => Err("O Matrix não respondeu, e o PC continua ligado. Tente de novo".into()),
+        };
+    }
+    if celular_pc::ficou_guardado(&raiz_vitrine().join("guardados").join("guardados.json")) {
+        return Err("Há jogo guardado no quick resume. Ligue o Matrix antes de desligar o PC".into());
+    }
+    console_power::execute(console_model::PowerAction::Shutdown).map_err(|e| format!("O Windows não deixou ({})", e.code()))
 }
 
 fn ler_resposta(tudo: &[u8]) -> Option<Resposta> {

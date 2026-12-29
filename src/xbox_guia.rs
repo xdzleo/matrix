@@ -836,7 +836,7 @@ fn confirmar(t: &mut Tela, acao: PowerAction) {
     let nota = match acao {
         PowerAction::Exit => "O painel será encerrado. Seu jogo permanece aberto.",
         PowerAction::CloseGame => "Salve seu progresso antes de fechar o jogo.",
-        _ => &crate::retomar::nota_ao_desligar(),
+        _ => &crate::retomar::nota_ao_desligar(acao == PowerAction::Restart),
     };
     let mut y = 124.0;
     for l in t.quebra(R26, nota, GL - 60.0, 4) {

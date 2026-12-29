@@ -96,6 +96,7 @@ impl Servidor {
                 Err(e) if !parar.load(Ordering::SeqCst) => {
                     eprintln!("celular: sem o serviço ({e}); o Matrix atende sozinho");
                     let _ = crate::celular_pc::SHELL.set(crate::update_store::helper());
+                    let _ = crate::celular_pc::DESLIGAR.set(Box::new(desligar));
                     match TcpListener::bind((Ipv4Addr::UNSPECIFIED, PORTA)) {
                         Ok(o) => abrir(&portas, &parar, o, Casa { chave, matrix: pela_tela(envia), publica: true }),
                         Err(e) => eprintln!("celular: porta {PORTA}: {e}"),
@@ -149,12 +150,18 @@ static NA_FILA: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize:
 /// ficava os oito segundos inteiros esperando.
 pub fn tem_pedido() -> bool { NA_FILA.load(Ordering::Acquire) != 0 }
 
+fn desligar() -> Result<(), String> { crate::retomar::energia(crate::console_model::PowerAction::Shutdown).map_err(|e| format!("O Windows não deixou ({})", e.code())) }
 /// Quem responde é o laço da tela, com a biblioteca de verdade.
 fn pela_tela(envia: Envio) -> Matrix {
     Box::new(move |req| {
         if let Some(numero) = req.caminho.strip_prefix("/capa-da-loja/") { return capa_da_loja(numero); }
         // O que o serviço não conseguiu encerrar por não ser administrador.
         if req.e("POST", "/api/encerrar") { return crate::celular_pc::encerrar_aqui(&req.json()).0; }
+        // A resposta sai antes: com jogo a caminho do SSD, hibernar espera ele chegar.
+        if req.e("POST", "/api/desligar") {
+            std::thread::spawn(|| { if let Err(e) = desligar() { crate::celular_pc::recado(e); } });
+            return Resposta::json(serde_json::json!({ "ok": true, "status": "O PC vai desligar" }));
+        }
         let pedido = match pedido_de(req) { Ok(p) => p, Err(r) => return r };
         let (resposta, recebe) = mpsc::channel();
         // Contado antes de entrar na fila: quem tira nunca acha um pedido ainda por contar.

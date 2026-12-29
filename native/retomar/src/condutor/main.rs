@@ -63,7 +63,7 @@ fn faz(a: &[String]) -> R<String> {
         ["guardar", p, n, arq, ref resto @ ..] => {
             let (p, n) = numeros(p, n)?;
             let f = guardar::guardar(p, n, Path::new(arq), resto.first().copied().unwrap_or(""))?;
-            Ok(format!("OK jogo={} vram={} gravou={} arquivo={} vivo={} parar={:.2} placa={:.2} total={:.2}", f.novos / MB, f.vram / MB, f.gravados / MB, f.arquivo / MB, f.vivo / MB, f.parar, f.placa_livre, f.total))
+            Ok(format!("OK jogo={} vram={} gravou={} arquivo={} vivo={} parar={:.2} placa={:.2} total={:.2} ficou_na_placa={} ficou_na_ram={}", f.novos / MB, f.vram / MB, f.gravados / MB, f.arquivo / MB, f.vivo / MB, f.parar, f.placa_livre, f.total, f.ficou.0, f.ficou.1))
         }
         ["voltar", p, n, arq] => {
             let (p, n) = numeros(p, n)?;

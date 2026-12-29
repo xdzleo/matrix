@@ -506,6 +506,20 @@ fn energia(acao: &str, minutos: u64) -> Feito<String> {
     });
     Ok(if minutos > 0 { format!("{nome} em {minutos} min") } else { nome.into() })
 }
+/// Como se desliga o PC: com jogo guardado no quick resume ele hiberna, e quem sabe deles é o Matrix (`retomar::energia`).
+pub static DESLIGAR: OnceLock<Box<dyn Fn() -> Feito + Send + Sync>> = OnceLock::new();
+/// O Matrix fechou e deixou jogo guardado: o processo dele ainda está lá.
+pub fn ficou_guardado(lista: &Path) -> bool {
+    use windows::Win32::System::Threading::*;
+    let v: Value = std::fs::read(lista).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    v.as_array().into_iter().flatten().any(|g| unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, g["pid"].as_u64().unwrap_or(0) as u32) else { return false };
+        let (mut nasceu, mut b, mut c, mut d) = Default::default();
+        let ok = GetProcessTimes(h, &mut nasceu, &mut b, &mut c, &mut d).is_ok();
+        let _ = CloseHandle(h);
+        ok && Some((nasceu.dwHighDateTime as u64) << 32 | nasceu.dwLowDateTime as u64) == g["nasceu"].as_u64()
+    })
+}
 fn executar(acao: &str) -> Feito {
     use crate::console_model::PowerAction;
     if ensaio() { return Ok(()); }
@@ -513,7 +527,7 @@ fn executar(acao: &str) -> Feito {
     match acao {
         "suspender" => pc(PowerAction::Repouso),
         "reiniciar" => pc(PowerAction::Restart),
-        "desligar" => pc(PowerAction::Shutdown),
+        "desligar" => DESLIGAR.get().map_or_else(|| pc(PowerAction::Shutdown), |f| f()),
         "bloquear" => unsafe { windows::Win32::System::Shutdown::LockWorkStation().map_err(recusa) },
         "acordar_telas" => { acordar_as_telas(); Ok(()) }
         "apagar_telas" => unsafe {
@@ -542,6 +556,21 @@ mod tests {
                 println!("{} {acao}: {:?}", t["nome"], tela(&json!({ "id": t["id"], "acao": acao }), &fechado()));
             }
         }
+    }
+
+    #[test]
+    fn sabe_se_ficou_jogo_guardado() {
+        use windows::Win32::System::Threading::*;
+        let (mut n, mut b, mut c, mut d) = Default::default();
+        unsafe { GetProcessTimes(GetCurrentProcess(), &mut n, &mut b, &mut c, &mut d).unwrap(); }
+        let nasceu = (n.dwHighDateTime as u64) << 32 | n.dwLowDateTime as u64;
+        let p = std::env::temp_dir().join(format!("matrix-guardados-{}.json", std::process::id()));
+        for (v, quer) in [(json!([]), false), (json!([{ "pid": std::process::id(), "nasceu": nasceu }]), true), (json!([{ "pid": std::process::id(), "nasceu": nasceu + 1 }]), false)] {
+            std::fs::write(&p, v.to_string()).unwrap();
+            assert_eq!(ficou_guardado(&p), quer, "{v}");
+        }
+        std::fs::remove_file(&p).unwrap();
+        assert!(!ficou_guardado(&p));
     }
 
     #[test]

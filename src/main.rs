@@ -5615,7 +5615,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 barra_console::Acao::Energia(acao)=>{
                     if background_test||console_test{eprintln!("energia, SÓ TESTE: {acao:?}");}
                     else{
-                        let result=power_tx.clone();std::thread::spawn(move||{let _=result.send(console_power::execute(acao).map(|_|acao).map_err(|e|format!("O Windows recusou o pedido de energia ({}).",e.code())));});
+                        let result=power_tx.clone();std::thread::spawn(move||{let _=result.send(retomar::energia(acao).map(|_|acao).map_err(|e|format!("O Windows recusou o pedido de energia ({}).",e.code())));});
                     }
                 }
             }
@@ -9460,7 +9460,7 @@ unsafe fn run() -> windows::core::Result<()> {
                             mouse_controle::LIVRE.store(true,std::sync::atomic::Ordering::Release);
                         }
                         PowerAction::Shutdown|PowerAction::Restart|PowerAction::Repouso=>{
-                            let result=power_tx.clone();std::thread::spawn(move||{let _=result.send(console_power::execute(action).map(|_|action).map_err(|e|format!("O Windows recusou o pedido de energia ({}).",e.code())));});
+                            let result=power_tx.clone();std::thread::spawn(move||{let _=result.send(retomar::energia(action).map(|_|action).map_err(|e|format!("O Windows recusou o pedido de energia ({}).",e.code())));});
                         }
                     }}
                 }
@@ -9512,7 +9512,7 @@ unsafe fn run() -> windows::core::Result<()> {
                         if console_test{eprintln!("console power TEST ONLY: {:?}",acao);ui.system.snapshot.message="Teste: nenhuma alteração de energia foi executada.".into();}
                         else{
                             ui.system.snapshot.message="Pedido enviado ao Windows.".into();
-                            let result=power_tx.clone();std::thread::spawn(move||{let _=result.send(console_power::execute(acao).map(|_|acao).map_err(|e|format!("O Windows recusou o pedido de energia ({}).",e.code())));});
+                            let result=power_tx.clone();std::thread::spawn(move||{let _=result.send(retomar::energia(acao).map(|_|acao).map_err(|e|format!("O Windows recusou o pedido de energia ({}).",e.code())));});
                         }
                     }
                 }

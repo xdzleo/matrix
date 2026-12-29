@@ -916,7 +916,7 @@ pub fn draw(
                 let note = match action {
                     PowerAction::Exit => "O painel será encerrado. Seu jogo permanece aberto.",
                     PowerAction::CloseGame => "Salve seu progresso antes de fechar o jogo.",
-                    _ => &crate::retomar::nota_ao_desligar(),
+                    _ => &crate::retomar::nota_ao_desligar(action == PowerAction::Restart),
                 };
                 text(list, body, x, s(240.) + title.line_height + s(10.), note, s(1660.), glass::SOFT);
                 let (by, bw, bh, pitch) = (s(420.), s(420.), s(88.), s(440.));

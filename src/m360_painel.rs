@@ -552,7 +552,7 @@ fn confirma(p: &mut Pano, sel: usize, w: f32, h: f32) {
     let nota = match acao {
         PowerAction::Exit => "O painel será encerrado. Seu jogo permanece aberto.",
         PowerAction::CloseGame => "Salve seu progresso antes de fechar o jogo.",
-        _ => &crate::retomar::nota_ao_desligar(),
+        _ => &crate::retomar::nota_ao_desligar(acao == PowerAction::Restart),
     };
     let sim = if c.busy { "Aguarde…" } else { "Confirmar" };
     perguntar(p, Pergunta { titulo: acao.label(), nota, recado: &c.message, sim }, sel, |ui, i| ui.console.confirm_yes = i == 1, w, h);

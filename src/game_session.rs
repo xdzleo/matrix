@@ -624,6 +624,7 @@ impl Service {
                     podei=Instant::now();
                     let antes=crate::retomar::quantos();
                     crate::retomar::podar();
+                    crate::retomar::esfriar_os_pausados();
                     if crate::retomar::quantos()!=antes{let _=events.send(Event::Guardados);}
                 }
             }
@@ -1636,6 +1637,31 @@ mod tests {
             assert!(crate::retomar::quantos() == 2 && !crate::retomar::guardado(&volta.target));
             certo(volta);
             na_frente = volta;
+        }
+        // INTEIROS NO SSD: com outro na frente, os que só pausaram vão sozinhos, e o da frente segue andando certo.
+        if std::env::var_os("MATRIX_RETOMAR_LEVE").is_none() {
+            let quadros = |g: &Game| std::fs::read_to_string(jogos.join(&g.name).with_extension("txt")).unwrap().lines().rev().find_map(|l| l.strip_prefix("quadro=")?.split(' ').next()?.parse::<u64>().ok()).unwrap();
+            let (t, q) = (Instant::now(), quadros(na_frente));
+            while crate::retomar::lista().iter().any(|g| g.quente) { assert!(t.elapsed() < Duration::from_secs(90), "não foram para o SSD"); std::thread::sleep(Duration::from_millis(50)); }
+            let durou = t.elapsed().as_secs_f64();
+            let q2 = quadros(na_frente);
+            std::thread::sleep(Duration::from_secs(8));
+            eprintln!("INTEIROS NO SSD em {durou:.1} s; o da frente fez {:.0} quadros/s nisso e {:.0} depois", (q2 - q) as f64 / durou.max(0.05), (quadros(na_frente) - q2) as f64 / 8.0);
+            certo(na_frente);
+            for volta in [&c, &a, &b] {
+                let (t, vai) = (Instant::now(), na_frente);
+                s.send(Command::Launch(volta.clone()));
+                ate("guardar o da frente", &foi(na_frente));
+                ate("voltar do SSD", &abriu(volta));
+                eprintln!("TROCA DO SSD {} -> {}: {:.2} s", na_frente.name, volta.name, t.elapsed().as_secs_f64());
+                na_frente = volta;
+                let (t2, q) = (Instant::now(), quadros(volta));
+                while crate::retomar::lista().iter().any(|g| g.quente) { assert!(t.elapsed() < Duration::from_secs(120), "não foram para o SSD"); std::thread::sleep(Duration::from_millis(50)); }
+                let (durou, q2) = (t2.elapsed().as_secs_f64(), quadros(volta));
+                std::thread::sleep(Duration::from_secs(5));
+                eprintln!("  {} foi atrás em {durou:.1} s; o da frente fez {:.0} quadros/s nisso e {:.0} depois", vai.name, (q2 - q) as f64 / durou, (quadros(volta) - q2) as f64 / 5.0);
+                certo(volta);
+            }
         }
         s.send(Command::Descartar(c.target.clone()));
         ate("fechar gama", &|e| matches!(e, Event::Guardados));
