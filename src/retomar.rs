@@ -188,6 +188,8 @@ fn chegaram() -> bool {
 
 /// Ao abrir o Matrix: os que continuam parados na memória voltam para a lista; o resto é lixo.
 pub fn carregar() {
+    // O que o primeiro jogo esperaria: qual é a placa, a cópia da peça, e o nome dos aparelhos (ver `native/retomar/src/aparelhos.rs`).
+    if !cfg!(test) && ligado() { std::thread::spawn(|| if placa_serve() && peca().is_some() { if let Some(c) = condutor() { let _ = Command::new(c).arg("nomes").creation_flags(0x0800_0000).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status(); } }); }
     let Some(p) = pasta() else { return };
     let l: Vec<Guardado> = std::fs::read(p.join("guardados.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     let (l, resto): (Vec<_>, Vec<_>) = l.into_iter().partition(|g| parado(g) == Some(true));

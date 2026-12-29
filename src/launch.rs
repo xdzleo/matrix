@@ -329,7 +329,32 @@ fn executar(uri: &str, parametros: &str) -> Option<HANDLE> {
     }
     executar_direto(uri, parametros)
 }
+/// UM JOGO QUE É UM `.exe` NO DISCO ABRE SEM PASSAR PELO SHELL, que gasta alguns ms descobrindo o que já se sabe. `None`: vai
+/// pelo shell, como sempre. É o caso do que veio da internet (o aviso do Windows é da pessoa, e só o shell o mostra), do que
+/// pede administrador, do que tem pasta própria registrada (`App Paths`) e de tudo o que não for um programa comum.
+fn executar_programa(uri: &str, parametros: &str) -> Option<HANDLE> {
+    use windows::Win32::System::{Registry::*, Threading::*};
+    let exe = std::path::Path::new(uri);
+    if !exe.is_absolute() || !exe.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) || uri.contains('"') { return None; }
+    // Um caminho de rede, ou longo demais para muito programa.
+    if uri.starts_with("\\\\") || uri.len() >= 240 || std::path::Path::new(&format!("{uri}:Zone.Identifier")).exists() { return None; }
+    let nome = exe.file_name()?.to_string_lossy();
+    let pasta = HSTRING::from(exe.parent()?.as_os_str());
+    unsafe {
+        for raiz in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+            let mut k = HKEY::default();
+            if RegOpenKeyExW(raiz, &HSTRING::from(format!("Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{nome}")), 0, KEY_READ, &mut k).is_ok() { let _ = RegCloseKey(k); return None; }
+        }
+        let mut linha: Vec<u16> = format!("\"{uri}\"{}{parametros}", if parametros.is_empty() { "" } else { " " }).encode_utf16().chain([0]).collect();
+        let si = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, dwFlags: STARTF_USESHOWWINDOW, wShowWindow: SW_SHOWNORMAL.0 as u16, ..Default::default() };
+        let mut pi = PROCESS_INFORMATION::default();
+        CreateProcessW(&HSTRING::from(uri), windows::core::PWSTR(linha.as_mut_ptr()), None, None, false, PROCESS_CREATION_FLAGS(0), None, &pasta, &si, &mut pi).ok()?;
+        let _ = CloseHandle(pi.hThread);
+        Some(pi.hProcess)
+    }
+}
 fn executar_direto(uri: &str, parametros: &str) -> Option<HANDLE> {
+    if let Some(h) = executar_programa(uri, parametros) { return Some(h); }
     unsafe {
         let verb = HSTRING::from("open");
         let file = HSTRING::from(uri);

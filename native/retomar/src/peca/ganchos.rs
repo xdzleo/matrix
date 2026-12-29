@@ -217,6 +217,8 @@ pub fn ocupada() -> Option<(usize, i64, u64)> {
 
 unsafe fn segura(quadro: bool) {
     if quadro { QUADROS.fetch_add(1, Relaxed); }
+    #[cfg(feature = "conta")]
+    if quadro { crate::conta::dizer(); }
     // Quem ainda não entregou quadro nenhum para no envio de trabalho.
     if !SEGURAR.load(Acquire) || !quadro && QUADROS.load(Relaxed) != 0 { return; }
     SetEvent(SEGUREI.load(Relaxed));
@@ -316,13 +318,22 @@ unsafe fn instala() -> bool {
     g(b"NtGdiDdDDIPresentRedirected\0", quadro::<3> as _, &QUADRO[3], false);
     g(b"NtGdiDdDDIPresentMultiPlaneOverlay3\0", quadro::<4> as _, &QUADRO[4], false);
     // Os da abertura do jogo (ver `abertura.rs`) são só pressa: sem eles, tudo segue como sempre.
-    use crate::abertura::*;
+    use crate::{abertura::*, lembrar::*};
+    crate::lembrar::comecar();
     let w = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
     let hid = w("hid.dll");
-    LoadLibraryExW(hid.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
-    for (m, nome, meu, antiga) in [(&hid, c"HidD_GetProductString", produto as *const c_void, &PRODUTO), (&hid, c"HidD_GetManufacturerString", fabricante as _, &FABRICANTE), (&w("combase.dll"), c"CoCreateInstance", criar_objeto as _, &CRIAR_OBJETO)] {
+    let (setup, cm) = (w("setupapi.dll"), w("cfgmgr32.dll"));
+    for m in [&hid, &setup, &cm] { LoadLibraryExW(m.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32); }
+    for (m, nome, meu, antiga) in [(&hid, c"HidD_GetProductString", produto as *const c_void, &PRODUTO), (&hid, c"HidD_GetManufacturerString", fabricante as _, &FABRICANTE), (&w("combase.dll"), c"CoCreateInstance", criar_objeto as _, &CRIAR_OBJETO),
+        (&setup, c"SetupDiGetDeviceRegistryPropertyW", pelo_setup as _, &PELO_SETUP), (&cm, c"CM_Get_DevNode_Registry_PropertyW", pelo_cm as _, &PELO_CM)] {
         let k = MH_CreateHookApi(m.as_ptr(), nome.as_ptr().cast(), meu, antiga.as_ptr());
         if k != 0 { diz!("gancho {nome:?}: {k}"); }
+    }
+    #[cfg(feature = "conta")]
+    for (i, (m, nome)) in crate::conta::QUAIS.iter().enumerate() {
+        LoadLibraryExW(w(m).as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        let k = MH_CreateHookApi(w(m).as_ptr(), nome.as_ptr().cast(), crate::conta::MEUS[i], crate::conta::ANTIGO[i].as_ptr());
+        if k != 0 { diz!("CONTA gancho {nome:?}: {k}"); }
     }
     ok && MH_EnableHook(null_mut()) == 0
 }

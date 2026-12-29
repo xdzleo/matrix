@@ -11,6 +11,10 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[features]
+# Conta o que o jogo pergunta ao abrir. Ver `src/peca/conta.rs`.
+conta = []
+
 [lib]
 name = "matrix_retomar"
 path = "src/peca/lib.rs"

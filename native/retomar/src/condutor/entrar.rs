@@ -109,7 +109,11 @@ pub fn entrar(pid: u32, nasc: u64, exe: &Path, raiz: &Path, dll: &Path) -> R<()>
         CloseHandle(t);
         for _ in 0..500 {
             match pronta(pid, nasc) {
-                1 => { let _ = nomes.join(); return Ok(()); }
+                1 => {
+                    // Eles não valem segurar o jogo: na próxima vez já estarão prontos.
+                    for _ in 0..100 { if nomes.is_finished() { break; } std::thread::sleep(Duration::from_millis(10)); }
+                    return Ok(());
+                }
                 -1 => break,
                 _ => if WaitForSingleObject(h, 0) != WAIT_TIMEOUT { return falta(erro::IDENTIDADE, "o jogo fechou"); }
             }

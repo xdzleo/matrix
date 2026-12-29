@@ -130,6 +130,7 @@ impl Service {
                 Ok(store)=>Some(store),Err(e)=>{let _=events.send(Event::Notice(format!("Histórico indisponível: {e}")));None}
             };
             crate::retomar::carregar();
+            crate::aquecer::limpar();
             let mut pecas=crate::retomar::Pecas::default();
             let mut podei=Instant::now();
             let mut active=store.as_ref().and_then(|s|s.active()).and_then(Session::restore);
@@ -170,7 +171,8 @@ impl Service {
             let mut procurei=Instant::now();
             crate::janela_nova::ouvir(move||{let _=janela_tx.send((0,Command::JanelaNova));});
             loop {
-                crate::janela_nova::esperar(active.is_none());
+                // Até o jogo aparecer, a janela dele acorda o laço na hora: se o Windows lhe negou a frente, é aqui que ele a ganha.
+                crate::janela_nova::esperar(active.as_ref().is_none_or(|s|!s.started));
                 let command = if active.is_some() {
                     nasceu=None;
                     let delay=active.as_ref().filter(|s|!s.started).map_or(Duration::from_millis(500),|s|s.deadline().saturating_sub(s.waiting.elapsed()).min(Duration::from_millis(500)))
@@ -345,28 +347,32 @@ impl Service {
                             }
                             let _=events.send(Event::Notice(format!("{} não voltou do quick resume e está abrindo do começo.",game.name)));
                         }
+                        // Os arquivos que ele vai pedir já vêm para a RAM, ao lado da abertura.
+                        if !game.target.starts_with(crate::emulators::PREFIX) {
+                            let loja=pela_loja(&game);
+                            let raiz=if loja{pasta_da_loja(game.steam_id,&game.target)}else{Some(Path::new(&game.target)).filter(|p|p.is_file()).map(crate::tela_cheia::raiz_do_exe)};
+                            if let Some(raiz)=raiz{crate::aquecer::abrindo(&game.target,&raiz,loja);}
+                        }
                         // A loja diz se o jogo é online: perguntado já, a resposta chega antes do jogo.
                         if crate::retomar::ligado(){let _=crate::jogo_online::parecer(game.steam_id,crate::jogo_online::de_loja(&game.target));}
-                        /* REPACK SEM A LISTA DE CONQUISTAS (Goldberg, SKIDROW): escrever a lista
-                         * ANTES de abrir, porque o emulador só a lê ao iniciar. */
+                        /* OS PREPAROS, UM AO LADO DO OUTRO, e o jogo só abre com todos prontos: ele lê tudo isto ao nascer.
+                         * - REPACK SEM A LISTA DE CONQUISTAS (Goldberg, SKIDROW): o emulador só a lê ao iniciar.
+                         * - TELA CHEIA DE VERDADE: o Windows para de aplicar a escala nos executáveis do jogo e a
+                         *   resolução salva vira a da tela (ver `tela_cheia`).
+                         * - O submenu do DLSS 5, que muda o jogo por uma DLL que só entra na abertura. */
                         let exe=Path::new(&game.target);
-                        if game.steam_id==0&&exe.extension().is_some_and(|e|e.eq_ignore_ascii_case("exe"))&&exe.is_file(){
-                            if let Some(path)=crate::conquistas_extra::preparar_lista(exe){eprintln!("conquistas: lista do repack escrita em {}",path.display());}
-                        }
-                        /* TELA CHEIA DE VERDADE: antes de abrir, o Windows para de
-                         * aplicar a escala nos executáveis do jogo e a resolução
-                         * salva vira a da tela (ver `tela_cheia`). */
-                        if crate::tela_cheia::ligada() && !game.target.starts_with(crate::emulators::PREFIX) {
-                            let alvo=exe.extension().is_some_and(|e|e.eq_ignore_ascii_case("exe")).then(||exe.to_path_buf());
-                            let raiz=if pela_loja(&game){pasta_da_loja(game.steam_id,&game.target)}
-                                else{alvo.as_deref().map(crate::tela_cheia::raiz_do_exe)};
-                            if let Some(raiz)=raiz{
-                                crate::tela_cheia::preparar(&raiz,alvo.as_deref(),crate::tela_cheia::nativa());
+                        let e_exe=exe.extension().is_some_and(|e|e.eq_ignore_ascii_case("exe"));
+                        std::thread::scope(|t|{
+                            if game.steam_id==0&&e_exe&&exe.is_file(){t.spawn(||{
+                                if let Some(path)=crate::conquistas_extra::preparar_lista(exe){eprintln!("conquistas: lista do repack escrita em {}",path.display());}
+                            });}
+                            t.spawn(||crate::dlss5::antes_de_abrir(&game.name,&game.target,game.steam_id));
+                            if crate::tela_cheia::ligada() && !game.target.starts_with(crate::emulators::PREFIX) {
+                                let raiz=if pela_loja(&game){pasta_da_loja(game.steam_id,&game.target)}else{e_exe.then(||crate::tela_cheia::raiz_do_exe(exe))};
+                                if let Some(raiz)=raiz{crate::tela_cheia::preparar(&raiz,e_exe.then_some(exe),crate::tela_cheia::nativa());}
                             }
-                        }
+                        });
                         guarda=crate::tela_cheia::Guarda::default();
-                        // O submenu do DLSS 5 muda o jogo aberto por uma DLL que só entra na abertura.
-                        crate::dlss5::antes_de_abrir(&game.name,&game.target,game.steam_id);
                         // A Steam aberta fora da tela levaria o jogo junto: ele rodaria sem aparecer.
                         match crate::steam_overlay::trazer_de_outra_area(&game.target) {
                             Ok(true)=>{let _=events.send(Event::Notice("A Steam estava aberta fora da tela e está sendo reaberta".into()));}
@@ -541,7 +547,8 @@ impl Service {
                      * para a próxima abertura. */
                     // O emulador aberto por fora fica como a pessoa o deixou: em janela é em janela.
                     if s.started && s.game.emulador.is_none() && crate::tela_cheia::ligada() {
-                        if let Some(t)=s.window(){guarda.conferir(crate::bridge_win::hwnd(&t));}
+                        // Nos primeiros segundos ele ainda está pondo a própria tela cheia: mexer na janela nesse meio podia travá-lo.
+                        if let Some(t)=s.window().filter(|_|s.opened.elapsed()>=Duration::from_secs(2)){guarda.conferir(crate::bridge_win::hwnd(&t));}
                         for p in s.processes.iter().filter(|p|p.was_game) {
                             if let Some(exe)=p.path(){ if marcados.insert(exe.to_path_buf()){crate::tela_cheia::marcar_dpi(exe);} }
                         }

@@ -10,9 +10,12 @@ mod ponte;
 #[path = "../aparelhos.rs"]
 mod aparelhos;
 mod abertura;
+#[cfg(feature = "conta")]
+mod conta;
 mod diario;
 mod ganchos;
 mod janelas;
+mod lembrar;
 mod parada;
 mod passagem;
 mod tabela;
@@ -22,6 +25,8 @@ use std::{ffi::c_void, ptr::null_mut, sync::atomic::Ordering::*};
 use windows_sys::Win32::{Foundation::*, System::{Memory::*, Threading::*}};
 
 unsafe extern "system" fn atender(_: *mut c_void) -> u32 {
+    #[cfg(feature = "conta")]
+    conta::comecar();
     let (pid, nasc) = (GetCurrentProcessId(), nasceu(GetCurrentProcess()));
     let h = CreateFileMappingW(INVALID_HANDLE_VALUE, null_mut(), PAGE_READWRITE, 0, TAM_PONTE as u32, nome(pid, nasc, "").as_ptr());
     if h.is_null() { return 0; }

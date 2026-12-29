@@ -212,6 +212,7 @@ mod g_estimado;
 mod github;
 mod capas_da_fila;
 mod aparelhos;
+mod aquecer;
 mod jogo_sem_foco;
 mod retomar;
 mod guarda_tv;

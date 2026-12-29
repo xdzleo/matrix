@@ -593,6 +593,11 @@ pub fn steam_schema(appid: u32) -> HashMap<String, Info> {
 /// - JOGO SEM CONQUISTAS TAMBÉM FICA GUARDADO, quando a página diz isso com todas as letras:
 ///   antes cada ficha aberta dele (e cada aviso) buscava a página de novo. Página de erro ou
 ///   de outro formato não apaga o que havia.
+/// Com o jogo abrindo, a lista guardada serve, mesmo velha: a rede só entra quando não há nenhuma.
+fn steam_schema_na_mao(appid: u32) -> HashMap<String, Info> {
+    let v = steam_schema_em(&dir(), appid, |_| None);
+    if v.is_empty() { steam_schema(appid) } else { v }
+}
 fn steam_schema_em(pasta: &Path, appid: u32, buscar: impl FnOnce(u32) -> Option<String>) -> HashMap<String, Info> {
     let file = pasta.join(format!("steam-{appid}.pt.json"));
     let antigo = pasta.join(format!("steam-{appid}.json"));
@@ -665,7 +670,19 @@ const GOLDBERG_MARKERS: [&[u8]; 3] = [b"GSE Saves", b"Goldberg SteamEmu Saves", 
 fn is_goldberg(dll: &Path) -> bool { tem_marca(dll, &GOLDBERG_MARKERS) }
 
 /// Alguma destas marcas (até 32 bytes) está dentro do arquivo.
+/// Lembrado enquanto o arquivo for o mesmo: é perguntado a cada abertura, e procurar custa alguns ms.
 fn tem_marca(dll: &Path, marcas: &[&[u8]]) -> bool {
+    static LEMBRADO: std::sync::Mutex<Vec<((PathBuf, u64, Option<SystemTime>, Vec<u8>), bool)>> = std::sync::Mutex::new(Vec::new());
+    let Ok(m) = dll.metadata() else { return false };
+    let k = (dll.to_path_buf(), m.len(), m.modified().ok(), marcas.concat());
+    if let Some(r) = LEMBRADO.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|l| l.0 == k) { return r.1; }
+    let r = procurar_marca(dll, marcas);
+    let mut l = LEMBRADO.lock().unwrap_or_else(|e| e.into_inner());
+    if l.len() > 200 { l.clear(); }
+    l.push((k, r));
+    r
+}
+fn procurar_marca(dll: &Path, marcas: &[&[u8]]) -> bool {
     use std::io::Read;
     let Ok(mut file) = std::fs::File::open(dll) else { return false };
     let mut buffer = vec![0u8; 1024 * 1024 + 32];
@@ -766,7 +783,7 @@ fn goldberg_schema_json(schema: &HashMap<String, Info>) -> String {
 /// Antes de abrir um jogo do PC: a lista de conquistas do emulador da Steam dele, quando o
 /// crack a usa e veio sem ela. Reconhece o crack, não o jogo. Devolve o que escreveu.
 pub fn preparar_lista(exe: &Path) -> Option<PathBuf> {
-    prepare_goldberg(exe).or_else(|| prepare_skidrow(exe, steam_schema))
+    prepare_goldberg(exe).or_else(|| prepare_skidrow(exe, steam_schema_na_mao))
 }
 
 /// O `stats.ini` do SKIDROW (a versão de 2017 em diante) e o appid, pelo `steam_api.ini` ao lado

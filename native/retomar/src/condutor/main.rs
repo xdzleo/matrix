@@ -59,6 +59,8 @@ fn faz(a: &[String]) -> R<String> {
     let numeros = |p: &str, n: &str| match (p.parse(), n.parse()) { (Ok(p), Ok(n)) => Ok((p, n)), _ => falta(erro::PEDIDO, "pedido sem sentido") };
     const MB: u64 = 1 << 20;
     match t[..] {
+        // Ao abrir o Matrix: o primeiro jogo depois de ligar o PC já acha os nomes prontos.
+        ["nomes"] => { nomes::atualizar(); Ok("OK".into()) }
         ["entrar", p, n, exe, raiz, dll] => {
             let (p, n) = numeros(p, n)?;
             entrar::entrar(p, n, Path::new(exe), Path::new(raiz), Path::new(dll)).map(|_| "OK".into())

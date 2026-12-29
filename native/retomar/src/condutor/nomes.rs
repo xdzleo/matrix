@@ -33,13 +33,23 @@ pub fn atualizar() {
     for c in caminhos() {
         unsafe {
             // Sem pedir leitura nem escrita: não incomoda quem está usando o aparelho.
-            let h = CreateFileW(c.as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, null(), OPEN_EXISTING, 0, null_mut());
+            let mut h = CreateFileW(c.as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, null(), OPEN_EXISTING, 0, null_mut());
             if h == INVALID_HANDLE_VALUE { continue; }
             if let Some(k) = aparelhos::chave(h) {
-                let n = velho.get(&k).cloned().unwrap_or_else(|| { mudou = true; [nome(h, HidD_GetProductString), nome(h, HidD_GetManufacturerString)] });
-                novo.insert(k, n);
+                // Um aparelho sem fio que dormiu pode prender a resposta por muitos segundos: os outros não esperam por ele, e
+                // o que não respondeu fica de fora, para ser perguntado de novo na próxima.
+                let n = velho.get(&k).cloned().or_else(|| {
+                    let (diz, ouve) = std::sync::mpsc::channel();
+                    let dele = h as usize;
+                    std::thread::spawn(move || { let h = dele as HANDLE; let _ = diz.send([nome(h, HidD_GetProductString), nome(h, HidD_GetManufacturerString)]); CloseHandle(h); });
+                    let n = ouve.recv_timeout(std::time::Duration::from_millis(250)).ok().filter(|n| n[0].is_some());
+                    mudou |= n.is_some();
+                    h = INVALID_HANDLE_VALUE;
+                    n
+                });
+                if let Some(n) = n { novo.insert(k, n); }
             }
-            CloseHandle(h);
+            if h != INVALID_HANDLE_VALUE { CloseHandle(h); }
         }
     }
     if mudou || novo.len() != velho.len() { aparelhos::guardar(&novo); }
