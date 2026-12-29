@@ -104,6 +104,17 @@ pub enum Why {
     /// cai para o próximo caminho.
     Pagina,
     Cancelada,
+    /// O arquivo saiu do site de onde o Real-Debrid o traria.
+    LinkRemovido,
+    /// O tráfego da conta (ou do site, dentro dela) acabou por hoje.
+    DebridLimite,
+    DebridVencida,
+    /// Os servidores deles não respondem direito agora.
+    DebridFora,
+    DebridOcupado,
+    /// Arquivo que eles não aceitam (bloqueado, infectado, magnético que não presta).
+    DebridRecusou,
+    SiteFora,
 }
 
 impl Why {
@@ -111,14 +122,24 @@ impl Why {
         match self {
             Why::SemEspaco => "sem espaço no disco",
             Why::Rede => "a rede caiu",
+            Why::ServidorRecusou(404 | 410) => "o arquivo saiu do servidor",
+            Why::ServidorRecusou(429 | 503) => "o servidor está cheio agora",
+            Why::ServidorRecusou(500..) => "o servidor está fora do ar",
             Why::ServidorRecusou(_) => "o servidor recusou",
-            Why::ContaRecusada => "a conta do Real-Debrid recusou",
+            Why::ContaRecusada => "a conta do Real-Debrid precisa entrar de novo",
             Why::DebridCheio => "sua conta do Real-Debrid está cheia",
             Why::SemSeeders => "ninguém tem isso para te dar",
             Why::ArquivoSumiu => "um arquivo sumiu do disco (o antivírus pode ter apagado)",
             Why::SemCaminho => "acabaram os caminhos",
             Why::Pagina => "o endereço abriu uma página, não o arquivo",
             Why::Cancelada => "você cancelou",
+            Why::LinkRemovido => "o link foi removido do site do arquivo",
+            Why::DebridLimite => "o limite de tráfego do Real-Debrid acabou por hoje",
+            Why::DebridVencida => "a assinatura do Real-Debrid venceu",
+            Why::DebridFora => "o Real-Debrid está fora do ar",
+            Why::DebridOcupado => "pedidos demais ao Real-Debrid",
+            Why::DebridRecusou => "o Real-Debrid não aceita este arquivo",
+            Why::SiteFora => "o site do arquivo está fora do ar para o Real-Debrid",
         }
     }
 
@@ -130,6 +151,7 @@ impl Why {
         matches!(
             self,
             Why::SemEspaco | Why::Rede | Why::DebridCheio | Why::ServidorRecusou(_)
+                | Why::DebridLimite | Why::DebridFora | Why::DebridOcupado | Why::SiteFora
         )
     }
 
@@ -147,6 +169,13 @@ impl Why {
             Why::SemCaminho => "sem_caminho".into(),
             Why::Pagina => "pagina".into(),
             Why::Cancelada => "cancelada".into(),
+            Why::LinkRemovido => "link_removido".into(),
+            Why::DebridLimite => "debrid_limite".into(),
+            Why::DebridVencida => "debrid_vencida".into(),
+            Why::DebridFora => "debrid_fora".into(),
+            Why::DebridOcupado => "debrid_ocupado".into(),
+            Why::DebridRecusou => "debrid_recusou".into(),
+            Why::SiteFora => "site_fora".into(),
         }
     }
 
@@ -164,6 +193,13 @@ impl Why {
             "sem_caminho" => Why::SemCaminho,
             "pagina" => Why::Pagina,
             "cancelada" => Why::Cancelada,
+            "link_removido" => Why::LinkRemovido,
+            "debrid_limite" => Why::DebridLimite,
+            "debrid_vencida" => Why::DebridVencida,
+            "debrid_fora" => Why::DebridFora,
+            "debrid_ocupado" => Why::DebridOcupado,
+            "debrid_recusou" => Why::DebridRecusou,
+            "site_fora" => Why::SiteFora,
             _ => return None,
         })
     }
@@ -288,6 +324,13 @@ fn why_ord(why: Why) -> u64 {
         Why::SemCaminho => 8,
         Why::Cancelada => 9,
         Why::Pagina => 10,
+        Why::LinkRemovido => 11,
+        Why::DebridLimite => 12,
+        Why::DebridVencida => 13,
+        Why::DebridFora => 14,
+        Why::DebridOcupado => 15,
+        Why::DebridRecusou => 16,
+        Why::SiteFora => 17,
     }
 }
 
@@ -410,6 +453,25 @@ impl Job {
 
     pub fn degrau_atual(&self) -> Option<Degrau> {
         self.degraus.get(self.degrau).copied()
+    }
+
+    /// Por que os caminhos que já caíram caíram: "pelo Real-Debrid, o link foi removido; por
+    /// torrent, ninguém tem isso para te dar". Vazia quando nenhum caiu.
+    pub fn quedas(&self) -> String {
+        let mut vistas: Vec<String> = Vec::new();
+        for (degrau, why) in &self.caiu {
+            let onde = match degrau {
+                Degrau::Debrid => "pelo Real-Debrid",
+                Degrau::Torrent => "por torrent",
+                Degrau::Direto => "direto",
+                Degrau::Entregar => continue,
+            };
+            let frase = format!("{onde}, {}", why.frase());
+            if !vistas.contains(&frase) {
+                vistas.push(frase);
+            }
+        }
+        vistas.join("; ")
     }
 
     /// Parada de vez, esperando gente: pedir o mesmo endereço de novo recomeça do primeiro
@@ -737,7 +799,8 @@ impl Queue {
         let teto = match why {
             Why::SemEspaco => u8::MAX,
             // O site ou o Real-Debrid fora do ar (0 é ele dizendo "agora não") também volta.
-            Why::Rede | Why::ServidorRecusou(0 | 500..) if !outro_baixa => u8::MAX,
+            Why::Rede | Why::ServidorRecusou(0 | 500..) | Why::DebridFora | Why::DebridOcupado
+            | Why::DebridLimite | Why::SiteFora if !outro_baixa => u8::MAX,
             Why::Rede if job.degrau_atual() == Some(Degrau::Debrid) => TENTATIVAS_SEM_REDE,
             _ => ESPERAS_S.len() as u8,
         };
@@ -747,7 +810,9 @@ impl Queue {
             return None;
         }
         job.tentativas += 1;
-        let ate = agora + ESPERAS_S[(n as usize).min(ESPERAS_S.len() - 1)];
+        // O tráfego do dia não volta em cinco segundos: insistir logo só gasta pedido.
+        let vez = if why == Why::DebridLimite { ESPERAS_S.len() - 1 } else { n as usize };
+        let ate = agora + ESPERAS_S[vez.min(ESPERAS_S.len() - 1)];
         self.ceder_a_vaga(id, State::Esperando { ate, why }, agora);
         Some(ate)
     }
@@ -1306,6 +1371,7 @@ pub fn on_boot(jobs: &mut [Job]) {
         // E quem ficou só com "entregar" depois de os caminhos falharem tenta todos de novo.
         if job.state == State::Fila && job.degrau > 0 && job.degrau_atual() == Some(Degrau::Entregar) {
             job.degrau = 0;
+            job.caiu.clear();
         }
     }
 }
@@ -1354,6 +1420,10 @@ pub fn render_one(job: &Job) -> String {
     if job.primeiro {
         out.push_str("primeiro=1\n");
     }
+    // Por que cada caminho caiu: sem isto, a que falhou ontem abria hoje sem dizer o motivo.
+    for (degrau, why) in &job.caiu {
+        out.push_str(&format!("caiu={}|{}\n", degrau.tag(), why.tag()));
+    }
     out.push_str("# Um `arq=` por arquivo, NA ORDEM em que serao baixados. A ordem E a\n");
     out.push_str("# identidade; nao existe indice do arquivo corrente gravado.\n");
     for slot in &job.slots {
@@ -1392,6 +1462,7 @@ pub fn parse(texto: &str) -> Result<Job, &'static str> {
     let mut tentativas = 0u8;
     let mut slots = Vec::new();
     let mut primeiro = false;
+    let mut caiu = Vec::new();
 
     for linha in texto.lines() {
         let linha = linha.trim();
@@ -1416,6 +1487,7 @@ pub fn parse(texto: &str) -> Result<Job, &'static str> {
             "total" => total = valor.parse().unwrap_or(0),
             "criada" => criada = valor.parse().unwrap_or(0),
             "primeiro" => primeiro = valor == "1",
+            "caiu" => caiu.extend(valor.split_once('|').and_then(|(d, w)| Some((Degrau::de_tag(d)?, Why::de_tag(w)?)))),
             "tentativas" => tentativas = valor.parse().unwrap_or(0),
             "arq" => {
                 let mut campos = valor.splitn(4, '|');
@@ -1481,7 +1553,7 @@ pub fn parse(texto: &str) -> Result<Job, &'static str> {
         total,
         criada,
         tentativas,
-        caiu: Vec::new(),
+        caiu,
         primeiro,
     })
 }
@@ -1622,7 +1694,7 @@ fn total_anunciado(content_range: Option<&str>) -> Option<u64> {
 }
 
 /// O `X` de `bytes X-Y/Z`.
-fn inicio_do_range(content_range: Option<&str>) -> Option<u64> {
+pub fn inicio_do_range(content_range: Option<&str>) -> Option<u64> {
     let valor = content_range?.trim();
     let resto = valor.strip_prefix("bytes")?.trim_start();
     let hifen = resto.find('-')?;

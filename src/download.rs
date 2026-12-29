@@ -10,6 +10,11 @@ use std::time::Duration;
 use crate::debrid;
 use crate::queue::{self, Degrau, Esperado, Job, Queue, Retomada, Slot, State, Why};
 
+mod conexoes;
+mod preparo;
+use conexoes::Conexoes;
+use preparo::{Evento, Links, Preparo};
+
 /* ------------------------------------------------------------------ */
 /* Números                                                            */
 /* ------------------------------------------------------------------ */
@@ -39,16 +44,6 @@ use crate::queue::{self, Degrau, Esperado, Job, Queue, Retomada, Slot, State, Wh
 /// custam algo entre nada e 2%.
 const PUBLICA_MS: u64 = 500;
 
-/// De quanto em quanto se pergunta ao Real-Debrid como vai a preparação.
-///
-/// Com até cinco preparações são 0,33 requisições por segundo contra o teto de
-/// 4,16/s — folga de doze vezes. AQUI ESTE PROGRAMA É MELHOR QUE A REFERÊNCIA
-/// E É BARATO: lá, um torrent que não está em cache faz o download falhar na
-/// largada, e o "polling" é a pessoa apertar iniciar de novo.
-const POLL_RD_S: u64 = 15;
-/// A primeira pergunta, logo depois de adicionar ou de escolher os arquivos: o que o
-/// Real-Debrid já tem fica pronto na hora, e esperava meio minuto à toa.
-const PRIMEIRO_POLL_RD_S: u64 = 3;
 /// A conta não pôde ser conferida (sem internet): de quanto em quanto tentar, dobrando.
 const VALIDAR_S: u64 = 30;
 const VALIDAR_TETO_S: u64 = 600;
@@ -222,6 +217,19 @@ pub enum Command {
         id: u64,
         resultado: Fim,
     },
+    /// INTERNO: a preparação no Real-Debrid andou, ou acabou. `vez` separa a de agora de uma
+    /// que já foi largada.
+    Debrid {
+        id: u64,
+        vez: u64,
+        evento: Evento,
+    },
+    /// INTERNO: o Real-Debrid disse o nome de verdade do arquivo (ver `nome_pelo_debrid`).
+    Renomeado {
+        id: u64,
+        de: String,
+        para: String,
+    },
     /// INTERNO: a primeira resposta de um arquivo disse o tamanho inteiro dele.
     Conhecido {
         id: u64,
@@ -239,6 +247,11 @@ pub enum Fim {
     Espera(Why),
     /// Este degrau não serve.
     Degrau(Why),
+    /// O Real-Debrid não deu o endereço do arquivo. Vai com o cliente que perguntou: a sessão
+    /// pode ter sido renovada no meio (ver `reagir_ao_debrid`).
+    SemLink(debrid::Erro, Arc<debrid::Client>),
+    /// O torrent não está mais na conta: prepara de novo.
+    SumiuDaConta,
     Cancelada,
 }
 
@@ -565,7 +578,17 @@ struct Mundo {
     raiz: PathBuf,
     prefs: Prefs,
     fila: Queue,
-    rd: Option<debrid::Client>,
+    rd: Option<Arc<debrid::Client>>,
+    /// O que está sendo montado no Real-Debrid, fora do laço (ver `preparo`).
+    preparos: std::collections::HashMap<u64, Preparo>,
+    /// Numera as preparações, e conta quantas há para dividir as perguntas.
+    preparo_vez: u64,
+    /// Os links de cada tarefa, só na memória.
+    links: std::collections::HashMap<u64, Arc<Links>>,
+    /// As conexões de cada download HTTP.
+    conexoes: std::collections::HashMap<u64, Arc<Conexoes>>,
+    /// A velocidade de agora de cada download HTTP.
+    ritmo: std::collections::HashMap<u64, Ritmo>,
     rd_checked:bool,
     http: reqwest::Client,
     /// Bytes já escritos pela transferência corrente. Um atômico por tarefa
@@ -636,6 +659,14 @@ struct Mundo {
     na_tela: std::collections::HashSet<PathBuf>,
 }
 
+/// A velocidade dos últimos segundos. Era a média desde o começo da transferência: a internet
+/// caía pela metade e a tela levava minutos para dizer.
+struct Ritmo {
+    bytes: u64,
+    quando: std::time::Instant,
+    bps: f64,
+}
+
 /// Uma instalação silenciosa e o vigia dela.
 struct Instalacao {
     n: u64,
@@ -659,12 +690,17 @@ const LINHA_INSTALACAO: u64 = 1 << 62;
 impl Mundo {
     /// O estado do serviço, ainda sem a fila lida (ver `carregar`).
     fn novo(raiz: PathBuf, prefs: Prefs, eu: tokio::sync::mpsc::UnboundedSender<Command>) -> Self {
-        let rd = (!prefs.rd_token.trim().is_empty()).then(|| debrid::Client::new(prefs.rd_token.clone()));
+        let rd = (!prefs.rd_token.trim().is_empty()).then(|| Arc::new(debrid::Client::new(prefs.rd_token.clone())));
         Mundo {
             fila: Queue::com_teto(prefs.simultaneos),
             raiz,
             prefs,
             rd,
+            preparos: std::collections::HashMap::new(),
+            preparo_vez: 0,
+            links: std::collections::HashMap::new(),
+            conexoes: std::collections::HashMap::new(),
+            ritmo: std::collections::HashMap::new(),
             /* O CLIENTE É PRÓPRIO, e as duas opções abaixo são o
              * ponto:
              *
@@ -681,11 +717,7 @@ impl Mundo {
              *
              * `read_timeout` e NÃO `timeout`: ver a nota em
              * `LEITURA_S`. */
-            http: reqwest::Client::builder()
-                .no_gzip()
-                .read_timeout(Duration::from_secs(LEITURA_S))
-                .build()
-                .unwrap_or_default(),
+            http: cliente_dos_arquivos().unwrap_or_default(),
             progresso: std::collections::HashMap::new(),
             cancelar: std::collections::HashMap::new(),
             vivos: std::collections::HashMap::new(),
@@ -834,15 +866,6 @@ fn proximo_prazo(mundo: &Mundo) -> Option<Duration> {
     if let Some(prazo) = mundo.fila.proximo_prazo(agora, mundo.ultimo_byte) {
         menor = Some(prazo.saturating_sub(agora));
     }
-    // O poll do Real-Debrid.
-    if mundo
-        .fila
-        .jobs()
-        .iter()
-        .any(|j| matches!(j.state, State::Preparando { .. }))
-    {
-        menor = Some(menor.map_or(POLL_RD_S, |m| m.min(POLL_RD_S)));
-    }
     // O fluxo de entrada, enquanto a pessoa não autorizou no telefone.
     if let Some(device) = mundo.device.as_ref() {
         menor = Some(menor.map_or(device.intervalo, |m| m.min(device.intervalo)));
@@ -898,6 +921,34 @@ fn ceder_ao_primeiro(mundo: &mut Mundo) {
     }
 }
 
+/// A velocidade de agora, e a parte de cada download nas conexões com o Real-Debrid.
+fn medir_downloads(mundo: &mut Mundo) {
+    let agora = std::time::Instant::now();
+    let andando = |id: &u64| mundo.fila.get(*id).filter(|j| j.state == State::Transferindo);
+    let mut ritmo = std::mem::take(&mut mundo.ritmo);
+    ritmo.retain(|id, _| andando(id).is_some());
+    for (id, bytes) in &mundo.progresso {
+        // Com os arquivos já prontos na conta, passar de um para o outro não zera nada.
+        let Some(job) = andando(id).filter(|_| !mundo.vivos.contains_key(id)) else { continue };
+        let bytes = job.feitos() + bytes.load(Ordering::Relaxed);
+        let r = ritmo.entry(*id).or_insert(Ritmo { bytes, quando: agora, bps: -1.0 });
+        let dt = agora.duration_since(r.quando).as_secs_f64();
+        if dt < 0.4 {
+            continue;
+        }
+        let v = bytes.saturating_sub(r.bytes) as f64 / dt;
+        // Uns três segundos de memória: treme pouco e acompanha.
+        let peso = 1.0 - (-dt / 3.0f64).exp();
+        r.bps = if r.bps < 0.0 { v } else { r.bps + (v - r.bps) * peso };
+        (r.bytes, r.quando) = (bytes, agora);
+    }
+    mundo.ritmo = ritmo;
+    let quantos = mundo.conexoes.len().max(1);
+    for c in mundo.conexoes.values() {
+        c.teto.store((conexoes::NO_TOTAL / quantos).clamp(1, conexoes::POR_ARQUIVO), Ordering::Relaxed);
+    }
+}
+
 /// Há descompactação ou instalação em andamento?
 fn trabalhando(mundo: &Mundo) -> bool {
     !mundo.extracoes.is_empty() || mundo.instalacoes.iter().any(|i| i.fim.is_none())
@@ -916,7 +967,8 @@ async fn tique(
         validar_conta(mundo).await;
     }
     ceder_ao_primeiro(mundo);
-    poll_debrid(mundo).await;
+    medir_downloads(mundo);
+    anotar_preparos(mundo);
     poll_device(mundo).await;
     // O progresso de descompactar e instalar não muda o resumo da fila.
     let forcar = trabalhando(mundo);
@@ -942,6 +994,8 @@ fn publicar(mundo: &Mundo, worker: &Arc<Shared>, forcado: bool) {
         .iter()
         .map(|(id, bytes)| (*id, bytes.load(Ordering::Relaxed)))
         .chain(mundo.vivos.iter().map(|(id, vivo)| (!*id, vivo.assinatura())))
+        .chain(mundo.preparos.iter().map(|(id, p)| (!*id, p.visto().assinatura())))
+        .chain(mundo.conexoes.iter().map(|(id, c)| (id.rotate_left(1), c.assinatura())))
         .collect();
     let digest = {
         use std::hash::{Hash, Hasher};
@@ -952,6 +1006,8 @@ fn publicar(mundo: &Mundo, worker: &Arc<Shared>, forcado: bool) {
             if mundo.fila.should_tick() { mundo.agora().hash(&mut h); }
         } else {
             mundo.fila.digest_estrutural().hash(&mut h);
+            // A fase do Real-Debrid aparece na ficha do jogo.
+            for (id, p) in &mundo.preparos { (id, p.visto().fase).hash(&mut h); }
             // O cartão da biblioteca mostra a porcentagem inteira, e só ela.
             for job in mundo.fila.jobs().iter().filter(|j| j.total > 0) {
                 let no_disco = mundo.progresso.get(&job.id).map_or(0, |b| b.load(Ordering::Relaxed));
@@ -1075,10 +1131,14 @@ fn montar_linhas(mundo: &Mundo) -> Vec<Linha> {
          * espera um aperto. Dizendo "NA FILA" a linha ficava ali para sempre, sem
          * explicar nada, e o A só a pausava. */
         let entregar = job.state == State::Fila && job.degrau_atual() == Some(Degrau::Entregar);
+        let conexoes = mundo.conexoes.get(&id).filter(|_| job.state == State::Transferindo);
+        // Só no primeiro arquivo: entre um e outro, a linha piscaria.
+        let gerando_link = feitos == 0 && conexoes.is_some_and(|c| c.pedindo_link.load(Ordering::Relaxed));
         let (rotulo, cor) = match &job.state {
             State::Fila if entregar => (ROTULO_ENTREGAR, 2u8),
             State::Fila => ("NA FILA", 3u8),
-            State::Preparando { .. } => ("PREPARANDO NO REAL-DEBRID", 0),
+            State::Preparando { .. } => (preparo::ROTULO_PREPARANDO, 0),
+            State::Transferindo if gerando_link => (preparo::ROTULO_LINK, 0),
             State::Transferindo => ("BAIXANDO", 0),
             State::Esperando { .. } => ("ESPERANDO", 2),
             State::Travada { .. } => ("TRAVOU", 2),
@@ -1102,6 +1162,7 @@ fn montar_linhas(mundo: &Mundo) -> Vec<Linha> {
             // O torrent diz a própria velocidade; a conta por bytes serve ao resto.
             let bps = vivo
                 .map(|v| v.velocidade.load(Ordering::Relaxed))
+                .or_else(|| mundo.ritmo.get(&id).filter(|r| r.bps >= 0.0).map(|r| r.bps as u64))
                 .or_else(|| {
                     mundo.velocidade.get(&id).map(|(bytes, quando)| {
                         let dt = agora.saturating_sub(*quando).max(1);
@@ -1129,11 +1190,19 @@ fn montar_linhas(mundo: &Mundo) -> Vec<Linha> {
                 why.frase(),
                 ate.saturating_sub(agora)
             ),
-            State::Travada { why } | State::Falhou { why } => why.frase().to_string(),
-            State::Fila if entregar => match job.caiu.last() {
-                Some((_, why)) => format!("{} · A abre no navegador ou no programa de torrent", why.frase()),
-                None => "não dá para baixar por aqui · A abre no navegador ou no programa de torrent".to_string(),
+            State::Travada { .. } if job.degrau_atual() == Some(Degrau::Debrid) => preparo::TRAVOU.to_string(),
+            State::Travada { why } => why.frase().to_string(),
+            State::Falhou { why } => motivo_da_falha(job, *why),
+            State::Fila if entregar => match job.quedas() {
+                quedas if !quedas.is_empty() => format!("{quedas} · A abre no navegador ou no programa de torrent"),
+                _ => "não dá para baixar por aqui · A abre no navegador ou no programa de torrent".to_string(),
             },
+            State::Fila if job.degrau_atual() == Some(Degrau::Debrid) && !job.slots.is_empty() && feitos == 0 => {
+                "pronto no Real-Debrid; esperando a vez de baixar para cá".to_string()
+            }
+            State::Transferindo if gerando_link => "o Real-Debrid já tem o jogo; pedindo o endereço".to_string(),
+            // Trocou de caminho sozinho: a linha diz por quê, em vez de só aparecer "torrent".
+            State::Fila | State::Transferindo if !job.caiu.is_empty() => job.quedas(),
             _ => String::new(),
         };
 
@@ -1183,13 +1252,18 @@ fn montar_linhas(mundo: &Mundo) -> Vec<Linha> {
         } else if let Some(erro) = mundo.extracao_erro.get(&id) {
             let dica = if *erro == crate::hatch::Fim::Danificado.frase() { "A baixa de novo" } else { "A tenta de novo" };
             ("NÃO DESCOMPACTOU", 2u8, fracao, format!("{erro} · {dica}"), tamanho)
-        } else if let State::Preparando { progresso_la, .. } = &job.state {
-            // Ainda não é download para este PC: é o quanto o Real-Debrid já juntou lá.
-            (rotulo, cor, f32::from(*progresso_la) / 100.0, format!("o Real-Debrid já tem {progresso_la}%; depois baixa para este PC"), tamanho)
         } else {
             (rotulo, cor, fracao, motivo, tamanho)
         };
-        let percentual = if mundo.extracoes.contains_key(&id) || (job.total > 0 && !matches!(job.state, State::Pronta | State::Entregue)) {
+        // Ainda não é download para este PC: a linha inteira fala do lado do Real-Debrid.
+        let la = mundo.preparos.get(&id).filter(|_| matches!(job.state, State::Preparando { .. })).map(|p| p.visto().linha(job.total));
+        let (rotulo, motivo, fracao, tamanho, velocidade, falta) = match &la {
+            Some(la) => (la.rotulo, la.motivo.clone(), la.fracao, la.tamanho.clone(), la.velocidade.clone(), la.falta.clone()),
+            None => (rotulo, motivo, fracao, tamanho, velocidade, falta),
+        };
+        let percentual = if let Some(la) = &la {
+            if la.fracao > 0.0 { percentual_texto(la.fracao) } else { String::new() }
+        } else if mundo.extracoes.contains_key(&id) || (job.total > 0 && !matches!(job.state, State::Pronta | State::Entregue)) {
             percentual_texto(fracao)
         } else {
             String::new()
@@ -1211,8 +1285,13 @@ fn montar_linhas(mundo: &Mundo) -> Vec<Linha> {
                 if primeiro == Some(true) {
                     caminho = if caminho.is_empty() { "Prioridade".into() } else { format!("Prioridade · {caminho}") };
                 }
+                let abertas = conexoes.map_or(0, |c| c.abertas.load(Ordering::Relaxed));
                 if vivo.is_some() && pares > 0 {
                     format!("{caminho} · {}", pares_texto(pares))
+                } else if let Some(la) = la.filter(|la| !la.fontes.is_empty()) {
+                    format!("{caminho} · {}", la.fontes)
+                } else if abertas > 1 {
+                    format!("{caminho} · {abertas} conexões")
                 } else {
                     caminho
                 }
@@ -1230,6 +1309,20 @@ fn montar_linhas(mundo: &Mundo) -> Vec<Linha> {
     let mut instalando: Vec<Linha> = mundo.instalacoes.iter().rev().map(linha_da_instalacao).collect();
     instalando.append(&mut linhas);
     instalando
+}
+
+/// Por que falhou. "Acabaram os caminhos" não diz o que fazer: a frase é o que cada um disse.
+fn motivo_da_falha(job: &Job, why: Why) -> String {
+    match job.quedas() {
+        quedas if why == Why::SemCaminho && !quedas.is_empty() => quedas,
+        _ => why.frase().to_string(),
+    }
+}
+
+/// Os rótulos de quem está andando ou esperando a vez sozinho: nestes, o A pausa. Quem lê a
+/// linha (o laço da tela, a fila do Xbox) pergunta aqui, em vez de cada um ter a sua lista.
+pub fn da_para_pausar(rotulo: &str) -> bool {
+    matches!(rotulo, "BAIXANDO" | "NA FILA" | "BUSCANDO O TORRENT" | "CONFERINDO") || preparo::ROTULOS.contains(&rotulo)
 }
 
 fn partes_apagadas(n: u32) -> String {
@@ -1525,6 +1618,13 @@ async fn tratar(
         }
         Command::Fim { id, resultado } => terminou(mundo, id, resultado).await,
         Command::Conhecido { id, nome, bytes } => conhecido(mundo, id, &nome, bytes),
+        Command::Debrid { id, vez, evento } => preparo_andou(mundo, id, vez, evento).await,
+        Command::Renomeado { id, de, para } => {
+            if let Some(slot) = mundo.fila.get_mut(id).and_then(|j| j.slots.iter_mut().find(|s| s.nome == de)) {
+                slot.nome = para;
+            }
+            gravar_tarefa(mundo, id);
+        }
         Command::ExtracaoFim { id, fim } => extracao_terminou(mundo, id, fim),
         Command::Instalar { titulo, setup } => instalar(mundo, titulo, PathBuf::from(setup)),
         Command::InstalacaoFim { n, resultado } => instalacao_terminou(mundo, n, resultado),
@@ -1580,6 +1680,7 @@ fn retomar(mundo: &mut Mundo, id: u64) {
             if matches!(job.state, State::Falhou { .. }) {
                 let degraus = job.degraus.clone();
                 job.trocar_degraus(degraus);
+                job.caiu.clear();
             }
         }
         mundo.fila.set_state(id, State::Fila);
@@ -1605,6 +1706,7 @@ async fn terminou(mundo: &mut Mundo, id: u64, resultado: Fim) {
     let comecou = mundo.velocidade.remove(&id).map_or(0, |(ja, _)| ja);
     mundo.vivos.remove(&id);
     mundo.limites.remove(&id);
+    mundo.conexoes.remove(&id);
     match (&resultado, bytes) {
         (Fim::TorrentPronto(_) | Fim::SlotPronto { .. } | Fim::Degrau(_), _) | (_, None) => mundo.torrent_parado.remove(&id),
         (_, Some(n)) => mundo.torrent_parado.insert(id, n),
@@ -1649,7 +1751,20 @@ async fn terminou(mundo: &mut Mundo, id: u64, resultado: Fim) {
             }
             gravar_tarefa(mundo, id);
         }
-        Fim::Espera(_) | Fim::Degrau(_) if !conduz => {}
+        Fim::Espera(_) | Fim::Degrau(_) | Fim::SemLink(..) | Fim::SumiuDaConta if !conduz => {}
+        Fim::SemLink(erro, quem) => {
+            reagir_ao_debrid(mundo, id, erro, &quem).await;
+            gravar_tarefa(mundo, id);
+        }
+        // Saiu da conta (a pessoa apagou lá, ou expirou): adiciona de novo. Os arquivos que já
+        // vieram continuam valendo.
+        Fim::SumiuDaConta => {
+            if let Some(job) = mundo.fila.get_mut(id) {
+                job.debrid_id.clear();
+            }
+            mundo.fila.ceder_a_vaga(id, State::Fila, agora);
+            gravar_tarefa(mundo, id);
+        }
         Fim::Espera(why) => {
             mundo.fila.tentar_de_novo(id, why, agora);
             gravar_tarefa(mundo, id);
@@ -1747,7 +1862,7 @@ fn avisar_paradas(mundo: &mut Mundo) {
     let mut agora = std::collections::HashMap::with_capacity(mundo.fila.jobs().len());
     for job in mundo.fila.jobs() {
         let (tipo, titulo, texto) = match &job.state {
-            State::Falhou { why } if *why != Why::Cancelada => (1u8, "O download falhou", why.frase().to_string()),
+            State::Falhou { why } if *why != Why::Cancelada => (1u8, "O download falhou", motivo_da_falha(job, *why)),
             State::Travada { why } => (2, "O download travou", why.frase().to_string()),
             State::Esperando { why: Why::SemEspaco, .. } => (SEM_ESPACO, "Falta espaço no disco", "o download continua quando houver espaço".to_string()),
             State::Fila if job.degrau_atual() == Some(Degrau::Entregar) => (4, "O download precisa de você", "não dá para baixar por aqui: veja em Downloads".to_string()),
@@ -1873,8 +1988,9 @@ async fn dar_arquivo_e_preparar(mundo: &mut Mundo) {
         .map(|j| j.id)
         .collect();
     for id in candidatos {
-        preparar_no_debrid(mundo, id).await;
+        preparar_no_debrid(mundo, id);
     }
+    anotar_preparos(mundo);
 }
 
 /// Começa a transferência de um arquivo.
@@ -1929,7 +2045,9 @@ async fn comecar(
         }
         return false;
     };
-    let mut slot = job.slots[indice].clone();
+    let slot = job.slots[indice].clone();
+    let nomes: Vec<String> = job.slots.iter().map(|s| s.nome.clone()).collect();
+    let titulo = job.titulo.clone();
     let pasta = job.pasta.clone();
     let degrau = job.degrau_atual();
     let total = job.total;
@@ -1961,62 +2079,17 @@ async fn comecar(
         mundo.espera_disco = ESPERA_DISCO_S;
     }
 
-    /* O ENDEREÇO É RESOLVIDO AGORA, NUNCA GUARDADO. O link do Real-Debrid
-     * morre em 30 dias "without any uptime guarantee" e dá acesso à conta
-     * paga; reusar o antigo numa retomada é colecionar 404. */
-    let (endereco, esperado) = match degrau {
+    let rd = match degrau {
         Some(Degrau::Debrid) => {
-            let Some(rd) = mundo.rd.as_ref() else {
+            let Some(rd) = mundo.rd.clone() else {
                 mundo.fila.cair_de_degrau(id, Why::ContaRecusada, agora);
                 return false;
             };
-            let link = if debrid_id=="hoster" {uri.clone()}else{match rd.info(&debrid_id).await {
-                Ok(info) => info.links.get(indice).cloned().unwrap_or_default(),
-                // Saiu da conta (a pessoa apagou lá, ou expirou): adiciona de novo. Os
-                // arquivos que já vieram continuam valendo.
-                Err(debrid::Erro::NaoAchei) => {
-                    if let Some(job) = mundo.fila.get_mut(id) {
-                        job.debrid_id.clear();
-                    }
-                    return false;
-                }
-                Err(erro) => {
-                    reagir_ao_debrid(mundo, id, erro).await;
-                    return false;
-                }
-            }};
-            if link.is_empty() {
-                mundo.fila.cair_de_degrau(id, Why::SemCaminho, agora);
-                return false;
-            }
-            match rd.unrestrict(&link).await {
-                Ok(u) => (
-                    {
-                        renomear_pelo_debrid(mundo, id, indice, &mut slot, &pasta, &u.filename);
-                        u.download
-                    },
-                    Esperado {
-                        bytes: if slot.bytes > 0 { slot.bytes } else { u.filesize },
-                        validador: slot.validador.clone(),
-                    },
-                ),
-                Err(erro) => {
-                    reagir_ao_debrid(mundo, id, erro).await;
-                    return false;
-                }
-            }
+            Some(rd)
         }
-        // A página de uma hospedagem com API vira o endereço do arquivo.
-        Some(Degrau::Direto) => (
-            queue::resolve_native(&uri).unwrap_or(uri),
-            Esperado {
-                bytes: slot.bytes,
-                validador: slot.validador.clone(),
-            },
-        ),
+        Some(Degrau::Direto) => None,
         _ => return false,
     };
-
     if !mundo.fila.tomar_a_vaga(id) {
         return false;
     }
@@ -2030,18 +2103,30 @@ async fn comecar(
     mundo.limites.insert(id, limite.clone());
     let reserva = crate::reserva_disco::abrir(&pasta, falta_gravar, progresso.clone());
 
+    /* O DIRETO VEM POR UMA CONEXÃO SÓ: quem diz quantas um arquivo aceita é o Real-Debrid, e um
+     * site qualquer não diz. */
+    let conexoes = Arc::new(Conexoes::ate(1));
+    if rd.is_some() {
+        conexoes.pedindo_link.store(true, Ordering::Relaxed);
+        let quantos = mundo.conexoes.len() + 1;
+        conexoes.teto.store((conexoes::NO_TOTAL / quantos).clamp(1, conexoes::POR_ARQUIVO), Ordering::Relaxed);
+        mundo.conexoes.insert(id, conexoes.clone());
+    }
+    // Trocou de torrent na conta (sumiu e voltou): os links de antes não são deste.
+    let links = match mundo.links.get(&id).filter(|l| l.sao_de(&debrid_id)) {
+        Some(links) => links.clone(),
+        None => {
+            let links = Arc::new(Links::novo(&debrid_id, if debrid_id == "hoster" { vec![uri.clone()] } else { Vec::new() }));
+            mundo.links.insert(id, links.clone());
+            links
+        }
+    };
+    // Arquivos pequenos acabam antes de o próximo link chegar: pede mais de um adiantado.
+    let adiante = if slot.bytes > 64 * 1024 * 1024 { 1 } else { 3 };
+    let seguintes: Vec<usize> = job_faltando(mundo, id).into_iter().filter(|i| *i > indice).take(adiante).collect();
+
     let http = mundo.http.clone();
     let devolver = devolver.clone();
-    let alvo = pasta.join(&slot.nome);
-    let nome = slot.nome.clone();
-    // Só o direto recomeça do zero quando o arquivo mudou: no Real-Debrid, o tamanho é
-    // a palavra dele, e a recusa continua.
-    let direto = degrau == Some(Degrau::Direto);
-    let aviso = devolver.clone();
-    let nome_aviso = nome.clone();
-    let saber = move |bytes: u64| {
-        let _ = aviso.send(Command::Conhecido { id, nome: nome_aviso.clone(), bytes });
-    };
 
     /* A ÚNICA COISA QUE RODA FORA DO LAÇO. Ela não toca a fila: possui só o
      * soquete, o arquivo e dois compartilhados — o contador de bytes (que o
@@ -2049,7 +2134,53 @@ async fn comecar(
      * entre pedaços). A FILA TEM UM DONO SÓ, E É O LAÇO. */
     tokio::spawn(async move {
         let _reserva = reserva;
-        let resultado = transferir(&http, &endereco, &alvo, &esperado, direto, &progresso, &cancelar, &limite, &saber).await;
+        let mut nome = slot.nome.clone();
+        /* O ENDEREÇO É RESOLVIDO AGORA, NUNCA GUARDADO EM DISCO. O link do Real-Debrid
+         * morre em 30 dias "without any uptime guarantee" e dá acesso à conta
+         * paga; reusar o antigo numa retomada é colecionar 404.
+         *
+         * E É RESOLVIDO AQUI, FORA DO LAÇO: lá, a resposta do Real-Debrid segurava a pausa, os
+         * outros downloads e a tela, por até trinta segundos. */
+        let (endereco, esperado) = if let Some(rd) = &rd {
+            let link = match links.pegar(rd, indice).await {
+                Ok(u) => u,
+                Err(falta) => {
+                    let _ = devolver.send(Command::Fim { id, resultado: falta.para_a_fila(rd) });
+                    return;
+                }
+            };
+            conexoes.do_link.store((link.conexoes as usize).max(1), Ordering::Relaxed);
+            conexoes.pedindo_link.store(false, Ordering::Relaxed);
+            if let Some(novo) = nome_pelo_debrid(&nome, &nomes, &link.filename, &titulo) {
+                let antes = alvo_parcial(&pasta.join(&nome));
+                if !antes.exists() || std::fs::rename(&antes, alvo_parcial(&pasta.join(&novo))).is_ok() {
+                    let _ = devolver.send(Command::Renomeado { id, de: nome, para: novo.clone() });
+                    nome = novo;
+                }
+            }
+            (link.download, Esperado { bytes: if slot.bytes > 0 { slot.bytes } else { link.filesize }, validador: slot.validador.clone() })
+        } else {
+            // A página de uma hospedagem com API vira o endereço do arquivo.
+            (queue::resolve_native(&uri).unwrap_or(uri), Esperado { bytes: slot.bytes, validador: slot.validador.clone() })
+        };
+        let alvo = pasta.join(&nome);
+        let (aviso, nome_aviso) = (devolver.clone(), nome.clone());
+        let saber = move |bytes: u64| {
+            let _ = aviso.send(Command::Conhecido { id, nome: nome_aviso.clone(), bytes });
+        };
+        // Só o direto recomeça do zero quando o arquivo mudou: no Real-Debrid, o tamanho é
+        // a palavra dele, e a recusa continua.
+        let direto = rd.is_none();
+        let baixando = transferir_por(&http, &endereco, &alvo, &esperado, direto, &progresso, &cancelar, &limite, &saber, &conexoes);
+        let resultado = match rd.filter(|_| !seguintes.is_empty()) {
+            None => baixando.await,
+            /* O LINK DO PRÓXIMO ARQUIVO SAI ANTES DE ESTE ACABAR. Um jogo em quarenta partes
+             * parava a internet quarenta vezes, esperando a resposta do Real-Debrid. */
+            Some(rd) => tokio::select! {
+                r = baixando => r,
+                () = preparo::adiantar(links, rd, seguintes, &progresso, esperado.bytes) => unreachable!("adiantar nunca termina"),
+            },
+        };
         let fim = match resultado {
             Ok(bytes) => Fim::SlotPronto { nome, bytes },
             /* LINK MORTO NÃO RESSUSCITA: no direto, um 404 vai logo para o caminho seguinte,
@@ -2063,9 +2194,22 @@ async fn comecar(
     true
 }
 
+/// Os arquivos que ainda faltam nesta tarefa, na ordem.
+fn job_faltando(mundo: &Mundo, id: u64) -> Vec<usize> {
+    mundo.fila.get(id).map_or_else(Vec::new, |j| j.slots.iter().enumerate().filter(|(_, s)| !s.pronto).map(|(i, _)| i).collect())
+}
+
 /// Um erro do Real-Debrid vira estado da fila — ou estado da CONTA.
-async fn reagir_ao_debrid(mundo: &mut Mundo, id: u64, erro: debrid::Erro) {
+///
+/// `quem`: o cliente que ouviu o erro. Com vários pedidos no ar ao mesmo tempo, o primeiro 401
+/// renova a sessão, e o "não autorizado" dos outros é da chave velha: contado como falha da
+/// conta, tirava do Real-Debrid a fila inteira logo depois de a renovação dar certo.
+async fn reagir_ao_debrid(mundo: &mut Mundo, id: u64, erro: debrid::Erro, quem: &Arc<debrid::Client>) {
     let agora = mundo.agora();
+    if erro == debrid::Erro::SemToken && mundo.rd.as_ref().is_some_and(|rd| !Arc::ptr_eq(rd, quem)) {
+        mundo.fila.ceder_a_vaga(id, State::Esperando { ate: agora + 1, why: Why::Rede }, agora);
+        return;
+    }
     /* A SESSÃO VENCE COM O TUNGSTEN ABERTO. A chave que o código do telefone dá dura pouco, e
      * só era renovada na abertura: horas depois, o primeiro pedido recusado tirava do
      * Real-Debrid a fila inteira e mandava entrar de novo. */
@@ -2095,24 +2239,42 @@ async fn reagir_ao_debrid(mundo: &mut Mundo, id: u64, erro: debrid::Erro) {
             .filter(|j| j.degrau_atual() == Some(Degrau::Debrid))
             .map(|j| j.id)
             .collect();
+        let why = motivo_do_debrid(&erro);
         for outra in afetadas {
-            mundo.fila.cair_de_degrau(outra, Why::ContaRecusada, agora);
+            // A que já baixava do Real-Debrid tem o endereço dela, que não depende da chave.
+            if outra != id && mundo.fila.get(outra).is_some_and(|j| j.state == State::Transferindo) {
+                continue;
+            }
+            mundo.fila.cair_de_degrau(outra, why, agora);
         }
         return;
     }
+    let why = motivo_do_debrid(&erro);
     if erro.transitorio() {
-        let why = match erro {
-            debrid::Erro::Cheia => Why::DebridCheio,
-            debrid::Erro::Rede(_) => Why::Rede,
-            debrid::Erro::NaoAchei => Why::ServidorRecusou(404),
-            // Respondeu, mas não agora: não é a internet daqui.
-            _ => Why::ServidorRecusou(0),
-        };
         mundo.fila.tentar_de_novo(id, why, agora);
         return;
     }
     mundo.status = erro.frase();
-    mundo.fila.cair_de_degrau(id, Why::ServidorRecusou(0), agora);
+    mundo.fila.cair_de_degrau(id, why, agora);
+}
+
+/// O que um erro do Real-Debrid quer dizer para quem espera o jogo. "O servidor recusou" servia
+/// para link removido, tráfego acabado e assinatura vencida, e cada um pede outra coisa.
+fn motivo_do_debrid(erro: &debrid::Erro) -> Why {
+    use debrid::Erro;
+    match erro {
+        Erro::Rede(_) => Why::Rede,
+        Erro::SemToken | Erro::Bloqueada => Why::ContaRecusada,
+        Erro::NaoPremium => Why::DebridVencida,
+        Erro::Devagar => Why::DebridOcupado,
+        Erro::Cheia => Why::DebridCheio,
+        Erro::NaoAchei | Erro::Recusado { code: 24, .. } => Why::LinkRemovido,
+        Erro::Recusado { code: 18 | 23 | 36, .. } => Why::DebridLimite,
+        Erro::Recusado { code: 17 | 19, .. } => Why::SiteFora,
+        Erro::Recusado { code: 28 | 29 | 30 | 35, .. } => Why::DebridRecusou,
+        Erro::Recusado { http, code, .. } if *http >= 500 || matches!(code, -1 | 6 | 25) => Why::DebridFora,
+        Erro::Recusado { .. } => Why::ServidorRecusou(0),
+    }
 }
 
 enum Renovacao {
@@ -2140,7 +2302,7 @@ async fn renovar_sessao(mundo: &mut Mundo) -> Renovacao {
             if mundo.prefs.gravar(&mundo.raiz).is_err() {
                 mundo.status = "A sessão foi renovada, mas não pôde ser salva".into();
             }
-            mundo.rd = Some(debrid::Client::new(tokens.access));
+            mundo.rd = Some(Arc::new(debrid::Client::new(tokens.access)));
             Renovacao::Sim
         }
         Err(erro) if erro.transitorio() => Renovacao::SemRede,
@@ -2152,241 +2314,143 @@ async fn renovar_sessao(mundo: &mut Mundo) -> Renovacao {
 /* Real-Debrid: preparar e acompanhar                                 */
 /* ------------------------------------------------------------------ */
 
-async fn preparar_no_debrid(mundo: &mut Mundo, id: u64) {
+/// Manda montar no Real-Debrid. Volta na hora: quem espera as respostas é uma tarefa à parte
+/// (`preparo::preparar`), e o que ela descobre chega por `preparo_andou`.
+fn preparar_no_debrid(mundo: &mut Mundo, id: u64) {
     let agora = mundo.agora();
     let Some(job) = mundo.fila.get(id) else { return };
     // Com arquivos e o torrent na conta, já está preparada. Sem o torrent (sumiu de lá), prepara de novo.
-    if !job.slots.is_empty() && !job.debrid_id.is_empty(){return;}
-    let title=job.titulo.clone();
-    let uri = job.uri.clone();
-    let mut debrid_id = job.debrid_id.clone();
-    let Some(rd) = mundo.rd.as_ref() else {
+    if !job.slots.is_empty() && !job.debrid_id.is_empty() {
+        return;
+    }
+    let (uri, debrid_id) = (job.uri.clone(), job.debrid_id.clone());
+    let Some(rd) = mundo.rd.clone() else {
         mundo.fila.cair_de_degrau(id, Why::ContaRecusada, agora);
         return;
     };
+    mundo.preparo_vez += 1;
+    let vez = mundo.preparo_vez;
+    let de_novo = !mundo.readicionados.contains(&id);
+    let eu = mundo.eu.clone();
+    let avisar = move |evento| {
+        let _ = eu.send(Command::Debrid { id, vez, evento });
+    };
+    mundo.preparos.insert(id, Preparo::comecar(vez, rd, uri, debrid_id, de_novo, avisar));
+    if let Some(job) = mundo.fila.get_mut(id) {
+        job.state = State::Preparando { desde: agora, ultimo_poll: agora, progresso_la: 0 };
+    }
+}
 
-    if (uri.starts_with("http://")||uri.starts_with("https://")) && !uri.split('?').next().unwrap_or("").ends_with(".torrent") {
-        match rd.unrestrict(&uri).await {
-            Ok(file)=>if let Some(job)=mundo.fila.get_mut(id){
-                job.total=file.filesize;job.debrid_id="hoster".into();
-                job.slots=vec![queue::Slot{nome:nome_de_uri(&file.filename,&title),bytes:file.filesize,pronto:false,validador:file.validador}];
-            },
-            Err(error)=>reagir_ao_debrid(mundo,id,error).await,
+/// Leva para a fila o que as preparações já viram, e larga a de quem foi pausado ou saiu.
+fn anotar_preparos(mundo: &mut Mundo) {
+    let agora = mundo.agora();
+    let fila = &mut mundo.fila;
+    mundo.preparos.retain(|id, _| fila.get(*id).is_some_and(|j| matches!(j.state, State::Preparando { .. })));
+    mundo.links.retain(|id, _| fila.get(*id).is_some_and(|j| !matches!(j.state, State::Pronta | State::Entregue)));
+    let (quantos, olhando) = (mundo.preparos.len(), mundo.olhando);
+    for (id, p) in &mut mundo.preparos {
+        p.ritmo(quantos, olhando);
+        let visto = p.visto();
+        let Some(job) = fila.get_mut(*id) else { continue };
+        if job.total == 0 {
+            job.total = visto.bytes;
         }
+        if let State::Preparando { desde, ultimo_poll, progresso_la } = &mut job.state {
+            *ultimo_poll = agora;
+            /* O RELÓGIO DE `Travada` SÓ REINICIA QUANDO O PROGRESSO ANDA (ou a fase muda).
+             * Reiniciá-lo a cada poll faria "travada" nunca acontecer, e o
+             * torrent morto seguraria a vaga do Real-Debrid para sempre. */
+            if p.mudou_de_fase(visto.fase) || visto.progresso != *progresso_la {
+                *progresso_la = visto.progresso;
+                *desde = agora;
+            }
+        }
+    }
+}
+
+/// O que a preparação descobriu. Só vale a de agora: a tarefa pausada e retomada tem outra.
+async fn preparo_andou(mundo: &mut Mundo, id: u64, vez: u64, evento: Evento) {
+    if mundo.preparos.get(&id).is_none_or(|p| p.vez != vez) {
         return;
     }
-    if debrid_id.is_empty() {
-        // Já está na conta? Sem procurar, toda retomada re-adiciona o torrent
-        // e come vaga de `activeCount`.
-        let hash = queue::infohash_de_magnet(&uri)
-            .or_else(|| uri.strip_prefix("btih:").map(str::to_string));
-        if let Some(hash) = hash {
-            match rd.find_by_hash(&hash).await {
-                Ok(Some(achado)) => debrid_id = achado,
-                Ok(None) => {}
-                Err(erro) => {
-                    reagir_ao_debrid(mundo, id, erro).await;
-                    return;
-                }
-            }
+    // O número fica guardado já: fechar o programa agora não pode custar outro torrent na conta.
+    if let Evento::Adicionado { debrid_id, de_novo } = evento {
+        if de_novo {
+            mundo.readicionados.insert(id);
         }
-    }
-
-    if debrid_id.is_empty() {
-        /* UMA REQUISIÇÃO BARATA ANTES DE GASTAR O `addMagnet`, trocando um erro
-         * ambíguo por uma frase. E o teto vem da conta, não de um número
-         * inventado. SÓ QUANDO VAI ADICIONAR: o torrent que já está lá ocupa uma das vagas,
-         * e a conta cheia por causa dele mesmo o fazia esperar vaga para sempre. */
-        match rd.active_count().await {
-            Ok((nb, limite)) if limite > 0 && nb >= limite => {
-                mundo.fila.tentar_de_novo(id, Why::DebridCheio, agora);
-                return;
-            }
-            Err(erro) => {
-                reagir_ao_debrid(mundo, id, erro).await;
-                return;
-            }
-            _ => {}
-        }
-        match adicionar_no_debrid(rd, &uri).await {
-            Ok(novo) => debrid_id = novo,
-            Err(erro) => {
-                reagir_ao_debrid(mundo, id, erro).await;
-                return;
-            }
-        }
-    }
-
-    if let Some(job) = mundo.fila.get_mut(id) {
-        job.debrid_id = debrid_id.clone();
-        job.state = State::Preparando {
-            desde: agora,
-            ultimo_poll: (agora + PRIMEIRO_POLL_RD_S).saturating_sub(POLL_RD_S),
-            progresso_la: 0,
-        };
-    }
-    gravar_tarefa(mundo, id);
-}
-
-async fn adicionar_no_debrid(rd: &debrid::Client, uri: &str) -> Result<String, debrid::Erro> {
-    if uri.starts_with("http") {
-        rd.add_torrent_url(uri).await
-    } else if let Some(hash) = uri.strip_prefix("btih:") {
-        rd.add_magnet(&format!("magnet:?xt=urn:btih:{hash}")).await
-    } else {
-        rd.add_magnet(uri).await
-    }
-}
-
-/// Pergunta ao Real-Debrid como vão as preparações.
-async fn poll_debrid(mundo: &mut Mundo) {
-    let agora = mundo.agora();
-    let pendentes: Vec<(u64, String, u64)> = mundo
-        .fila
-        .jobs()
-        .iter()
-        .filter_map(|j| match &j.state {
-            State::Preparando { ultimo_poll, .. } if !j.debrid_id.is_empty() => {
-                Some((j.id, j.debrid_id.clone(), *ultimo_poll))
-            }
-            _ => None,
-        })
-        .collect();
-
-    for (id, debrid_id, ultimo) in pendentes {
-        if agora.saturating_sub(ultimo) < POLL_RD_S {
-            continue;
-        }
-        let Some(rd) = mundo.rd.as_ref() else { return };
-        let info = match rd.info(&debrid_id).await {
-            Ok(info) => info,
-            Err(debrid::Erro::NaoAchei) => {
-                /* O `id` GUARDADO É DICA, NÃO VERDADE. Não se sabe quanto
-                 * tempo um registro sobrevive do lado deles (os 30 dias
-                 * documentados são dos LINKS). Refazer o `addMagnet` é a
-                 * resposta certa; falhar a tarefa não é. */
-                if let Some(job) = mundo.fila.get_mut(id) {
-                    job.debrid_id.clear();
-                    job.state = State::Fila;
-                }
-                continue;
-            }
-            Err(erro) => {
-                reagir_ao_debrid(mundo, id, erro).await;
-                continue;
-            }
-        };
-
-        let caminhos: Vec<&str> = info.arquivos.iter().map(|f| f.path.as_str()).collect();
-        let valem = queue::escolher_arquivos(&caminhos);
-        if info.status == debrid::Status::WaitingFilesSelection {
-            let escolhidos: Vec<u32> = info.arquivos.iter().zip(&valem).filter(|(_, vale)| **vale).map(|(f, _)| f.id).collect();
-            if let Err(erro) = rd.select(&debrid_id, &escolhidos).await {
-                reagir_ao_debrid(mundo, id, erro).await;
-            }
-            if let Some(job) = mundo.fila.get_mut(id) {
-                if let State::Preparando { ultimo_poll, .. } = &mut job.state {
-                    *ultimo_poll = (agora + PRIMEIRO_POLL_RD_S).saturating_sub(POLL_RD_S);
-                }
-            }
-            continue;
-        }
-
-        /* O TORRENT JÁ ESTAVA NA CONTA COM ARQUIVOS DE FORA (a pessoa escolheu só alguns no
-         * site, ou uma versão antiga daqui escolheu menos): o jogo viria pela metade e diria
-         * "pronto". Adiciona de novo e escolhe tudo. Uma vez por tarefa. */
-        let falta_arquivo = info.arquivos.iter().zip(&valem).any(|(f, vale)| *vale && !f.selected);
-        if info.status == debrid::Status::Downloaded && falta_arquivo && mundo.readicionados.insert(id) {
-            let uri = mundo.fila.get(id).map(|j| j.uri.clone()).unwrap_or_default();
-            if let Ok(novo) = adicionar_no_debrid(rd, &uri).await {
-                if let Some(job) = mundo.fila.get_mut(id) {
-                    job.debrid_id = novo;
-                }
-                gravar_tarefa(mundo, id);
-                continue;
-            }
-        }
-
-        if info.status.terminal_ruim() {
-            let why = if info.status == debrid::Status::Dead {
-                Why::SemSeeders
-            } else {
-                Why::ServidorRecusou(0)
-            };
-            mundo.fila.cair_de_degrau(id, why, agora);
-            gravar_tarefa(mundo, id);
-            continue;
-        }
-
-        if info.status == debrid::Status::Downloaded && !info.links.is_empty() {
-            /* TODOS OS LINKS VIRAM ARQUIVOS. `links[0]` só seria certo por
-             * acidente: um repack em `part1.rar`/`part2.rar` baixaria um terço
-             * e diria "pronto". */
-            let nomes: Vec<Slot> = if info.arquivos.iter().filter(|f| f.selected).count()
-                == info.links.len()
-            {
-                let escolhidos: Vec<_> = info.arquivos.iter().filter(|f| f.selected).collect();
-                let caminhos: Vec<&str> = escolhidos.iter().map(|f| f.path.as_str()).collect();
-                escolhidos
-                    .iter()
-                    .zip(nomes_do_torrent(&caminhos))
-                    .map(|(f, nome)| Slot {
-                        nome,
-                        bytes: f.bytes,
-                        pronto: false,
-                        validador: String::new(),
-                    })
-                    .collect()
-            } else {
-                // Sem correspondência um a um, o nome vem do link — que é o
-                // que a gente tem. Um nome feio é melhor que um arquivo a menos.
-                info.links
-                    .iter()
-                    .enumerate()
-                    .map(|(i, link)| Slot {
-                        nome: nome_de_link(link, i),
-                        bytes: 0,
-                        pronto: false,
-                        validador: String::new(),
-                    })
-                    .collect()
-            };
-            if let Some(job) = mundo.fila.get_mut(id) {
-                // Os de antes valem se for o mesmo conjunto (o torrent foi adicionado de novo).
-                if job.slots.len() != nomes.len() {
-                    job.slots = nomes;
-                }
-                if job.total == 0 {
-                    job.total = info.bytes;
-                }
-                job.state = State::Fila;
-            }
-            gravar_tarefa(mundo, id);
-            continue;
-        }
-
-        // Ainda preparando: só anota o progresso e o instante do poll.
         if let Some(job) = mundo.fila.get_mut(id) {
-            if let State::Preparando {
-                desde,
-                ultimo_poll,
-                progresso_la,
-            } = &mut job.state
-            {
-                *ultimo_poll = agora;
-                /* O RELÓGIO DE `Travada` SÓ REINICIA QUANDO O PROGRESSO ANDA.
-                 * Reiniciá-lo a cada poll faria "travada" nunca acontecer, e o
-                 * torrent morto seguraria a vaga do Real-Debrid para sempre. */
-                if info.progress != *progresso_la {
-                    *progresso_la = info.progress;
-                    *desde = agora;
-                }
+            job.debrid_id = debrid_id;
+        }
+        gravar_tarefa(mundo, id);
+        return;
+    }
+    let Some(preparo) = mundo.preparos.remove(&id) else { return };
+    let agora = mundo.agora();
+    let Some(job) = mundo.fila.get_mut(id).filter(|j| matches!(j.state, State::Preparando { .. })) else { return };
+    match evento {
+        Evento::Adicionado { .. } => {}
+        // Um link de hospedagem: já veio o endereço, e o download começa com ele.
+        Evento::Arquivo(file) => {
+            job.total = file.filesize;
+            job.debrid_id = "hoster".into();
+            job.slots = vec![Slot { nome: nome_de_uri(&file.filename, &job.titulo), bytes: file.filesize, pronto: false, validador: file.validador.clone() }];
+            job.state = State::Fila;
+            let links = Links::novo("hoster", vec![job.uri.clone()]);
+            links.guardar(0, *file);
+            mundo.links.insert(id, Arc::new(links));
+        }
+        Evento::Pronto(info) => {
+            let nomes = arquivos_do_debrid(&info);
+            // Os de antes valem se for o mesmo conjunto (o torrent foi adicionado de novo).
+            if job.slots.len() != nomes.len() {
+                job.slots = nomes;
             }
             if job.total == 0 {
                 job.total = info.bytes;
             }
+            job.debrid_id = info.id.clone();
+            job.state = State::Fila;
+            mundo.links.insert(id, Arc::new(Links::novo(&info.id, info.links)));
         }
+        // Já foi adicionado de novo e sumiu outra vez: aí é do lado deles, e insistir sem
+        // espera só gasta pedido.
+        Evento::Sumiu => {
+            job.debrid_id.clear();
+            mundo.fila.tentar_de_novo(id, Why::DebridFora, agora);
+        }
+        Evento::ContaCheia => {
+            mundo.fila.tentar_de_novo(id, Why::DebridCheio, agora);
+        }
+        Evento::Morreu(status) => {
+            let why = match status {
+                debrid::Status::Dead => Why::SemSeeders,
+                debrid::Status::Virus | debrid::Status::MagnetError => Why::DebridRecusou,
+                _ => Why::ServidorRecusou(0),
+            };
+            mundo.fila.cair_de_degrau(id, why, agora);
+        }
+        Evento::Erro(erro) => reagir_ao_debrid(mundo, id, erro, &preparo.rd).await,
     }
+    gravar_tarefa(mundo, id);
+}
+
+/// Os arquivos de um torrent pronto na conta.
+///
+/// TODOS OS LINKS VIRAM ARQUIVOS. `links[0]` só seria certo por acidente: um repack em
+/// `part1.rar`/`part2.rar` baixaria um terço e diria "pronto".
+fn arquivos_do_debrid(info: &debrid::Info) -> Vec<Slot> {
+    let escolhidos: Vec<_> = info.arquivos.iter().filter(|f| f.selected).collect();
+    if escolhidos.len() != info.links.len() {
+        // Sem correspondência um a um, o nome vem do link — que é o
+        // que a gente tem. Um nome feio é melhor que um arquivo a menos.
+        return info.links.iter().enumerate()
+            .map(|(i, link)| Slot { nome: nome_de_link(link, i), ..Default::default() })
+            .collect();
+    }
+    let caminhos: Vec<&str> = escolhidos.iter().map(|f| f.path.as_str()).collect();
+    escolhidos.iter().zip(nomes_do_torrent(&caminhos))
+        .map(|(f, nome)| Slot { nome, bytes: f.bytes, ..Default::default() })
+        .collect()
 }
 
 /// Onde cada arquivo de um torrent do Real-Debrid vai morar, relativo à pasta da tarefa.
@@ -2525,24 +2589,12 @@ fn extensao_de(nome: &str) -> String {
  * correspondência um a um, o nome era o código do link (`6KBBUAZIJ2YKUE62`),
  * sem `.rar`, e o download terminava como "arquivos" sem descompactar nem
  * instalar. Só troca nome SEM extensão; o `.parcial` já começado vai junto. */
-fn renomear_pelo_debrid(mundo: &mut Mundo, id: u64, indice: usize, slot: &mut Slot, pasta: &Path, filename: &str) {
-    if !extensao_de(&slot.nome).is_empty() || extensao_de(filename).is_empty() {
-        return;
+fn nome_pelo_debrid(nome: &str, da_tarefa: &[String], filename: &str, titulo: &str) -> Option<String> {
+    if !extensao_de(nome).is_empty() || extensao_de(filename).is_empty() {
+        return None;
     }
-    let Some(job) = mundo.fila.get_mut(id) else { return };
-    let novo = nome_de_uri(filename, &job.titulo);
-    if novo == slot.nome || job.slots.iter().any(|s| s.nome == novo) {
-        return;
-    }
-    let antes = alvo_parcial(&pasta.join(&slot.nome));
-    if antes.exists() && std::fs::rename(&antes, alvo_parcial(&pasta.join(&novo))).is_err() {
-        return;
-    }
-    if let Some(s) = job.slots.get_mut(indice) {
-        s.nome = novo.clone();
-    }
-    slot.nome = novo;
-    gravar_tarefa(mundo, id);
+    let novo = nome_de_uri(filename, titulo);
+    (novo != nome && !da_tarefa.contains(&novo)).then_some(novo)
 }
 
 /// A rede de segurança do mesmo caso: arquivo baixado sem extensão é olhado
@@ -2671,7 +2723,7 @@ async fn poll_device(mundo: &mut Mundo) {
 async fn aplicar_token(mundo: &mut Mundo, token: String,oauth:bool) {
     let token=token.trim().to_owned();
     if token.is_empty() || token.len()>4096 {mundo.status="Chave inválida. Cole a chave completa do Real-Debrid.".into();return;}
-    let candidate=debrid::Client::new(token.clone());
+    let candidate=Arc::new(debrid::Client::new(token.clone()));
     match candidate.user().await {
         Ok(account)=>{
             let previous=mundo.prefs.clone();
@@ -2680,7 +2732,7 @@ async fn aplicar_token(mundo: &mut Mundo, token: String,oauth:bool) {
             if mundo.prefs.gravar(&mundo.raiz).is_err(){mundo.prefs=previous;mundo.status="Não foi possível salvar a chave protegida pelo Windows".into();return;}
             mundo.validar_em=None;mundo.renovado_em=None;
             mundo.rd_checked=account.premium;
-            mundo.conta=if account.premium {"Real-Debrid conectado".into()}else{"Conta válida, sem assinatura Premium ativa".into()};
+            mundo.conta=if account.premium {conta_conectada(&account)}else{"Conta válida, sem assinatura Premium ativa".into()};
             mundo.status=mundo.conta.clone();mundo.rd=account.premium.then_some(candidate);
         }
         /* A PESSOA JÁ AUTORIZOU NO TELEFONE, e o código não serve duas vezes. A internet
@@ -2708,13 +2760,23 @@ async fn validar_conta(mundo:&mut Mundo){
         }
     }
     match result {
-        Ok(account) if account.premium=>{mundo.rd_checked=true;mundo.conta="Real-Debrid conectado".into();},
+        Ok(account) if account.premium=>{mundo.rd_checked=true;mundo.conta=conta_conectada(&account);},
         Ok(_)=>{mundo.rd=None;mundo.conta="Conta válida, sem assinatura Premium ativa".into();},
         /* SEM INTERNET NÃO É SEM CONTA. O Tungsten abre junto com o Windows, antes de a rede
          * subir: a conta era dada por desconectada, mandava entrar de novo, e toda tarefa do
          * Real-Debrid passava para o torrent sozinha. Agora ela espera e confere depois. */
         Err(e) if e.transitorio()=>conferir_depois(mundo),
         Err(e)=>{mundo.rd=None;mundo.conta=format!("Real-Debrid desconectado: {}. Conecte novamente nas configurações.",e.frase());}
+    }
+}
+
+/// Avisa com uma semana: vencida, os downloads passam para o torrent sem ninguém entender.
+fn conta_conectada(conta: &debrid::Conta) -> String {
+    match conta.segundos / 86_400 {
+        0 => "Real-Debrid conectado · a assinatura vence hoje".into(),
+        1 => "Real-Debrid conectado · a assinatura vence amanhã".into(),
+        dias @ 2..=7 => format!("Real-Debrid conectado · a assinatura vence em {dias} dias"),
+        _ => "Real-Debrid conectado".into(),
     }
 }
 
@@ -2758,6 +2820,23 @@ impl Parada {
     }
 }
 
+/// O cliente que traz os arquivos. As opções estão explicadas em `Mundo::novo`; e só HTTP/1.1,
+/// porque no 2 as várias conexões de `conexoes` virariam uma só.
+fn cliente_dos_arquivos() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .no_gzip()
+        .http1_only()
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(LEITURA_S))
+        .build()
+}
+
+/// Gravar cede o processador ao jogo aberto: o disco espera um instante, o quadro do jogo não.
+fn ceder_o_processador() {
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+    unsafe { let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); }
+}
+
 /// O arquivo de trabalho de um alvo. Ver a nota dentro de `transferir`.
 pub fn alvo_parcial(alvo: &Path) -> PathBuf {
     let nome = alvo
@@ -2788,6 +2867,23 @@ async fn transferir(
     limite: &AtomicU64,
     saber: &(dyn Fn(u64) + Sync),
 ) -> Result<u64, Parada> {
+    transferir_por(http, endereco, alvo, esperado, recomecar_se_mudou, progresso, cancelar, limite, saber, &Conexoes::ate(1)).await
+}
+
+/// `transferir`, por até quantas conexões `conexoes` deixar.
+#[allow(clippy::too_many_arguments)]
+async fn transferir_por(
+    http: &reqwest::Client,
+    endereco: &str,
+    alvo: &Path,
+    esperado: &Esperado,
+    recomecar_se_mudou: bool,
+    progresso: &Arc<AtomicU64>,
+    cancelar: &Arc<AtomicBool>,
+    limite: &AtomicU64,
+    saber: &(dyn Fn(u64) + Sync),
+    conexoes: &Conexoes,
+) -> Result<u64, Parada> {
     /* O `.parcial` é o nome FINAL mais o sufixo, e não o nome com a extensão
      * trocada: `with_extension` transformaria `Hades.part1.rar` em
      * `Hades.part1.parcial`, e aí duas partes de um repack — `part1.rar` e
@@ -2814,15 +2910,22 @@ async fn transferir(
      * segurou) caía em "começar do zero" e gravava a página de erro do servidor no
      * lugar de um download inteiro. */
     let mut volta = 0;
+    let mut em_pedacos;
     let (resposta, de, total) = loop {
         volta += 1;
+        if cancelar.load(Ordering::Acquire) {
+            return Err(Parada::Cancelada);
+        }
+        // Arquivo pequeno não paga abrir outra conexão.
+        em_pedacos = conexoes.pode() > 1 && esperado.bytes.saturating_sub(local) >= 2 * conexoes::PEDACO_MIN;
+        let faixa = if em_pedacos { format!("bytes={local}-{}", local + conexoes::PEDACO_MIN - 1) } else { format!("bytes={local}-") };
         /* A PRIMEIRA REQUISIÇÃO JÁ LEVA `Range: bytes=0-`, para a descoberta de que
          * o servidor ignora `Range` acontecer NA LARGADA e não depois de 40 GB. E
          * `Accept-Encoding: identity` explícito ocupa a entrada do cabeçalho, para
          * que nada insira `gzip` por baixo. */
         let resposta = http
             .get(endereco)
-            .header("Range", format!("bytes={local}-"))
+            .header("Range", faixa)
             .header("Accept-Encoding", "identity")
             .send()
             .await
@@ -2868,7 +2971,7 @@ async fn transferir(
         match acao {
             // Já estava completo: só renomeia. Nenhum byte desta resposta é do arquivo.
             Retomada::Continuar { de } if !escreve || (esperado.bytes > 0 && de == esperado.bytes) => {
-                finalizar(&parcial, alvo)?;
+                finalizar(&parcial, alvo).await?;
                 return Ok(de);
             }
             Retomada::Continuar { de } => {
@@ -2912,47 +3015,22 @@ async fn transferir(
         .map_err(|_| Parada::Espera(Why::ArquivoSumiu))?;
 
     progresso.store(de, Ordering::Relaxed);
-    let mut escritos = de;
-    let mut desde_o_sync = 0u64;
-    let mut resposta = resposta;
-
-    loop {
-        if cancelar.load(Ordering::Acquire) {
-            let _ = arquivo.flush();
-            let _ = arquivo.sync_data();
-            return Err(Parada::Cancelada);
-        }
-        let pedaco = match resposta.chunk().await {
-            Ok(Some(pedaco)) => pedaco,
-            Ok(None) => break,
-            Err(_) => {
-                let _ = arquivo.sync_data();
-                return Err(Parada::Espera(Why::Rede));
-            }
-        };
-        if arquivo.write_all(&pedaco).is_err() {
-            let _ = arquivo.sync_data();
-            /* Disco cheio NÃO é falha: é condição do mundo, e a tarefa volta
-             * sozinha quando alguém apagar alguma coisa. */
-            return Err(Parada::Espera(Why::SemEspaco));
-        }
-        escritos += pedaco.len() as u64;
-        desde_o_sync += pedaco.len() as u64;
-        progresso.store(escritos, Ordering::Relaxed);
-        // Cedendo a internet a outro download: a espera depois de cada pedaço segura o servidor.
-        let teto = limite.load(Ordering::Relaxed);
-        if teto > 0 {
-            tokio::time::sleep(Duration::from_secs_f64(pedaco.len() as f64 / teto as f64)).await;
-        }
-        if desde_o_sync >= queue::SINCRONIZA_BYTES {
-            let _ = arquivo.sync_data();
-            desde_o_sync = 0;
-        }
-    }
-
-    let _ = arquivo.flush();
-    let _ = arquivo.sync_data();
-    drop(arquivo);
+    let mut gravador = conexoes::Gravador::novo(arquivo, de)?;
+    let comum = conexoes::Comum { progresso, cancelar, limite };
+    let veio = match total.filter(|t| em_pedacos && *t > de && resposta.status().as_u16() == 206) {
+        Some(total) => conexoes::por_varias(http, endereco, resposta, total, &mut gravador, conexoes, &comum).await,
+        None => conexoes::por_uma(resposta, &mut gravador, &comum).await,
+    };
+    /* O QUE JÁ CHEGOU EM ORDEM VAI PARA O DISCO ANTES DE SAIR, em qualquer saída: a próxima
+     * tentativa abre o mesmo arquivo, e dois gravando nele daria miolo trocado. */
+    let gravou = gravador.fechar().await;
+    progresso.store(gravador.gravado(), Ordering::Relaxed);
+    let escritos = match (veio, gravou) {
+        // A pausa vale mesmo com o disco reclamando.
+        (Err(parada @ Parada::Cancelada), _) => return Err(parada),
+        (_, Err(parada)) | (Err(parada), _) => return Err(parada),
+        (Ok(()), Ok(escritos)) => escritos,
+    };
 
     /* `Pronta` QUER DIZER "os bytes chegaram e o tamanho bate", NÃO "o arquivo
      * presta". As fontes de catálogo não publicam hash; dizer isso é melhor
@@ -2962,18 +3040,19 @@ async fn transferir(
         return Err(Parada::Espera(Why::Rede));
     }
 
-    finalizar(&parcial, alvo)?;
+    finalizar(&parcial, alvo).await?;
     Ok(escritos)
 }
 
 /// Renomeia o `.parcial` para o nome final, insistindo um pouco.
-fn finalizar(parcial: &Path, alvo: &Path) -> Result<(), Parada> {
+async fn finalizar(parcial: &Path, alvo: &Path) -> Result<(), Parada> {
     for tentativa in 0..RENOMEIA_TENTATIVAS {
         if std::fs::rename(parcial, alvo).is_ok() {
             return Ok(());
         }
         if tentativa + 1 < RENOMEIA_TENTATIVAS {
-            std::thread::sleep(Duration::from_millis(RENOMEIA_ESPERA_MS));
+            // Sem parar o fio dos outros downloads, que é este mesmo.
+            tokio::time::sleep(Duration::from_millis(RENOMEIA_ESPERA_MS)).await;
         }
     }
     Err(Parada::Espera(Why::ArquivoSumiu))
@@ -3002,11 +3081,7 @@ pub fn baixar_uma_vez(url: &str, alvo: &Path, esperado_bytes: u64) -> Result<u64
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    let http = reqwest::Client::builder()
-        .no_gzip()
-        .read_timeout(Duration::from_secs(LEITURA_S))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let http = cliente_dos_arquivos().map_err(|e| e.to_string())?;
     let progresso = Arc::new(AtomicU64::new(0));
     let cancelar = Arc::new(AtomicBool::new(false));
     let esperado = Esperado {
@@ -3800,6 +3875,9 @@ pub fn varrer_pasta(pasta: &Path) -> (String, String) {
 /* ------------------------------------------------------------------ */
 /* Testes                                                             */
 /* ------------------------------------------------------------------ */
+
+#[cfg(test)]
+mod banco;
 
 #[cfg(test)]
 mod tests {
@@ -4850,19 +4928,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&raiz);
     }
 
-    /// O poll do Real-Debrid estourando o ritmo de 250 por minuto — e
-    /// requisição recusada CONTA no limite, então estourar prolonga o castigo.
-    #[test]
-    fn o_poll_do_debrid_cabe_no_ritmo() {
-        // Cinco preparações, uma requisição cada, a cada POLL_RD_S segundos.
-        let por_segundo = 5.0 / POLL_RD_S as f64;
-        assert!(
-            por_segundo < 4.16,
-            "{por_segundo} req/s contra o teto de 4,16"
-        );
-        assert!(por_segundo < 1.0, "e com folga de mais de dez vezes");
-    }
-
     /// DOWNLOAD DE VERDADE, pela fila real, a partir de uma FONTE no formato do
     /// Hydra interpretada pelo parser de produção. Conteúdo de domínio público
     /// (Project Gutenberg no archive.org): o caminho é o mesmo de qualquer
@@ -5667,7 +5732,7 @@ mod testes_download_e_instalacao {
     fn sem_internet_a_conta_nao_e_desligada() {
         let raiz = temp("conta-sem-rede");
         let (mut mundo, _caixa) = mundo_de_teste(&raiz);
-        mundo.rd = Some(debrid::Client::em("chave", "http://127.0.0.1:1"));
+        mundo.rd = Some(debrid::Client::em("chave", "http://127.0.0.1:1").into());
         um_runtime().block_on(validar_conta(&mut mundo));
         assert!(mundo.rd.is_some() && !mundo.rd_checked);
         assert!(mundo.validar_em.is_some(), "marcada para conferir de novo");

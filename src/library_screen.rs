@@ -1077,7 +1077,8 @@ pub fn draw_downloads(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: 
             list.text(title, ix + w + 1.0 * s, gy + (grande.line_height - title.line_height) * 0.78, resto, glass::SOFT);
         } else {
             symbol(list, icons, icon::CLOCK, ix, gy + 14.0 * s, 34.0 * s, glass::SOFT);
-            text(list, body, ix + 48.0 * s, gy + 14.0 * s, if row.cor == 2 { "Esperando para continuar" } else if instalando { "Instalando" } else { "Esperando a vez" }, iw - 58.0 * s, glass::SOFT);
+            // Andando e ainda sem número (o Real-Debrid lendo o link): não está esperando a vez.
+            text(list, body, ix + 48.0 * s, gy + 14.0 * s, if row.cor == 2 { "Esperando para continuar" } else if instalando { "Instalando" } else if row.cor == 0 { "Preparando" } else { "Esperando a vez" }, iw - 58.0 * s, glass::SOFT);
         }
         // O caminho, o arquivo da vez.
         let ky = gy + grande.line_height + 6.0 * s;

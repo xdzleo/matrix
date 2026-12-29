@@ -699,7 +699,7 @@ fn apps(p: &mut Pano, sel: usize, n: usize, w: f32, h: f32) {
 fn na_ponta(d: &DownloadRow) -> String {
     if d.cor == 1 { return "pronto".into(); }
     if !d.percentual.is_empty() && (d.fracao > 0.0 || d.rotulo == "INSTALANDO") { return d.percentual.clone(); }
-    if d.cor == 2 { "parado".into() } else { "na fila".into() }
+    match d.cor { 2 => "parado", 0 => "preparando", _ => "na fila" }.into()
 }
 
 fn downloads(p: &mut Pano, lib: &Library, sel: usize, n: usize, w: f32, h: f32) {
