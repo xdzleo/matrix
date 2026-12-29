@@ -17257,7 +17257,7 @@ fn jogo_de_save(lib: &library::Library, g: usize, xbox_title: Option<u64>) -> sa
     } else {
         // Um executável local (Hydra, repack): a pasta dele.
         let caminho = std::path::Path::new(&alvo);
-        caminho.is_file().then(|| caminho.parent().map(std::path::Path::to_path_buf)).flatten()
+        (num_pc_da_rede(caminho) || caminho.is_file()).then(|| caminho.parent().map(std::path::Path::to_path_buf)).flatten()
     };
     let pasta = pasta.or_else(|| lojas_pc::pasta(&alvo));
     saves::Jogo {
@@ -17391,6 +17391,12 @@ fn abrir_overlay(pid: u32, combo: [u16; 4]) {
 }
 
 /// O jogo da ficha para o RenoDX: a pasta onde ele está instalado e o executável, quando se sabe.
+/// O executável mora em outro PC? Então a tela não pergunta se ele existe: com o outro PC desligado, o
+/// Windows segura a pergunta por 21 s, e a ficha congelava. Vale o que está escrito, sem tocar na rede.
+fn num_pc_da_rede(caminho: &std::path::Path) -> bool {
+    caminho.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) && jogos_no_disco::em_outro_pc(caminho)
+}
+
 fn jogo_de_renodx(lib: &library::Library, g: usize) -> renodx::Jogo {
     let alvo = lib.target(g).to_owned();
     let loja_xbox = alvo.starts_with(xbox_loja::PREFIXO) || alvo.starts_with(xbox_loja::JOGAR);
@@ -17403,7 +17409,10 @@ fn jogo_de_renodx(lib: &library::Library, g: usize) -> renodx::Jogo {
         (None, None)
     } else {
         let caminho = std::path::Path::new(&alvo);
-        if caminho.is_file() {
+        if num_pc_da_rede(caminho) {
+            // A pasta, e se ele ainda está lá, quem vê é o serviço (`Jogo::com_pasta`).
+            (None, Some(caminho.to_path_buf()))
+        } else if caminho.is_file() {
             // Um jogo baixado: a pasta de cima (a do `vitrine.jogo`).
             (caminho.parent().map(saves::raiz_do_jogo), Some(caminho.to_path_buf()))
         } else {
@@ -17411,6 +17420,60 @@ fn jogo_de_renodx(lib: &library::Library, g: usize) -> renodx::Jogo {
         }
     };
     renodx::Jogo { nome: lib.title(g).to_owned(), steam_id, alvo, pasta, exe, loja_xbox }
+}
+
+#[cfg(test)]
+mod jogo_em_outro_pc {
+    use super::*;
+
+    fn biblioteca(alvo: &str) -> library::Library {
+        let mut l = library::Library::default();
+        let i = l.push("Jogo", library::Source::Local, 0, 0);
+        l.set_target(i, alvo);
+        l
+    }
+
+    /// Montar a ficha e os saves de um jogo num PC desligado não espera por ele (192.0.2.x é reservado:
+    /// não existe), e a pasta dos saves sai do que está escrito.
+    #[test]
+    fn a_tela_nao_espera_o_pc_desligado() {
+        let l = biblioteca(r"\\192.0.2.61\jogos\Um\um.exe");
+        let t = Instant::now();
+        let (r, s) = (jogo_de_renodx(&l, 0), jogo_de_save(&l, 0, None));
+        assert_eq!(jogos_para_nuvem(&l).len(), 1);
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "esperou a rede: {:?}", t.elapsed());
+        assert_eq!((r.pasta, r.exe.as_deref()), (None, Some(std::path::Path::new(r"\\192.0.2.61\jogos\Um\um.exe"))));
+        assert_eq!(s.pasta.as_deref(), Some(std::path::Path::new(r"\\192.0.2.61\jogos\Um")));
+    }
+
+    /// O jogo deste PC continua como era, com a pasta já na mão, e o serviço chega à mesma sem ela.
+    #[test]
+    fn o_jogo_daqui_sai_igual() {
+        let dir = std::env::temp_dir().join(format!("matrix-jogo-daqui-{}", std::process::id()));
+        let exe = dir.join("Jogo").join("x64").join("jogo.exe");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"x").unwrap();
+        let r = jogo_de_renodx(&biblioteca(&exe.to_string_lossy()), 0);
+        assert_eq!((r.pasta.as_deref(), r.exe.as_deref()), (Some(dir.join("Jogo").as_path()), Some(exe.as_path())));
+        let sem = renodx::Jogo { pasta: None, ..r.clone() }.com_pasta();
+        assert_eq!((sem.pasta, sem.exe), (r.pasta, r.exe));
+        // O que não existe mais não ganha pasta nem executável, como antes.
+        let sumiu = renodx::Jogo { exe: Some(dir.join("nao.exe")), ..Default::default() }.com_pasta();
+        assert_eq!((sumiu.pasta, sumiu.exe), (None, None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `cargo test ... medida_da_ficha_com_o_pc_desligado -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn medida_da_ficha_com_o_pc_desligado() {
+        let v: Vec<_> = (70..75).map(|n| std::thread::spawn(move || {
+            let (l, t) = (biblioteca(&format!(r"\\192.0.2.{n}\jogos\Um\um.exe")), Instant::now());
+            let _ = (jogo_de_renodx(&l, 0), jogo_de_save(&l, 0, None));
+            t.elapsed().as_secs_f64() * 1000.
+        })).collect::<Vec<_>>().into_iter().map(|t| t.join().unwrap()).collect();
+        println!("a tela esperou: {v:.2?} ms");
+    }
 }
 
 const AINDA_PREPARANDO: &str = "o save ainda está sendo preparado: o jogo abre sozinho em seguida";
