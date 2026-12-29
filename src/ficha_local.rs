@@ -32,6 +32,7 @@ impl Servico {
                 while let Ok(depois) = pedidos.try_recv() {
                     jogo = depois;
                 }
+                let jogo = jogo.com_pasta();
                 let Some(pasta) = jogo.pasta.clone().filter(|p| p.is_dir()) else { continue };
                 let exe = jogo.exe.clone().filter(|e| e.is_file())
                     .or_else(|| crate::renodx::executavel_do_jogo(&pasta, &jogo.nome, None));

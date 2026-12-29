@@ -366,7 +366,7 @@ fn laco(rx: mpsc::Receiver<Comando>, r: Compartilhado) {
                     *x = Retrato { alvo: jogo.alvo.clone(), jogo: jogo.nome.clone(), procurando: conhecido.is_none(), carregando: true, conta, tem_chave: !chave.is_empty(), andamento, ultimo, pergunta,
                         site_logado: crate::nexus_fotos::sessao_guardada(), entrando_no_site, ..Default::default() };
                 });
-                abrir(&rt, &http, &r, &contexto, &mut dominios, jogo, conhecido);
+                abrir(&rt, &http, &r, &contexto, &mut dominios, jogo.com_pasta(), conhecido);
                 /* A CONTA É CONFERIDA DEPOIS DA LISTA, e de novo enquanto não der certo. Antes era
                  * uma vez só, antes de tudo: sem internet naquela hora, a conta ficava sem nome
                  * até reabrir o Tungsten; e a chave que o Nexus não aceita mais aparecia como

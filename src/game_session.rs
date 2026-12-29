@@ -757,7 +757,7 @@ fn pela_loja(game: &Game) -> bool {
     game.steam_id != 0 || crate::lojas_pc::pelo_cliente(&game.target)
 }
 fn pasta_da_loja(steam_id: u32, target: &str) -> Option<PathBuf> {
-    if steam_id != 0 { crate::installed::steam_games().into_iter().find(|g| g.app_id == steam_id).map(|g| g.install_dir) } else { crate::lojas_pc::pasta(target) }
+    if steam_id != 0 { crate::installed::steam_game_by_id(steam_id).map(|g| g.install_dir) } else { crate::lojas_pc::pasta(target) }
 }
 /// `waiting` é de onde o prazo de abertura conta: recomeça enquanto um launcher
 /// visível espera a pessoa (Batman: Arkham, configurações antes do Play).

@@ -1094,6 +1094,14 @@ pub struct Jogo {
     pub loja_xbox: bool,
 }
 
+impl Jogo {
+    /// Com a pasta do jogo da Steam, que a tela não procura: lê o disco e talvez a rede. Só nos serviços.
+    pub fn com_pasta(mut self) -> Self {
+        if self.pasta.is_none() && self.steam_id != 0 { self.pasta = crate::installed::steam_game_by_id(self.steam_id).map(|g| g.install_dir); }
+        self
+    }
+}
+
 /// O que a ficha mostra.
 #[derive(Clone, Debug, Default)]
 pub struct Estado {
@@ -1167,12 +1175,14 @@ impl Servico {
                 let c_ref = cat.as_ref().unwrap();
                 let estado = match c {
                     Comando::Consultar(j) => {
+                        let j = j.com_pasta();
                         // Ficha aberta: se o jogo já tem ReShade, o menu dele anda pelo controle
                         // na próxima abertura do jogo.
                         let _ = overlay_do_jogo(&j);
                         consultar(&j, c_ref).0
                     }
                     Comando::Instalar(j) => {
+                        let j = j.com_pasta();
                         let (mut e, m) = consultar(&j, c_ref);
                         e.mensagem = match (m, e.exe.clone()) {
                             (Some(m), Some(x)) => instalar(&m, &x).unwrap_or_else(|err| format!("RenoDX: {err}")),
@@ -1183,6 +1193,7 @@ impl Servico {
                         e
                     }
                     Comando::Remover(j) => {
+                        let j = j.com_pasta();
                         let (mut e, _) = consultar(&j, c_ref);
                         e.mensagem = match e.exe.clone() {
                             Some(x) => remover(&x).unwrap_or_else(|err| format!("RenoDX: {err}")),
