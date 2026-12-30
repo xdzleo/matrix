@@ -86,14 +86,17 @@ impl Vistos {
     }
 }
 
+/// Jogos procurados ao mesmo tempo.
+const JUNTOS: usize = 6;
+
 pub struct Servico {
-    tx: mpsc::Sender<Vec<Jogo>>,
+    tx: tokio::sync::mpsc::UnboundedSender<Vec<Jogo>>,
     rx: mpsc::Receiver<()>,
 }
 
 impl Servico {
     pub fn start() -> Servico {
-        let (tx, pedidos) = mpsc::channel();
+        let (tx, pedidos) = tokio::sync::mpsc::unbounded_channel();
         let (manda, rx) = mpsc::channel();
         let _ = std::thread::Builder::new().name("vitrine-capa-ps5".into()).spawn(move || rodar(pedidos, manda));
         Servico { tx, rx }
@@ -110,7 +113,85 @@ impl Servico {
     }
 }
 
-fn rodar(pedidos: mpsc::Receiver<Vec<Jogo>>, manda: mpsc::Sender<()>) {
+/// O que se achou de um jogo, ainda por desenhar.
+enum Achado {
+    /// A imagem quadrada, da loja do PlayStation ou de um endereço.
+    Quadrada(Option<Vec<u8>>),
+    /// O jogo não saiu no PlayStation: a arte larga e o logotipo da Steam.
+    DaSteam(Option<Vec<u8>>, Option<Vec<u8>>),
+}
+
+/// `Err`: a rede ou a loja falhou, e não se sabe.
+async fn procurar(cliente: &reqwest::Client, pasta: &std::path::Path, jogo: &Jogo, imagens: &tokio::sync::Semaphore) -> Result<Achado, ()> {
+    if !jogo.arte.is_empty() {
+        return imagem(cliente, &jogo.arte, imagens).await.filter(|b| b.len() <= LIMITE).map(|b| Achado::Quadrada(Some(b))).ok_or(());
+    }
+    if let Some(icone) = da_playstation(cliente, &jogo.nome, imagens).await? {
+        return Ok(Achado::Quadrada(Some(icone)));
+    }
+    if jogo.appid == 0 {
+        return Ok(Achado::DaSteam(None, None));
+    }
+    let _vez = imagens.acquire().await;
+    let arte = crate::arte_cheia::arte(cliente, pasta, jogo.appid, None, false).await;
+    let logo = if arte.is_some() { crate::logo_jogo::logo(cliente, pasta, jogo.appid).await } else { None };
+    Ok(Achado::DaSteam(arte, logo))
+}
+
+/* A LOJA DO PLAYSTATION DEMORA MEIO SEGUNDO POR BUSCA, e dois na busca completa. O jogo que não saiu
+ * lá passa por até seis, e a faixa inteira esperava por ele: um jogo de cada vez. Agora vários são
+ * procurados juntos. O corpo das imagens (de 1 a 3 MB) continua vindo um por vez, para numa rede lenta
+ * a primeira capa não esperar pelas outras.
+ *
+ * `pular`: já está pronta ou já se sabe que não tem. `pronto`: recebe o que se achou; `false` encerra. */
+async fn lado_a_lado<F>(mut pedidos: tokio::sync::mpsc::UnboundedReceiver<Vec<Jogo>>, juntos: usize, mut pular: impl FnMut(&str) -> bool, buscar: impl Fn(Jogo) -> F, mut pronto: impl FnMut(&Jogo, &str, Achado) -> bool)
+where
+    F: std::future::Future<Output = Result<Achado, ()>> + Send + 'static,
+{
+    use std::collections::{HashSet, VecDeque};
+    // Quem já foi tentado nesta abertura (pronto ou sem arte) não é tentado de novo.
+    let mut vistos = HashSet::new();
+    let (mut lista, mut de_novo) = (VecDeque::<Jogo>::new(), VecDeque::<Jogo>::new());
+    let mut em_curso = tokio::task::JoinSet::new();
+    let mut limite = juntos;
+    loop {
+        // A lista mais nova toma o lugar da anterior; o que já saiu termina.
+        while let Ok(nova) = pedidos.try_recv() { lista = nova.into(); limite = juntos; }
+        while em_curso.len() < limite {
+            let (jogo, sozinho) = match lista.pop_front() {
+                Some(jogo) => (jogo, false),
+                None if em_curso.is_empty() => match de_novo.pop_front() { Some(jogo) => (jogo, true), None => break },
+                None => break,
+            };
+            let key = if jogo.arte.is_empty() { chave(&jogo.nome) } else { chave_da_arte(&jogo.arte) };
+            if !sozinho && (!vistos.insert(key.clone()) || pular(&key)) { continue; }
+            // Com um jogo na frente nada novo sai; o que está no ar termina.
+            crate::prioridade::ceder_async().await;
+            let busca = buscar(jogo.clone());
+            em_curso.spawn(async move { (jogo, key, sozinho, busca.await) });
+            if sozinho { break; }
+        }
+        if em_curso.is_empty() {
+            let Some(nova) = pedidos.recv().await else { return };
+            (lista, limite) = (nova.into(), juntos);
+            continue;
+        }
+        tokio::select! {
+            nova = pedidos.recv() => match nova { Some(nova) => (lista, limite) = (nova.into(), juntos), None => return },
+            Some(feita) = em_curso.join_next() => {
+                let Ok((jogo, key, sozinho, achado)) = feita else { continue };
+                match achado {
+                    Ok(achado) => if !pronto(&jogo, &key, achado) { return; },
+                    // Falhou com outros ao lado: o resto vai de um em um, e este mais uma vez, sozinho.
+                    Err(()) if !sozinho && juntos > 1 => { limite = 1; de_novo.push_back(jogo); }
+                    Err(()) => {}
+                }
+            }
+        }
+    }
+}
+
+fn rodar(pedidos: tokio::sync::mpsc::UnboundedReceiver<Vec<Jogo>>, manda: mpsc::Sender<()>) {
     crate::prioridade::abaixo_da_tela();
     crate::covers::init_com();
     let cache = crate::covers::Cache::open();
@@ -118,56 +199,38 @@ fn rodar(pedidos: mpsc::Receiver<Vec<Jogo>>, manda: mpsc::Sender<()>) {
     let _ = std::fs::create_dir_all(&pasta);
     let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
     let Ok(cliente) = reqwest::Client::builder().timeout(Duration::from_secs(25)).user_agent(concat!("Vitrine/", env!("CARGO_PKG_VERSION"))).build() else { return };
-    // Quem já foi tentado nesta abertura (pronto ou sem arte) não é tentado de novo.
-    let mut vistos = std::collections::HashSet::new();
-    let mut proxima = None;
-    while let Some(lista) = proxima.take().or_else(|| pedidos.recv().ok()) {
-        let lista = pedidos.try_iter().last().unwrap_or(lista);
-        for jogo in lista {
-            crate::prioridade::ceder();
-            let key = if jogo.arte.is_empty() { chave(&jogo.nome) } else { chave_da_arte(&jogo.arte) };
-            if !vistos.insert(key.clone()) || cache.get_exists(&key) {
-                continue;
-            }
-            let marca = pasta.join(format!("{}.semcapa", crate::covers::Cache::file_name(&key)));
-            let ha_pouco = marca.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|t| t < SEM_CAPA);
-            if ha_pouco {
-                continue;
-            }
-            let rgba = if !jogo.arte.is_empty() { rt.block_on(baixar(&cliente, &jogo.arte)).and_then(|b| quadrar(&b)) } else { match rt.block_on(da_playstation(&cliente, &jogo.nome)) {
-                Ok(Some(icone)) => quadrar(&icone),
-                // Não saiu no PlayStation (ou a loja não respondeu): a montada da Steam. Com a
-                // loja fora do ar nada é gravado, e a próxima abertura tenta de novo.
-                Ok(None) => {
-                    let (montada, certeza) = montar(jogo.appid, |appid| {
-                        let arte = rt.block_on(crate::arte_cheia::arte(&cliente, &pasta, appid, None, false));
-                        let logo = arte.as_ref().and_then(|_| rt.block_on(crate::logo_jogo::logo(&cliente, &pasta, appid)));
-                        (arte, logo)
-                    }, &pasta);
-                    // Só a resposta da loja marca "sem capa" por duas semanas. A rede caída
-                    // no meio da montada não: a próxima abertura tenta de novo.
-                    if montada.is_none() && certeza {
-                        crate::covers::marcar_falta(&marca);
-                    }
-                    montada
+    let imagens = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+    let marca = |key: &str| pasta.join(format!("{}.semcapa", crate::covers::Cache::file_name(key)));
+    let pular = |key: &str| cache.get_exists(key) || marca(key).metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|t| t < SEM_CAPA);
+    let buscar = |jogo: Jogo| {
+        let (cliente, pasta, imagens) = (cliente.clone(), pasta.clone(), imagens.clone());
+        async move { procurar(&cliente, &pasta, &jogo, &imagens).await }
+    };
+    let pronto = |jogo: &Jogo, key: &str, achado: Achado| {
+        let rgba = match achado {
+            Achado::Quadrada(b) => b.and_then(|b| quadrar(&b)),
+            // Não saiu no PlayStation: a montada da Steam.
+            Achado::DaSteam(arte, logo) => {
+                let (montada, certeza) = montar(jogo.appid, |_| (arte, logo), &pasta);
+                // Só a resposta da loja marca "sem capa" por duas semanas. A rede caída
+                // no meio da montada não: a próxima abertura tenta de novo.
+                if montada.is_none() && certeza {
+                    crate::covers::marcar_falta(&marca(key));
                 }
-                Err(()) => None,
-            } };
-            if let Some(rgba) = rgba {
-                if cache.put(&key, &crate::bc7::encode(&rgba, W, H)).is_ok() {
-                    if manda.send(()).is_err() {
-                        return;
-                    }
-                    crate::wake::notify();
-                }
+                montada
             }
-            // Chegou outra lista: ela vem antes do resto desta.
-            proxima = pedidos.try_iter().last();
-            if proxima.is_some() {
-                break;
+        };
+        if let Some(rgba) = rgba {
+            if cache.put(key, &crate::bc7::encode(&rgba, W, H)).is_ok() {
+                if manda.send(()).is_err() {
+                    return false;
+                }
+                crate::wake::notify();
             }
         }
-    }
+        true
+    };
+    rt.block_on(lado_a_lado(pedidos, JUNTOS, pular, buscar, pronto));
 }
 
 /* ------------------------------------------------------------------ */
@@ -224,13 +287,16 @@ fn escolher(resposta: &serde_json::Value, nome: &str) -> Option<String> {
     melhor.map(|(_, url)| url)
 }
 
-async fn baixar(cliente: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
-    let b = cliente.get(url).send().await.ok()?.error_for_status().ok()?.bytes().await.ok()?;
-    (b.len() <= LIMITE).then(|| b.to_vec())
+/// A loja leva mais de um segundo para começar a mandar uma imagem nova: essa espera é de todas ao mesmo
+/// tempo, e só o corpo vem um por vez. O prazo cobre a vez na fila.
+async fn imagem(cliente: &reqwest::Client, url: &str, imagens: &tokio::sync::Semaphore) -> Option<Vec<u8>> {
+    let r = cliente.get(url).timeout(Duration::from_secs(60)).send().await.ok()?.error_for_status().ok()?;
+    let _vez = imagens.acquire().await;
+    Some(r.bytes().await.ok()?.to_vec())
 }
 
 /// O ícone oficial. `Ok(None)`: a loja respondeu e não tem o jogo. `Err`: não deu para saber.
-async fn da_playstation(cliente: &reqwest::Client, nome: &str) -> Result<Option<Vec<u8>>, ()> {
+async fn da_playstation(cliente: &reqwest::Client, nome: &str, imagens: &tokio::sync::Semaphore) -> Result<Option<Vec<u8>>, ()> {
     // O nome inteiro primeiro; depois as formas mais curtas ("Attack on Titan 2 - A.O.T.2").
     let mut nomes = vec![nome.to_string()];
     for n in crate::steam::candidatos(nome) {
@@ -254,9 +320,8 @@ async fn da_playstation(cliente: &reqwest::Client, nome: &str) -> Result<Option<
             }
             let corpo: serde_json::Value = r.json().await.map_err(|_| ())?;
             if let Some(url) = escolher(&corpo, nome) {
-                let r = cliente.get(url).send().await.map_err(|_| ())?;
-                let b = r.error_for_status().map_err(|_| ())?.bytes().await.map_err(|_| ())?;
-                return if b.len() <= LIMITE { Ok(Some(b.to_vec())) } else { Ok(None) };
+                let b = imagem(cliente, &url, imagens).await.ok_or(())?;
+                return if b.len() <= LIMITE { Ok(Some(b)) } else { Ok(None) };
             }
         }
     }
@@ -469,7 +534,7 @@ mod testes {
         let cliente = reqwest::Client::builder().timeout(Duration::from_secs(25)).build().unwrap();
         let nomes = std::env::var("JOGOS").unwrap_or("Elden Ring|Attack on Titan 2 - A.O.T.2|Resident Evil 2|Grand Theft Auto V".into());
         for nome in nomes.split('|') {
-            let r = rt.block_on(da_playstation(&cliente, nome));
+            let r = rt.block_on(da_playstation(&cliente, nome, &tokio::sync::Semaphore::new(1)));
             let capa = r.as_ref().ok().and_then(|o| o.as_deref()).and_then(quadrar);
             println!("{nome}: {} bytes, capa {}", r.as_ref().map(|o| o.as_ref().map_or(0, Vec::len)).map_or("ERRO".into(), |n| n.to_string()), capa.is_some());
             if let (Ok(Some(b)), Some(dir)) = (r, std::env::var_os("SAIDA")) {
@@ -526,5 +591,112 @@ mod testes {
         let linha: Vec<bool> = (0..W).map(|x| px(x, meio_logo)[0] > 200).collect();
         let largura = linha.iter().filter(|b| **b).count();
         assert!(largura as f32 <= LADO as f32 * LOGO_LARGURA + 2.0 && largura > LADO / 2, "{largura}");
+    }
+
+    fn jogo(nome: &str) -> Jogo { Jogo { nome: nome.into(), appid: 0, arte: String::new() } }
+    fn jogos(n: std::ops::Range<usize>) -> Vec<Jogo> { n.map(|i| jogo(&format!("Jogo {i}"))).collect() }
+
+    #[derive(Default)]
+    struct Vigia { agora: usize, pico: usize, comecou: Vec<String>, falhar: std::collections::HashMap<String, usize>, sozinhos: Vec<bool> }
+
+    /// Roda as listas (cada uma chega no seu instante, em ms) e devolve os prontos, na ordem, e o tempo que levou.
+    fn correr(juntos: usize, listas: Vec<(u64, Vec<Jogo>)>, vigia: &std::sync::Arc<std::sync::Mutex<Vigia>>, pular: impl FnMut(&str) -> bool) -> (Vec<String>, Duration) {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut prontos = Vec::new();
+        let inicio = std::time::Instant::now();
+        rt.block_on(async {
+            let v = vigia.clone();
+            let buscar = move |j: Jogo| {
+                let v = v.clone();
+                async move {
+                    { let mut v = v.lock().unwrap(); v.agora += 1; v.pico = v.pico.max(v.agora); let so = v.agora == 1; v.sozinhos.push(so); v.comecou.push(j.nome.clone()); }
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    let mut v = v.lock().unwrap();
+                    v.agora -= 1;
+                    match v.falhar.get_mut(&j.nome) { Some(n) if *n > 0 => { *n -= 1; Err(()) } _ => Ok(Achado::Quadrada(None)) }
+                }
+            };
+            let manda = async move {
+                for (quando, lista) in listas { tokio::time::sleep(Duration::from_millis(quando)).await; let _ = tx.send(lista); }
+                // Fechar a fila encerra: só depois de tudo pronto.
+                tokio::time::sleep(Duration::from_millis(900)).await;
+                drop(tx);
+            };
+            let fim = lado_a_lado(rx, juntos, pular, buscar, |j, _, _| { prontos.push((j.nome.clone(), inicio.elapsed())); true });
+            tokio::join!(manda, fim);
+        });
+        let ultimo = prontos.last().map_or(Duration::ZERO, |p| p.1);
+        (prontos.into_iter().map(|p| p.0).collect(), ultimo)
+    }
+
+    fn nomes(n: std::ops::Range<usize>) -> Vec<String> { n.map(|i| format!("Jogo {i}")).collect() }
+
+    #[test]
+    fn varios_sao_procurados_juntos_na_ordem_e_uma_vez_so() {
+        let v = std::sync::Arc::<std::sync::Mutex<Vigia>>::default();
+        // O repetido e o que já está pronto não são procurados.
+        let mut lista = jogos(0..18); lista.push(jogo("Jogo 3"));
+        let pronta = chave("Jogo 5");
+        let (mut prontos, _) = correr(6, vec![(0, lista.clone()), (300, lista)], &v, |k| k == pronta);
+        let esperados: Vec<_> = nomes(0..18).into_iter().filter(|n| n != "Jogo 5").collect();
+        assert_eq!(v.lock().unwrap().comecou, esperados);
+        assert_eq!(v.lock().unwrap().pico, 6);
+        prontos.sort_by_key(|n| n[5..].parse::<usize>().unwrap());
+        assert_eq!(prontos, esperados);
+    }
+
+    #[test]
+    fn a_lista_nova_passa_na_frente() {
+        let v = std::sync::Arc::<std::sync::Mutex<Vigia>>::default();
+        let (prontos, _) = correr(6, vec![(0, jogos(0..60)), (20, jogos(100..104))], &v, |_| false);
+        // Os seis que já tinham saído terminam; depois só os da lista nova.
+        assert_eq!(v.lock().unwrap().comecou, [nomes(0..6), nomes(100..104)].concat());
+        assert_eq!(prontos.len(), 10);
+    }
+
+    #[test]
+    fn o_que_falha_junto_e_tentado_mais_uma_vez_sozinho() {
+        let v = std::sync::Arc::<std::sync::Mutex<Vigia>>::default();
+        v.lock().unwrap().falhar = [("Jogo 1".to_string(), 1), ("Jogo 2".to_string(), 9)].into();
+        let (prontos, _) = correr(6, vec![(0, jogos(0..9))], &v, |_| false);
+        let v = v.lock().unwrap();
+        // O 1 volta a dar certo; o 2 falha de novo e é deixado para a próxima abertura.
+        assert_eq!(v.comecou[9..], ["Jogo 1", "Jogo 2"]);
+        assert!(v.sozinhos[9..].iter().all(|s| *s));
+        assert_eq!(prontos.len(), 8);
+        assert!(prontos.contains(&"Jogo 1".to_string()) && !prontos.contains(&"Jogo 2".to_string()));
+    }
+
+    /// A loja de verdade, antes (um por vez) e agora: `JOGOS=a|b|c`, com a ordem trocada a cada rodada.
+    /// A loja guarda a resposta por um tempo: a primeira vez de verdade se mede com `SO=1` ou `SO=6` e jogos ainda não buscados.
+    #[test]
+    #[ignore = "usa a rede"]
+    fn medir_na_loja_de_verdade() {
+        crate::covers::init_com();
+        let nomes: Vec<Jogo> = std::env::var("JOGOS").unwrap().split('|').map(|n| { let (nome, id) = n.split_once('=').unwrap_or((n, "0")); Jogo { nome: nome.into(), appid: id.parse().unwrap(), arte: String::new() } }).collect();
+        for rodada in 0..std::env::var("RODADAS").ok().and_then(|v| v.parse().ok()).unwrap_or(2) {
+            for juntos in if rodada % 2 == 0 { [1, JUNTOS] } else { [JUNTOS, 1] } {
+                if std::env::var("SO").is_ok_and(|s| s != juntos.to_string()) { continue; }
+                let pasta = std::env::temp_dir().join(format!("vitrine-ps5-medida-{}-{rodada}-{juntos}", std::process::id()));
+                std::fs::create_dir_all(&pasta).unwrap();
+                let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                let cliente = reqwest::Client::builder().timeout(Duration::from_secs(25)).build().unwrap();
+                let imagens = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                tx.send(nomes.clone()).unwrap();
+                let (i, mut tempos, falta) = (std::time::Instant::now(), Vec::new(), nomes.len());
+                let buscar = |jogo: Jogo| { let (c, p, m) = (cliente.clone(), pasta.clone(), imagens.clone()); async move { procurar(&c, &p, &jogo, &m).await } };
+                let mut capas = 0;
+                rt.block_on(async { let _ = tokio::time::timeout(Duration::from_secs(90), lado_a_lado(rx, juntos, |_| false, buscar, |j, _, a| {
+                    let rgba = match a { Achado::Quadrada(b) => b.and_then(|b| quadrar(&b)), Achado::DaSteam(a, l) => montar(j.appid, |_| (a, l), &pasta).0 };
+                    if let Some(r) = rgba { std::hint::black_box(crate::bc7::encode(&r, W, H)); capas += 1; }
+                    tempos.push(i.elapsed().as_secs_f64());
+                    tempos.len() < falta
+                })).await; });
+                println!("PS5\trodada {rodada}\t{juntos} por vez\tprimeira {:.2} s\ttodas {:.2} s\t{} de {falta} responderam, {capas} capas", tempos[0], tempos[tempos.len() - 1], tempos.len());
+                let _ = std::fs::remove_dir_all(pasta);
+            }
+        }
     }
 }
