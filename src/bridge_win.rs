@@ -107,6 +107,51 @@ pub unsafe fn soltar_a_frente(hwnd: HWND) -> bool {
     GetForegroundWindow() == hwnd
 }
 
+/// A janela é a moldura de um aplicativo da Loja?
+pub unsafe fn e_moldura(h: HWND) -> bool {
+    let mut classe = [0u16; 64];
+    let n = GetClassNameW(h, &mut classe).max(0) as usize;
+    String::from_utf16_lossy(&classe[..n]) == MOLDURA
+}
+
+/* O JOGO DA LOJA EM TELA CHEIA NÃO LARGA A FRENTE. O Windows o põe numa camada acima das janelas comuns, a
+ * "sempre no topo" inclusive, e recusa todo pedido de frente (o direto, o do atalho e a troca). O menu rápido
+ * abria atrás do jogo e parecia que o botão não fazia nada (medido no Cuphead do Xbox, 30/12/2026).
+ *
+ * Recolhida a moldura, a frente vem em uns 10 ms, e quem volta ao jogo a traz de novo (`devolver_da_loja`).
+ * Enquanto isso o Windows suspende o aplicativo: ele continua de onde estava. */
+/// Se é um deles que está na frente, na tela de `para`, recolhe e espera a frente ficar livre.
+pub unsafe fn recolher_da_loja(para: HWND) -> bool {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    let frente = GetAncestor(GetForegroundWindow(), GA_ROOT);
+    if frente.0.is_null() || frente == para || !e_moldura(frente) {
+        return false;
+    }
+    let tela = MonitorFromWindow(frente, MONITOR_DEFAULTTONEAREST);
+    let (mut r, mut info) = (RECT::default(), MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() });
+    if tela != MonitorFromWindow(para, MONITOR_DEFAULTTONEAREST) || GetWindowRect(frente, &mut r).is_err() || !GetMonitorInfoW(tela, &mut info).as_bool() || info.rcMonitor != r {
+        return false;
+    }
+    let _ = ShowWindowAsync(frente, SW_MINIMIZE);
+    let ate = std::time::Instant::now() + std::time::Duration::from_millis(120);
+    while GetAncestor(GetForegroundWindow(), GA_ROOT) == frente {
+        if std::time::Instant::now() >= ate { return false; }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    true
+}
+
+/// A moldura recolhida (o Windows a deixa encoberta) só volta pela troca de janela: restaurar e pedir a frente
+/// não a mostram.
+pub unsafe fn devolver_da_loja(jogo: HWND) -> bool {
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    let mut encoberta = 0u32;
+    let _ = DwmGetWindowAttribute(jogo, DWMWA_CLOAKED, &mut encoberta as *mut _ as *mut _, 4);
+    if encoberta == 0 || !e_moldura(jogo) { return false; }
+    SwitchToThisWindow(jogo, true);
+    true
+}
+
 /// Como o `EnumWindows`, mais as molduras que ele não conta: a de um aplicativo da Loja em tela cheia
 /// fica de fora da lista dele (medido no Cuphead do Xbox), e só o `FindWindowExW` a acha.
 pub unsafe fn cada_janela(cada: unsafe extern "system" fn(HWND, LPARAM) -> BOOL, dado: LPARAM) {

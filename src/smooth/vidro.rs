@@ -531,7 +531,7 @@ unsafe extern "system" fn soltar_seguros(_: windows::Win32::Foundation::HWND, _:
     drop(velhos);
 }
 
-/* O RASTRO: o que está em movimento, para saber onde está sem perguntar ao compositor. São oito números guardados no
+/* O RASTRO: o que está em movimento, para saber onde está sem perguntar ao compositor. São doze números guardados no
  * PRÓPRIO OBJETO (`Properties`, 0,2 µs cada escrita): nascem e somem com ele, sem lista daqui para limpar. Estes
  * objetos não têm referência fraca (0x80004002), e uma forte os deixaria vivos. */
 enum Curso {
@@ -616,21 +616,28 @@ fn ler(o: &CompositionObject, nome: &HSTRING) -> Option<f32> {
         _ => None,
     }
 }
-fn nomes(nome: &HSTRING) -> [HSTRING; 2] {
+fn nomes(nome: &HSTRING) -> [HSTRING; 3] {
     // Só letras, números e `_`: com um ponto o Windows recusa.
     let n = nome.to_string_lossy().replace('.', "_");
-    ["a", "b"].map(|f| HSTRING::from(format!("rastro_{n}_{f}")))
+    ["a", "b", "c"].map(|f| HSTRING::from(format!("rastro_{n}_{f}")))
 }
 
 /// Onde este número está agora, e com que velocidade. `None`: não se sabe ler.
 fn onde(o: &CompositionObject, nome: &HSTRING, agora: Instant) -> Option<(f32, f32)> {
     let lido = ler(o, nome)?;
     let visto = || {
-        let (p, [na, nb]) = (o.Properties().ok()?, nomes(nome));
-        let (mut a, mut b) = (Vector4::default(), Vector4::default());
+        let (p, [na, nb, nc]) = (o.Properties().ok()?, nomes(nome));
+        let (mut a, mut b, mut c) = (Vector4::default(), Vector4::default(), Vector4::default());
         let achou = |r: Result<CompositionGetValueStatus>| r.is_ok_and(|s| s == CompositionGetValueStatus::Succeeded);
-        // O que o programa lia ali ao começar. Se mudou, alguém pôs outro valor direto, e vale o dele.
-        if !achou(p.TryGetVector4(&na, &mut a)) || !achou(p.TryGetVector4(&nb, &mut b)) || b.Y != lido {
+        if !achou(p.TryGetVector4(&na, &mut a)) || !achou(p.TryGetVector4(&nb, &mut b)) {
+            return None;
+        }
+        /* SE O QUE SE LÊ MUDOU, alguém pôs outro valor direto, e vale o dele. MENOS QUANDO FOI O PRÓPRIO WINDOWS:
+         * trocada uma animação por outra, ele escreve ali onde a coisa estava NA TROCA, e só uns quadros depois.
+         * Tomado por um valor posto à mão, o destaque da barra voltava um ícone a cada toque e refazia o caminho. */
+        let da_troca = |(x, v): (f32, f32)| (x - lido).abs() <= 1. + v.abs() * ATRASO;
+        let do_windows = achou(p.TryGetVector4(&nc, &mut c)) && (da_troca((c.X, c.Y)) || da_troca((c.Z, c.W)));
+        if b.Y != lido && !do_windows {
             return None;
         }
         if a.W < 0. {
@@ -641,8 +648,13 @@ fn onde(o: &CompositionObject, nome: &HSTRING, agora: Instant) -> Option<(f32, f
     };
     Some(visto().unwrap_or((lido, 0.)))
 }
+/// Quanto o Windows demora, no máximo, para trocar uma animação pela outra: a conta daqui erra por isto vezes a
+/// velocidade.
+const ATRASO: f32 = 0.04;
 fn rastrear(o: &CompositionObject, nome: &HSTRING, curso: Curso) {
     let (Some(lido), Ok(p)) = (ler(o, nome), o.Properties()) else { return };
+    // Pelo rastro da animação que está saindo, ainda no lugar dele.
+    let na_troca = onde(o, nome, Instant::now()).unwrap_or((lido, 0.));
     let (a, b) = match curso {
         Curso::Mola(m) => {
             let (de, v, para, s, desde) = m.partes();
@@ -664,8 +676,13 @@ fn rastrear(o: &CompositionObject, nome: &HSTRING, curso: Curso) {
             (Vector4 { X: 0., Y: 0., Z: fim, W: -(n as f32) }, Vector4 { X: 0., Y: lido, Z: 0., W: 0. })
         }
     };
-    let [na, nb] = nomes(nome);
-    let r = p.InsertVector4(&na, a).and_then(|()| p.InsertVector4(&nb, b));
+    let [na, nb, nc] = nomes(nome);
+    // Onde estava nesta troca e na anterior: é o que o Windows ainda pode escrever ali.
+    let mut velha = Vector4::default();
+    if !p.TryGetVector4(&nc, &mut velha).is_ok_and(|s| s == CompositionGetValueStatus::Succeeded) { velha = Vector4 { X: lido, Y: 0., Z: lido, W: 0. }; }
+    let (x, v) = na_troca;
+    let c = Vector4 { X: x, Y: v, Z: velha.X, W: velha.Y };
+    let r = p.InsertVector4(&nc, c).and_then(|()| p.InsertVector4(&na, a)).and_then(|()| p.InsertVector4(&nb, b));
     assert!(!cfg!(test) || r.is_ok(), "{nome}: {r:?}");
 }
 /// Um movimento por quadros-chave que uma mola pode interromper.
@@ -686,9 +703,18 @@ pub fn go(o: &impl Interface, name: &HSTRING, from: Option<f32>, to: f32, on: Op
 }
 /// O mesmo, com um empurrão: `mais`, se houver, é a velocidade com que parte, no lugar da que já tinha.
 pub fn mola(o: &impl Interface, name: &HSTRING, from: Option<f32>, mais: f32, to: f32, on: Option<Spring>, after: Duration) -> Result<()> {
+    mola_de(o, name, from, mais, to, on, after, Instant::now())
+}
+/// Vários números de uma coisa só, partindo no MESMO instante. Cada um com a sua hora, um programa que
+/// tomasse o processador no meio os desencontrava, e a forma esticava no caminho.
+pub fn juntos<const N: usize>(o: &impl Interface, para: [(&HSTRING, f32, Option<Spring>); N]) -> Result<()> {
+    let agora = Instant::now();
+    para.into_iter().try_for_each(|(n, v, s)| mola_de(o, n, None, 0., v, s, Duration::ZERO, agora))
+}
+#[allow(clippy::too_many_arguments)]
+fn mola_de(o: &impl Interface, name: &HSTRING, from: Option<f32>, mais: f32, to: f32, on: Option<Spring>, after: Duration, agora: Instant) -> Result<()> {
     let o: CompositionObject = o.cast()?;
     let c = o.Compositor()?;
-    let agora = Instant::now();
     let Some(s) = on else { return put(&o, name, to) };
     let de = from.map(|f| (f, 0.)).or_else(|| onde(&o, name, agora)).map(|(x, v)| (x, if mais == 0. { v } else { mais }));
     // A spring without a way to go would not even start, and leave everything as it is.
@@ -793,8 +819,9 @@ mod testes_da_mola {
         go(&v, n, None, 7., Some(S), Duration::ZERO).unwrap();
         let depois = onde(&o, n, Instant::now()).unwrap();
         assert!(antes.0 > 20. && (antes.0 - depois.0).abs() < 8. && depois.1 > 0., "{antes:?} {depois:?}");
-        v.SetOffset(Vector3 { X: 40., Y: 0., Z: 0. }).unwrap();
-        assert_eq!(onde(&o, n, Instant::now()), Some((40., 0.)), "posto direto");
+        // Longe do caminho: em cima dele não dá para saber quem pôs, e a diferença não se vê.
+        v.SetOffset(Vector3 { X: 400., Y: 0., Z: 0. }).unwrap();
+        assert_eq!(onde(&o, n, Instant::now()), Some((400., 0.)), "posto direto");
         put(&v, n, 3.).unwrap();
         assert_eq!(onde(&o, n, Instant::now()), Some((3., 0.)));
     }

@@ -328,9 +328,7 @@ impl Gota {
         let direita = antes.is_some_and(|a| r.x > a.x);
         let (frente, tras) = if self.inteira { (mola, mola) } else { (mola.map(|s| Spring::new(s.omega * 1.35, 0.9)), mola.map(|s| Spring::new(s.omega * 0.8, 0.8))) };
         let (e, d) = if direita { (tras, frente) } else { (frente, tras) };
-        for (n, v, s) in [(h!("e"), r.x, e), (h!("d"), r.right(), d), (h!("y"), r.y, mola), (h!("a"), r.h, mola)] {
-            go(&self.p, n, None, v, s, Duration::ZERO)?;
-        }
+        crate::smooth::vidro::juntos(&self.p, [(h!("e"), r.x, e), (h!("d"), r.right(), d), (h!("y"), r.y, mola), (h!("a"), r.h, mola)])?;
         if antes.is_none() {
             fade(&self.visual, None, 1., m.content_in(), Duration::ZERO)?;
         }
@@ -1521,8 +1519,14 @@ mod tests {
         use crate::smooth::vidro::valor_agora;
         let (gfx, m) = (compositor().expect("o compositor"), Motion::default());
         // Quanto ele estica e quanto passa do alvo, no pior instante, indo de `de` para `para`.
+        // Lido duas vezes: com o PC ocupado, a leitura cortada no meio mede instantes diferentes e não conta.
+        let ler = |g: &Gota| loop {
+            let t = Instant::now();
+            let v = [h!("e"), h!("d"), h!("y"), h!("a")].map(|n| valor_agora(&g.p, n).unwrap());
+            if t.elapsed() < Duration::from_micros(500) { break v; }
+        };
         let correr = |mut g: Gota, de: Rect, para: Rect, ms: u64| {
-            let onde = |g: &Gota| [h!("e"), h!("d"), h!("y"), h!("a")].map(|n| valor_agora(&g.p, n).unwrap());
+            let onde = ler;
             g.ir(de, &m).unwrap();
             g.ir(para, &m).unwrap();
             let (mut estica, mut passa) = (0f32, 0f32);
@@ -1554,9 +1558,39 @@ mod tests {
         for i in 0..12 {
             g.ir(if i % 3 == 2 { a } else { rect(10. + 70. * (i % 5) as f32, 10., 60., 60.) }, &m).unwrap();
             for _ in 0..8 {
-                let [e, d] = [h!("e"), h!("d")].map(|n| valor_agora(&g.p, n).unwrap());
+                let [e, d, ..] = ler(&g);
                 assert!((d - e - 60.).abs() < 6., "{i}: {e} {d}");
                 std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    /// O DESTAQUE PULAVA PARA TRÁS A CADA TOQUE (filmado na barra em 30/12/2026): partia de um ícone atrás e
+    /// refazia o caminho. Só aparece com a thread atendendo o Windows entre um toque e outro, como no programa.
+    #[test]
+    fn cada_toque_parte_de_onde_o_destaque_esta() {
+        use crate::smooth::vidro::valor_agora;
+        unsafe fn atender(ms: u64) {
+            let ate = Instant::now() + Duration::from_millis(ms);
+            let mut m = MSG::default();
+            while Instant::now() < ate {
+                while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() { let _ = TranslateMessage(&m); DispatchMessageW(&m); }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let (gfx, m) = (compositor().expect("o compositor"), Motion::default());
+        for pausa in [60, 130, 400, 700] {
+            let mut g = Gota::foco(&gfx, (2000., 100.), 12., Color::WHITE, 0.2, 1.).unwrap();
+            let casa = |i: usize| rect(1000. - 110. * i as f32, 10., 100., 60.);
+            g.ir(casa(0), &m).unwrap();
+            unsafe { atender(pausa) };
+            for i in 1..7 {
+                let antes = valor_agora(&g.p, h!("e")).unwrap();
+                g.ir(casa(i), &m).unwrap();
+                let partiu = valor_agora(&g.p, h!("e")).unwrap();
+                assert!((antes - partiu).abs() < 12., "a cada {pausa} ms, toque {i}: estava em {antes} e partiu de {partiu}");
+                assert!(partiu <= casa(i - 1).x + 60., "a cada {pausa} ms, toque {i}: partiu de {partiu}, longe de {}", casa(i - 1).x);
+                unsafe { atender(pausa) };
             }
         }
     }
