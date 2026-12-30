@@ -36,10 +36,11 @@
 
 use crate::layout::{Focus, Screen, SettingsSection, UiState};
 
-/// A mola do foco (ω, criticamente amortecida): meio caminho em ~95 ms, visualmente
-/// pousada em ~300 ms, encaixe exato em ~470 ms. É a "resposta" de 0,35 s das molas
-/// padrão da Apple, sem quique.
-pub const FOCUS_RATE: f32 = 18.0;
+/// A mola do foco (ω, criticamente amortecida): meio caminho em ~50 ms e visualmente
+/// pousada em ~150 ms, sem quique. UM TOQUE É UM MOVIMENTO SÓ: com 18 a moldura chegava
+/// 200 ms depois de a capa crescer e a cor acender, e um toque parecia dois. Mais do que 32
+/// passa do limite de 20% de uma casa por quadro de 60 Hz (ver os testes).
+pub const FOCUS_RATE: f32 = 32.0;
 /// Ênfase de cor e brilho (exponencial): chega antes da lente, e é ela que confirma o toque.
 pub const EMPHASIS_RATE: f32 = 26.0;
 /// Rolagem de listas: a mesma mola, um pouco mais macia para distâncias maiores.
@@ -131,14 +132,6 @@ pub fn bump(x: f32) -> f32 {
     4.0 * x * (1.0 - x)
 }
 
-/// A lente líquida: com `gap` (alvo − posição) ainda por andar, quanto ela estica na
-/// largura e afina na altura. Parada (gap 0) é 1 e 1: o repouso desenha o mesmo de antes.
-pub fn stretch(gap: f32) -> (f32, f32) {
-    let d = gap.abs().min(1.0);
-    // Mais esticada no meio do caminho que no começo: a curva sobe e desce com a distância.
-    let k = d * (2.0 - d);
-    (1.0 + 0.16 * k, 1.0 - 0.07 * k)
-}
 
 pub fn mix(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
@@ -1113,6 +1106,26 @@ mod tests {
         });
         assert!(suave < 2.0, "a mola pulsou {suave}"); // medido: 1,61
         assert!(aos_trancos > 5.0, "o antigo pulsava {aos_trancos}");
+    }
+
+    /// A moldura chega com a capa que ela contorna: quando uma está quase lá, a outra também.
+    #[test]
+    fn a_moldura_nao_chega_depois_da_capa() {
+        for hz in [60.0, 144.0, 360.0] {
+            let (mut moldura, mut capa) = (Mola::default(), Follow::default());
+            moldura.snap(0.0);
+            capa.snap(0.0);
+            let (mut da_moldura, mut da_capa) = (0.0, 0.0);
+            let mut t = 0.0;
+            while da_moldura == 0.0 || da_capa == 0.0 {
+                t += 1000.0 / hz;
+                moldura.step(1.0, FOCUS_RATE, 1.0 / hz, 0.002);
+                capa.step(1.0, EMPHASIS_RATE, 1.0 / hz, 0.004);
+                if da_moldura == 0.0 && moldura.get(1.0) >= 0.95 { da_moldura = t; }
+                if da_capa == 0.0 && capa.get(1.0) >= 0.95 { da_capa = t; }
+            }
+            assert!(da_moldura - da_capa <= 45.0, "{hz} Hz: a moldura em {da_moldura} ms, a capa em {da_capa} ms");
+        }
     }
 
     /// Parou de apertar: a mola chega no alvo exato, sem passar dele, e o laço dorme.

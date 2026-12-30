@@ -262,7 +262,7 @@ pub fn lado_do_icone(altura: i32) -> i32 {
     (altura as f32 / ALTURA * ICONE * CRESCE).ceil() as i32
 }
 
-/// A mola do foco do controle na barra: chega logo e para, sem balanço.
+/// A mola do foco do controle: chega logo e para, sem balanço.
 fn passo_do_foco(m: &Motion) -> Option<Spring> {
     m.follow().map(|s| Spring::new(s.omega * 2., 1.))
 }
@@ -273,6 +273,8 @@ pub struct Gota {
     pub visual: ShapeVisual,
     p: CompositionPropertySet,
     em: Option<Rect>,
+    /// O foco do controle e do teclado: anda inteiro (ver `foco`).
+    inteira: bool,
 }
 
 impl Gota {
@@ -307,7 +309,14 @@ impl Gota {
         visual.SetSize(Vector2 { X: area.0, Y: area.1 })?;
         visual.SetOpacity(0.)?;
         visual.Shapes()?.Append(&f)?;
-        Ok(Gota { visual, p, em: None })
+        Ok(Gota { visual, p, em: None, inteira: false })
+    }
+
+    /// O destaque do foco, na cor do tema: um toque é UM movimento. As quatro beiradas correm juntas na
+    /// mesma mola, que não passa do ponto. Como gota, a de trás chegava bem depois da da frente e ainda
+    /// balançava, e um toque só parecia dois.
+    pub fn foco(gfx: &Gfx, area: (f32, f32), raio: f32, acento: Color, forca: f32, k: f32) -> Result<Gota> {
+        Ok(Gota { inteira: true, ..Gota::nova(gfx, area, raio, acento.alpha(forca), acento, (2. * k).round().max(1.))? })
     }
 
     pub fn ir(&mut self, r: Rect, m: &Motion) -> Result<()> {
@@ -315,30 +324,15 @@ impl Gota {
         if antes == Some(r) {
             return Ok(());
         }
-        let mola = m.follow().filter(|_| antes.is_some());
+        let mola = if self.inteira { passo_do_foco(m) } else { m.follow() }.filter(|_| antes.is_some());
         let direita = antes.is_some_and(|a| r.x > a.x);
-        let (frente, tras) = (mola.map(|s| Spring::new(s.omega * 1.35, 0.9)), mola.map(|s| Spring::new(s.omega * 0.8, 0.8)));
+        let (frente, tras) = if self.inteira { (mola, mola) } else { (mola.map(|s| Spring::new(s.omega * 1.35, 0.9)), mola.map(|s| Spring::new(s.omega * 0.8, 0.8))) };
         let (e, d) = if direita { (tras, frente) } else { (frente, tras) };
         for (n, v, s) in [(h!("e"), r.x, e), (h!("d"), r.right(), d), (h!("y"), r.y, mola), (h!("a"), r.h, mola)] {
             go(&self.p, n, None, v, s, Duration::ZERO)?;
         }
         if antes.is_none() {
             fade(&self.visual, None, 1., m.content_in(), Duration::ZERO)?;
-        }
-        Ok(())
-    }
-
-    /// O foco do controle na barra: um toque é UM movimento. As quatro beiradas correm juntas na
-    /// mesma mola, que não passa do ponto. Com a gota, a de trás chegava bem depois da da frente
-    /// e ainda balançava, e um toque só parecia dois.
-    pub fn ir_junto(&mut self, r: Rect, m: &Motion) -> Result<()> {
-        let mola = passo_do_foco(m);
-        if self.em.is_none() || self.em == Some(r) {
-            return self.ir(r, m);
-        }
-        self.em = Some(r);
-        for (n, v) in [(h!("e"), r.x), (h!("d"), r.right()), (h!("y"), r.y), (h!("a"), r.h)] {
-            go(&self.p, n, None, v, mola, Duration::ZERO)?;
         }
         Ok(())
     }
@@ -924,7 +918,7 @@ impl Vidro {
         let placa = Gota::nova(&self.gfx, area, raio, branco.alpha(0.13), branco.alpha(0.16), 1.)?;
         let gota = Gota::nova(&self.gfx, area, raio, branco.alpha(0.12), branco.alpha(0.34), 1.)?;
         let a = cena.cores.acento;
-        let anel = Gota::nova(&self.gfx, area, raio, a.alpha(0.26), a, (2. * k).round().max(1.))?;
+        let anel = Gota::foco(&self.gfx, area, raio, a, 0.26, k)?;
         // Acima do vidro e debaixo dos ícones: elas passam de uma ilha para a outra.
         for g in [&anel, &gota, &placa] {
             apps.above.Children()?.InsertAtBottom(&g.visual)?;
@@ -1376,7 +1370,7 @@ impl Vidro {
         match lugar {
             Some(r) => {
                 let chegou = anel.em.is_none();
-                anel.ir_junto(r, m)?;
+                anel.ir(r, m)?;
                 if self.sobre.is_none() {
                     // Chegando agora, a lente já nasce no lugar; depois ela corre junto do anel.
                     go(&self.lente.props, h!("x"), None, r.cx(), passo_do_foco(m).filter(|_| !chegou), Duration::ZERO)?;
@@ -1519,6 +1513,63 @@ impl Drop for Vidro {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Um toque é um movimento só: o destaque do foco vai inteiro, não passa do ponto e não volta, para
+    /// qualquer lado e trocando de rumo no meio. A gota do cursor continua esticando.
+    #[test]
+    fn o_destaque_do_foco_anda_inteiro() {
+        use crate::smooth::vidro::valor_agora;
+        let (gfx, m) = (compositor().expect("o compositor"), Motion::default());
+        // Quanto ele estica e quanto passa do alvo, no pior instante, indo de `de` para `para`.
+        let correr = |mut g: Gota, de: Rect, para: Rect, ms: u64| {
+            let onde = |g: &Gota| [h!("e"), h!("d"), h!("y"), h!("a")].map(|n| valor_agora(&g.p, n).unwrap());
+            g.ir(de, &m).unwrap();
+            g.ir(para, &m).unwrap();
+            let (mut estica, mut passa) = (0f32, 0f32);
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_millis(ms) {
+                let [e, d, y, _] = onde(&g);
+                estica = estica.max((d - e - para.w).abs());
+                for (v, de, para) in [(e, de.x, para.x), (d, de.right(), para.right()), (y, de.y, para.y)] { passa = passa.max((v - para) * (para - de).signum()); }
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            let fim = onde(&g);
+            assert!([para.x, para.right(), para.y, para.h].iter().zip(fim).all(|(a, b)| (a - b).abs() < 1.), "chegou: {fim:?}");
+            (estica, passa)
+        };
+        let foco = || Gota::foco(&gfx, (900., 400.), 12., Color::WHITE, 0.2, 1.).unwrap();
+        let gota = || Gota::nova(&gfx, (900., 400.), 12., Color::WHITE, Color::WHITE, 1.).unwrap();
+        let (a, b, c) = (rect(10., 10., 60., 60.), rect(210., 10., 60., 60.), rect(210., 200., 60., 60.));
+        for (de, para) in [(a, b), (b, a), (b, c), (a, c)] {
+            let (estica, passa) = correr(foco(), de, para, 300);
+            // Os quatro números partem um depois do outro, com microssegundos entre eles.
+            assert!(estica < 6. && passa < 0.5, "foco: estica {estica}, passa {passa}");
+        }
+        let (estica, passa) = correr(gota(), a, b, 1000);
+        println!("a gota estica {estica:.0} e passa {passa:.1} de 200");
+        assert!(estica > 20., "a gota: {estica}");
+        // Seguido e trocando de lado antes de chegar: continua do mesmo tamanho.
+        let mut g = foco();
+        g.ir(a, &m).unwrap();
+        for i in 0..12 {
+            g.ir(if i % 3 == 2 { a } else { rect(10. + 70. * (i % 5) as f32, 10., 60., 60.) }, &m).unwrap();
+            for _ in 0..8 {
+                let [e, d] = [h!("e"), h!("d")].map(|n| valor_agora(&g.p, n).unwrap());
+                assert!((d - e - 60.).abs() < 6., "{i}: {e} {d}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    /// Quem mostra o foco usa `Gota::foco`: a gota na cor do tema dava o toque duplo.
+    #[test]
+    fn nenhum_foco_escorre() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for f in std::fs::read_dir(src).unwrap().flatten().filter(|f| f.path().extension().is_some_and(|e| e == "rs")) {
+            let texto = std::fs::read_to_string(f.path()).unwrap_or_default();
+            for l in texto.lines().filter(|l| l.contains("let anel = Gota::")) { assert!(l.contains("Gota::foco("), "{:?}: {l}", f.path()); }
+        }
+    }
 
     #[test]
     fn as_letras_saem_iguais_ponto_por_ponto() {

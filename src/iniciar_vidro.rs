@@ -545,7 +545,7 @@ impl Painel {
         let branco = Color::WHITE;
         let gota = Gota::nova(&gfx, area, 16. * k, branco.alpha(0.11), branco.alpha(0.3), 1.)?;
         let a = cena.cores.acento;
-        let anel = Gota::nova(&gfx, area, 16. * k, a.alpha(0.24), a, (2. * k).round().max(1.))?;
+        let anel = Gota::foco(&gfx, area, 16. * k, a, 0.24, k)?;
         dentro.InsertAtTop(&gota.visual)?;
         dentro.InsertAtTop(&anel.visual)?;
         let casa = Casa::nova(&gfx, m)?;
