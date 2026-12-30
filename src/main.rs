@@ -964,6 +964,12 @@ unsafe fn try_focus_dashboard(hwnd:HWND) {
     game_session::foreground(hwnd);
     if SESSION_TEST.with(std::cell::Cell::get){eprintln!("dashboard activated: foreground={:?}",GetForegroundWindow());}
     if GetAncestor(GetForegroundWindow(),GA_ROOT)==hwnd{return;}
+    // Um jogo da Loja em tela cheia recusa todos os pedidos abaixo.
+    if bridge_win::recolher_da_loja(hwnd){
+        if diag(){eprintln!("diag foco: jogo da Loja recolhido; frente={:?}",GetForegroundWindow());}
+        game_session::foreground(hwnd);
+        if GetAncestor(GetForegroundWindow(),GA_ROOT)==hwnd{return;}
+    }
     if bridge_win::frente_presa(GetForegroundWindow())&&bridge_win::soltar_a_frente(hwnd){return;}
     ATALHO_DO_JOGO.with(|v|v.set(None));
     atalho_da_frente(hwnd);

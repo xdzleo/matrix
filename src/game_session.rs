@@ -1547,6 +1547,8 @@ pub unsafe fn foreground_at(hwnd:HWND,ticket:u64) {
         else {let _=ShowWindowAsync(hwnd,SW_RESTORE);}
     }
     if !current_focus(ticket){return;}
+    // O jogo da Loja que saiu da frente para o menu.
+    if !local&&crate::bridge_win::devolver_da_loja(hwnd){return;}
     let _=SetForegroundWindow(hwnd);
 }
 
