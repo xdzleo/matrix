@@ -222,7 +222,7 @@ impl Escolha {
             vidro.style(&GlassStyle::new(&gfx, fundo, k, 0.8)?, &paleta)?;
             raiz.Children()?.InsertAtTop(&vidro.root)?;
             let a = cores.acento;
-            let gota = Gota::nova(&gfx, area, 12. * k, a.alpha(0.2), a, (2. * k).round().max(1.))?;
+            let gota = Gota::foco(&gfx, area, 12. * k, a, 0.2, k)?;
             let folha = gfx.layer()?;
             let filhos = vidro.content.Children()?;
             filhos.InsertAtTop(&gota.visual)?;

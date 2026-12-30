@@ -565,7 +565,7 @@ impl Painel {
             let branco = Color::WHITE;
             let gota = Gota::nova(&gfx, area, 12. * k, branco.alpha(0.1), branco.alpha(0.26), 1.)?;
             let a = ancora.cores.acento;
-            let anel = Gota::nova(&gfx, area, 12. * k, a.alpha(0.22), a, (2. * k).round().max(1.))?;
+            let anel = Gota::foco(&gfx, area, 12. * k, a, 0.22, k)?;
             let folha = gfx.layer()?;
             filhos.InsertAtTop(&gota.visual)?;
             filhos.InsertAtTop(&anel.visual)?;

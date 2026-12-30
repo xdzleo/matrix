@@ -519,9 +519,9 @@ fn tabs(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, f: Fram
     let (lx, lw) = entre(at);
     if aceso > 0.001 {
         let inset = if on > 0.5 { 4.0 * s * motion::bump(m.press.linear(0.0, motion::PRESS)) } else { 0.0 };
-        // Estica no caminho e afina, e volta ao tamanho quando chega.
-        let (sx, sy) = motion::stretch(target as f32 - at);
-        let (nw, nh) = ((lw - inset * 2.0) * sx, (h - inset * 2.0) * sy);
+        // Do tamanho da aba por baixo dela. Esticando com a distância, ela inchava de uma vez no
+        // quadro do toque e só depois andava: um toque parecia dois.
+        let (nw, nh) = (lw - inset * 2.0, h - inset * 2.0);
         glass::lens(list, lx + (lw - nw) * 0.5, y + (h - nh) * 0.5, nw, nh, h * 0.5, aceso);
     }
     // O filamento fica na aba aberta, mesmo com o foco andando por outra.

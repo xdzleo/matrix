@@ -149,7 +149,7 @@ impl Solto {
             raiz.Children()?.InsertAtTop(&vidro.root)?;
             let filhos = vidro.content.Children()?;
             let gota = Gota::nova(&gfx, area, 12. * k, Color::WHITE.alpha(0.1), Color::WHITE.alpha(0.26), 1.)?;
-            let anel = Gota::nova(&gfx, area, 12. * k, cores.acento.alpha(0.22), cores.acento, (2. * k).round().max(1.))?;
+            let anel = Gota::foco(&gfx, area, 12. * k, cores.acento, 0.22, k)?;
             let folha = gfx.layer()?;
             filhos.InsertAtTop(&gota.visual)?;
             filhos.InsertAtTop(&anel.visual)?;

@@ -130,10 +130,6 @@ pub fn desenha(list: &mut QuadList, t: &Theme, atlas: &Atlas, fonts: &Fonts, lib
     if row == 0 {
         let inset = s(3.) * press;
         lx += inset; ly += inset; lw -= inset * 2.; lh -= inset * 2.;
-        // Estica no caminho e afina, e volta ao tamanho quando chega.
-        let (sx, sy) = motion::stretch(ui.console.selected as f32 - nav_at);
-        let (nw, nh) = (lw * sx, lh * sy);
-        lx -= (nw - lw) * 0.5; ly -= (nh - lh) * 0.5; lw = nw; lh = nh;
     }
     glass::lens(list, lx, ly, lw, lh, lh * 0.5, nav_on);
     /* PARA O MOUSE. A Home tem três fileiras (menu, destaque, prateleira) e o estado
