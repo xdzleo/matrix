@@ -49,13 +49,26 @@ use windows::Win32::UI::Input::XboxController::*;
 const CAPACITY: usize = 256;
 const MASK: usize = CAPACITY - 1;
 
-/// Fora desta faixa o analógico conta como direção. O valor é o do próprio
-/// XInput para o analógico esquerdo, em fração do curso total.
-const STICK_DEADZONE: f32 = 0.24;
-/// Depois de um empurrão, o analógico precisa voltar para dentro desta faixa
-/// antes de valer outro. Sem isso, segurar o analógico dispara uma enxurrada
-/// de movimentos e a seleção atravessa a tela.
+/// Dentro desta faixa o analógico está em repouso, em fração do curso total.
 const STICK_RELEASE: f32 = 0.16;
+/* UM TOQUE, UM PASSO. O destaque andava duas ou três casas num toque só, e parecia defeito da
+ * animação. Eram três brechas: o direcional com o dedo escorregando para a seta vizinha trocava de
+ * direção e voltava; o analógico solto passa do centro com a mola e valia como um toque para o lado
+ * contrário; e valia já com um quarto do curso, quando ainda não se sabe para onde ele vai. */
+/// A partir daqui o empurrão do analógico vale como direção.
+const EMPURROU: f32 = 0.45;
+/// E precisa voltar para dentro disto antes de valer outro.
+const SOLTOU: f32 = 0.30;
+/// Já numa direção, só troca quando o outro lado vence por isto (uns 56 graus).
+const VIRAR: f32 = 1.5;
+/// Mais perto da diagonal do que isto, espera o empurrão se decidir.
+const DECIDIDO: f32 = 1.15;
+/// Nem na diagonal nem na volta: um empurrão destes é de propósito.
+const DE_PROPOSITO: f32 = 0.85;
+/// Quanto dura a volta da mola depois de solto.
+const VOLTA_MS: u64 = 120;
+/// O contato da seta que tremeu: solta e aperta de novo mais rápido do que um dedo consegue.
+const TREMEU_MS: u64 = 20;
 /// Segurando a direção, a repetição começa depois disto e então acelera.
 const REPEAT_FIRST_MS: u64 = 320;
 const REPEAT_NEXT_MS: u64 = 90;
@@ -910,7 +923,7 @@ unsafe fn run_gameinput(queue:&EventQueue,stats:&Stats,stop:&AtomicBool,nav:&mut
         // viu apertado só existe na contagem: vale na hora.
         segurado.update(guia_baixo,qpc(),queue,FONTE_GAMEINPUT);
         if apertos>0 && !guia_baixo && !visto {guia(queue,at,FONTE_GAMEINPUT);}
-        if let Some(d)=direcional(state.buttons) {nav.step(d,at,queue)}else{nav.axis(state.x,state.y,at,queue)}
+        nav.ler(state.buttons,state.x,state.y,at,queue);
         // Drain history before waiting: a quick press/release cannot disappear in a latest-state sample.
         let next=vgi_read(p,&mut state);
         if next<0{break;}
@@ -1089,6 +1102,10 @@ unsafe fn pin_to_performance_core(thread: HANDLE) {
 #[derive(Default)]
 struct Navigator {
     latched: Option<Direction>,
+    /// A seta que está valendo: fica até ser solta, mesmo com o dedo pegando a vizinha.
+    seta: Option<Direction>,
+    /// A última direção solta, e quando.
+    solta: Option<(Direction, u64)>,
     /// Instante do último movimento emitido, em ciclos do contador.
     last: u64,
     /// Já passou da primeira repetição? Depois dela o intervalo encurta.
@@ -1139,6 +1156,10 @@ fn tungsten_na_frente() -> bool {
 /// filtro do outro lado já teria pago o despertar.
 const AXIS_EPSILON: f32 = 0.02;
 
+fn ms_entre(antes: u64, agora: u64) -> u64 {
+    agora.saturating_sub(antes).saturating_mul(1000) / qpc_frequency()
+}
+
 impl Navigator {
     /// LT e RT de 0 a 1. Chamado a cada leitura, mudou o relatório ou não.
     fn gatilhos(&mut self, lt: f32, rt: f32, at: u64, queue: &EventQueue) {
@@ -1156,32 +1177,59 @@ impl Navigator {
         }
     }
     fn gatilho_segurado(&self) -> bool { self.gatilhos.iter().any(Option::is_some) }
+    /// As setas e o analógico de uma leitura. As setas têm prioridade: quem aperta uma quer uma casa exata.
+    fn ler(&mut self, botoes: u32, x: f32, y: f32, at: u64, queue: &EventQueue) {
+        let apertada = |d: &Direction| botoes & match d { Direction::Up => bit::CIMA, Direction::Down => bit::BAIXO, Direction::Left => bit::ESQUERDA, Direction::Right => bit::DIREITA } != 0;
+        match self.seta.filter(apertada).or_else(|| direcional(botoes)) {
+            Some(d) => {
+                let nova = self.seta.replace(d) != Some(d);
+                // O contato tremeu: é o mesmo aperto, que continua.
+                if nova && self.solta.is_some_and(|(antes, t)| antes == d && ms_entre(t, at) < TREMEU_MS) { self.latched = Some(d); }
+                self.step(d, at, queue);
+            }
+            None => {
+                if self.seta.take().is_some() { self.soltou(at); }
+                self.axis(x, y, at, queue);
+            }
+        }
+    }
+
+    fn soltou(&mut self, at: u64) {
+        if let Some(d) = self.latched.take() { self.solta = Some((d, at)); }
+        self.repeating = false;
+    }
+
     fn axis(&mut self, x: f32, y: f32, at: u64, queue: &EventQueue) {
         let magnitude = (x * x + y * y).sqrt();
-
-        if magnitude < STICK_RELEASE {
-            self.latched = None;
-            self.repeating = false;
+        if magnitude < SOLTOU {
+            return self.soltou(at);
+        }
+        if let Some(d) = self.latched {
+            let (no_rumo, de_lado) = match d {
+                Direction::Up => (-y, x), Direction::Down => (y, x), Direction::Left => (-x, y), Direction::Right => (x, y),
+            };
+            if no_rumo > 0.0 && de_lado.abs() < no_rumo * VIRAR {
+                return self.step(d, at, queue);
+            }
+            // Passou para o outro lado sem nenhuma leitura no centro: foi solto no caminho.
+            if no_rumo <= 0.0 { self.soltou(at); }
+        }
+        if magnitude < EMPURROU {
             return;
         }
-        if magnitude < STICK_DEADZONE {
-            return;
-        }
-
         // O eixo dominante vence: diagonal em grade de cartões é ambígua, e
         // escolher um dos dois é sempre melhor que andar em L.
+        let (maior, menor) = (x.abs().max(y.abs()), x.abs().min(y.abs()));
+        if maior < menor * DECIDIDO && magnitude < DE_PROPOSITO {
+            return;
+        }
         let direction = if x.abs() > y.abs() {
-            if x > 0.0 {
-                Direction::Right
-            } else {
-                Direction::Left
-            }
-        } else if y > 0.0 {
-            Direction::Down
-        } else {
-            Direction::Up
-        };
-
+            if x > 0.0 { Direction::Right } else { Direction::Left }
+        } else if y > 0.0 { Direction::Down } else { Direction::Up };
+        // A mola levando o analógico além do centro não é um toque.
+        if magnitude < DE_PROPOSITO && self.solta.is_some_and(|(antes, t)| antes != direction && ms_entre(t, at) < VOLTA_MS) {
+            return;
+        }
         self.step(direction, at, queue);
     }
 
@@ -1215,7 +1263,7 @@ impl Navigator {
     }
 
     fn release(&mut self) {
-        self.latched = None;
+        (self.latched, self.seta, self.solta) = (None, None, None);
         self.repeating = false;
     }
 
@@ -1392,29 +1440,11 @@ unsafe fn run_xinput(
                 lt: pad.bLeftTrigger as f32 / 255., rt: pad.bRightTrigger as f32 / 255., ligado: true });
         }
 
-        // O direcional de setas tem prioridade sobre o analógico: quem aperta
-        // a seta quer uma casa exata, não uma direção interpretada.
-        let dpad = if buttons & XINPUT_GAMEPAD_DPAD_UP.0 as u32 != 0 {
-            Some(Direction::Up)
-        } else if buttons & XINPUT_GAMEPAD_DPAD_DOWN.0 as u32 != 0 {
-            Some(Direction::Down)
-        } else if buttons & XINPUT_GAMEPAD_DPAD_LEFT.0 as u32 != 0 {
-            Some(Direction::Left)
-        } else if buttons & XINPUT_GAMEPAD_DPAD_RIGHT.0 as u32 != 0 {
-            Some(Direction::Right)
-        } else {
-            None
-        };
-
         let x = pad.sThumbLX as f32 / 32767.0;
         // O eixo Y do XInput cresce para cima; a tela cresce para baixo.
         let y = -(pad.sThumbLY as f32) / 32767.0;
 
-        match dpad {
-            Some(direction) => navigator.step(direction, at, queue),
-            None => navigator.axis(x, y, at, queue),
-        }
-
+        navigator.ler(de_xinput(pad.wButtons.0), x, y, at, queue);
         navigator.publish_axis(x, y, at, queue);
         navigator.button_edges(buttons, at, queue, &MAP);
 
@@ -1805,10 +1835,7 @@ impl HidGamepad {
             publicar(estado);
             parado = estado.botoes == 0 && estado.lt < 0.2 && estado.rt < 0.2 && estado.lx.hypot(estado.ly) < STICK_RELEASE;
 
-            match direcional(estado.botoes) {
-                Some(direction) => navigator.step(direction, at, queue),
-                None => navigator.axis(estado.lx, estado.ly, at, queue),
-            }
+            navigator.ler(estado.botoes, estado.lx, estado.ly, at, queue);
             navigator.publish_axis(estado.lx, estado.ly, at, queue);
             navigator.button_edges(com_gatilhos(estado.botoes, estado.lt, estado.rt), at, queue, &MAPA);
             navigator.gatilhos(estado.lt, estado.rt, at, queue);
@@ -2034,6 +2061,70 @@ mod tests {
 
         sender.join().unwrap();
         assert_eq!(received, total);
+    }
+
+    /// Os passos de uma sequência de leituras: (ms, setas, x, y).
+    fn passos(leituras: &[(u64, u32, f32, f32)]) -> Vec<Direction> {
+        let (queue, mut nav) = (EventQueue::new(), Navigator::default());
+        for &(ms, setas, x, y) in leituras { nav.ler(setas, x, y, (1000 + ms) * qpc_frequency() / 1000, &queue); }
+        std::iter::from_fn(|| queue.pop()).filter_map(|e| match e.kind { Kind::Move(d) => Some(d), _ => None }).collect()
+    }
+
+    /// A regra de antes, para mostrar que as sequências abaixo davam mesmo passos a mais.
+    fn passos_antes(leituras: &[(u64, u32, f32, f32)]) -> usize {
+        let (mut preso, mut n) = (None, 0);
+        for &(_, setas, x, y) in leituras {
+            let m = x.hypot(y);
+            let d = direcional(setas).or_else(|| if m < 0.24 { None } else if x.abs() > y.abs() { Some(if x > 0. { Direction::Right } else { Direction::Left }) } else { Some(if y > 0. { Direction::Down } else { Direction::Up }) });
+            if setas == 0 && m < 0.16 { preso = None; }
+            if d.is_some() && d != preso { n += 1; preso = d; }
+        }
+        n
+    }
+
+    #[test]
+    fn um_toque_e_um_passo_so() {
+        use Direction::*;
+        let (c, d) = (bit::CIMA, bit::DIREITA);
+        // O dedo na direita pega a de cima no caminho.
+        let escorregou = [(0, d, 0., 0.), (30, d | c, 0., 0.), (60, d, 0., 0.), (90, 0, 0., 0.)];
+        assert_eq!((passos_antes(&escorregou), passos(&escorregou)), (3, vec![Right]));
+        // O contato da seta treme ao apertar.
+        let tremeu = [(0, d, 0., 0.), (6, 0, 0., 0.), (12, d, 0., 0.), (80, 0, 0., 0.)];
+        assert_eq!((passos_antes(&tremeu), passos(&tremeu)), (2, vec![Right]));
+        // Solto, o analógico passa do centro com a mola.
+        let volta = [(0, 0, 0.5, 0.), (10, 0, 1., 0.), (90, 0, 0.6, 0.), (96, 0, 0.1, 0.), (102, 0, -0.5, 0.05), (110, 0, -0.3, 0.), (120, 0, 0.1, 0.), (130, 0, 0., 0.)];
+        assert_eq!((passos_antes(&volta), passos(&volta)), (2, vec![Right]));
+        // O mesmo sem nenhuma leitura no centro.
+        let pulou = [(0, 0, 1., 0.), (90, 0, 0.7, 0.), (98, 0, -0.6, 0.), (106, 0, 0., 0.)];
+        assert_eq!((passos_antes(&pulou), passos(&pulou)), (2, vec![Right]));
+        // O empurrão começa torto e se decide no caminho.
+        let torto = [(0, 0, 0.17, 0.2), (8, 0, 0.36, 0.33), (16, 0, 0.8, 0.3), (24, 0, 1., 0.2), (90, 0, 0., 0.)];
+        assert_eq!((passos_antes(&torto), passos(&torto)), (2, vec![Right]));
+        // Segurado perto da diagonal, tremendo.
+        let diagonal: Vec<_> = std::iter::once((0, 0, 0.9, 0.3)).chain((1..20).map(|i| (i * 8, 0, 0.7, if i % 2 == 0 { 0.66 } else { 0.74 }))).collect();
+        assert!(passos_antes(&diagonal) > 15);
+        assert_eq!(passos(&diagonal), [Right]);
+    }
+
+    #[test]
+    fn o_que_e_de_proposito_continua_valendo() {
+        use Direction::*;
+        let (b, d) = (bit::BAIXO, bit::DIREITA);
+        // Dois toques rápidos na mesma seta, e na de lado logo depois.
+        assert_eq!(passos(&[(0, d, 0., 0.), (50, 0, 0., 0.), (90, d, 0., 0.), (130, 0, 0., 0.), (140, b, 0., 0.)]), [Right, Right, Down]);
+        // Dois toques rápidos no analógico, e um tranco para o outro lado.
+        assert_eq!(passos(&[(0, 0, 1., 0.), (60, 0, 0., 0.), (100, 0, 0.9, 0.), (150, 0, 0., 0.), (190, 0, -1., 0.)]), [Right, Right, Left]);
+        // De volta com calma, um empurrão leve já vale.
+        assert_eq!(passos(&[(0, 0, 1., 0.), (60, 0, 0., 0.), (200, 0, -0.5, 0.)]), [Right, Left]);
+        // Girar o analógico sem soltar troca de direção, uma vez.
+        assert_eq!(passos(&[(0, 0, 1., 0.), (40, 0, 0.8, 0.6), (80, 0, 0.6, 0.8), (120, 0, 0.3, 0.95), (160, 0, 0., 1.)]), [Right, Down]);
+        // Rolar o dedo de uma seta para outra também, quando a primeira solta.
+        assert_eq!(passos(&[(0, d, 0., 0.), (40, d | b, 0., 0.), (80, b, 0., 0.)]), [Right, Down]);
+        // Segurar repete, e na diagonal também.
+        assert_eq!(passos(&[(0, d, 0., 0.), (330, d, 0., 0.), (480, d | b, 0., 0.)]), [Right, Right, Right]);
+        // Um empurrão inteiro na diagonal escolhe um lado.
+        assert_eq!(passos(&[(0, 0, 0.72, 0.70)]).len(), 1);
     }
 
     #[test]

@@ -342,6 +342,8 @@ struct Estado {
     direito: bool,
     meio: bool,
     seta: Option<(VIRTUAL_KEY, Instant)>,
+    /// A última solta, e quando.
+    seta_solta: Option<(VIRTUAL_KEY, Instant)>,
     /// Na janela apresentada, a pessoa anda com o direcional: A é Enter e B é Esc, até o analógico andar.
     setas: bool,
     /// Os botões que viraram tecla nesta apertada: o clique deles não vale.
@@ -396,6 +398,7 @@ impl Estado {
             direito: false,
             meio: false,
             seta: None,
+            seta_solta: None,
             setas: false,
             viraram_tecla: 0,
             combo: None,
@@ -1002,11 +1005,10 @@ unsafe fn botoes(e: &mut Estado, b: &Bruto, agora: Instant) {
     }
 
     /* ---- o direcional: setas, com repetição como a do teclado ---- */
-    let seta = [(bit::CIMA, VK_UP), (bit::BAIXO, VK_DOWN), (bit::ESQUERDA, VK_LEFT), (bit::DIREITA, VK_RIGHT)]
-        .iter()
-        .find(|(m, _)| b.botoes & m != 0)
-        .map(|(_, k)| *k);
+    let seta = seta_que_vale(b.botoes, e.seta.map(|s| s.0));
     match (seta, e.seta) {
+        // O contato da seta tremeu, solta por um instante: é o mesmo aperto, que continua.
+        (Some(k), None) if e.seta_solta.is_some_and(|(antes, t)| antes == k && agora - t < SETA_TREME) => e.seta = Some((k, agora + Duration::from_millis(380))),
         (Some(k), Some((antes, proxima))) if k == antes => {
             if agora >= proxima {
                 tecla(k, None);
@@ -1018,7 +1020,8 @@ unsafe fn botoes(e: &mut Estado, b: &Bruto, agora: Instant) {
             tecla(k, None);
             e.seta = Some((k, agora + Duration::from_millis(380)));
         }
-        (None, _) => e.seta = None,
+        (None, Some((k, _))) => (e.seta, e.seta_solta) = (None, Some((k, agora))),
+        (None, None) => {}
     }
 
     /* ---- o teclado que abre sozinho ---- */
@@ -1043,6 +1046,26 @@ unsafe fn mostrar_clique(e: &mut Estado, botao: Botao, desceu: bool) {
         .map_or(1080, |t| t.bottom - t.top);
     e.ligar_ponteiro(altura as u32);
     e.ao_ponteiro(Recado::Apertou(botao));
+}
+
+/// Nenhum dedo solta e aperta de novo mais rápido do que isto.
+const SETA_TREME: Duration = Duration::from_millis(20);
+
+/// A seta que vale: a que já valia fica até ser solta. O dedo que pega a vizinha no caminho dava três
+/// passos num toque só (ver `input::Navigator::ler`).
+fn seta_que_vale(botoes: u32, valia: Option<VIRTUAL_KEY>) -> Option<VIRTUAL_KEY> {
+    let apertadas = || [(bit::CIMA, VK_UP), (bit::BAIXO, VK_DOWN), (bit::ESQUERDA, VK_LEFT), (bit::DIREITA, VK_RIGHT)].into_iter().filter(|(m, _)| botoes & m != 0).map(|s| s.1);
+    apertadas().find(|k| Some(*k) == valia).or_else(|| apertadas().next())
+}
+
+#[cfg(test)]
+#[test]
+fn a_seta_vizinha_nao_toma_o_toque() {
+    let (c, d) = (bit::CIMA, bit::DIREITA);
+    assert_eq!(seta_que_vale(d, None), Some(VK_RIGHT));
+    assert_eq!(seta_que_vale(d | c, Some(VK_RIGHT)), Some(VK_RIGHT));
+    assert_eq!(seta_que_vale(c, Some(VK_RIGHT)), Some(VK_UP), "soltou a primeira");
+    assert_eq!(seta_que_vale(0, Some(VK_RIGHT)), None);
 }
 
 /// Pede o campo de texto em foco. A resposta chega em `resposta`, umas voltas depois.
@@ -1105,14 +1128,9 @@ unsafe fn passo_teclado(e: &mut Estado, b: &Bruto, agora: Instant) {
     let subiu = |m: u32| b.botoes & m != 0 && e.antes.botoes & m == 0;
     let desceu = |m: u32| b.botoes & m == 0 && e.antes.botoes & m != 0;
     let (x, y) = (b.lx, b.ly);
-    let dir = if b.botoes & bit::CIMA != 0 {
-        Some((0, -1))
-    } else if b.botoes & bit::BAIXO != 0 {
-        Some((0, 1))
-    } else if b.botoes & bit::ESQUERDA != 0 {
-        Some((-1, 0))
-    } else if b.botoes & bit::DIREITA != 0 {
-        Some((1, 0))
+    let valia = e.nav.and_then(|n| match n.0 { (0, -1) => Some(VK_UP), (0, 1) => Some(VK_DOWN), (-1, 0) => Some(VK_LEFT), _ => Some(VK_RIGHT) });
+    let dir = if let Some(k) = seta_que_vale(b.botoes, valia) {
+        Some(match k { VK_UP => (0, -1), VK_DOWN => (0, 1), VK_LEFT => (-1, 0), _ => (1, 0) })
     } else if x.abs().max(y.abs()) >= 0.5 {
         Some(if x.abs() > y.abs() { (x.signum() as i32, 0) } else { (0, y.signum() as i32) })
     } else {
