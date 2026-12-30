@@ -345,6 +345,7 @@ impl Catalogue {
         }
         std::fs::write(self.list_path(), text)?;
         let _ = std::fs::remove_file(self.cache_path(url));
+        novidade::esquecer(&self.root, url);
         let mut states = self.states();
         if states.remove(url).is_some() {
             let _ = self.write_states(&states);
@@ -901,7 +902,7 @@ impl Service {
                      * gravação de cada capa é atômica. */
                     let mut quer_capas = false;
                     // O disco de quando o `LoadCached` montou o catálogo pela última vez.
-                    let mut montado = None;
+                    let mut montado: novidade::Montado = None;
                     // As fontes bloqueadas que já tiveram a tentativa desta abertura.
                     let mut tentadas: std::collections::HashSet<String> = Default::default();
                     loop {
@@ -1128,8 +1129,7 @@ impl Service {
                                 worker.publish(move |s| s.details = info);
                             }
                             Command::Refresh(url) => {
-                                fetch_one(&worker, &catalogue, &url).await;
-                                publish_cached(&worker, &catalogue, steam.as_ref());
+                                novidade::atualizar_e_mostrar(&worker, &catalogue, &[url], &mut steam, &mut montado).await;
                                 quer_capas = true;
                             }
                             Command::VerifyProtected => {
@@ -1163,11 +1163,7 @@ impl Service {
                                 ));
                             }
                             Command::RefreshAll => {
-                                for url in catalogue.urls() {
-                                    fetch_one(&worker, &catalogue, &url).await;
-                                }
-                                ensure_steam(&worker, &catalogue, &mut steam).await;
-                                publish_cached(&worker, &catalogue, steam.as_ref());
+                                novidade::atualizar_e_mostrar(&worker, &catalogue, &catalogue.urls(), &mut steam, &mut montado).await;
                                 quer_capas = true;
                             }
                         }
@@ -1364,48 +1360,17 @@ async fn baixar_fonte(url: &str) -> Result<(Vec<u8>, bool), String> {
     }
 }
 
+#[path = "fontes_novidade.rs"]
+mod novidade;
+
 /// O maior arquivo de fonte aceito.
 const FONTE_MAX: u64 = 256 << 20;
 
 async fn get_source(url: &str) -> Result<Vec<u8>, String> {
-    if let Some(path) = local_path(url) {
-        return std::fs::read(&path).map_err(|e| format!("não li o arquivo da fonte: {e}"));
-    }
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
-        .user_agent(concat!("Vitrine/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|_| "não consegui preparar a conexão".to_string())?;
-    let response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|_| "não consegui baixar a fonte: sem resposta do servidor".to_string())?;
-    let status = response.status().as_u16();
-    /* UM TETO. "Adicionar fonte" abre com o endereço copiado, e o copiado pode ser o
-     * link direto de um jogo de dezenas de GB: ele vinha inteiro para a memória (60 s
-     * de download, gigabytes numa rede rápida) e a falta de memória fecha o Tungsten.
-     * A maior fonte conhecida tem dezenas de MB. */
-    let grande = || format!("isso não é uma fonte: o endereço entrega um arquivo de mais de {} MB", FONTE_MAX >> 20);
-    if response.content_length().is_some_and(|n| n > FONTE_MAX) {
-        return Err(grande());
-    }
-    let mut response = response;
-    let mut body = Vec::new();
-    while let Some(pedaco) = response.chunk().await.map_err(|_| "a conexão caiu no meio da fonte".to_string())? {
-        if (body.len() + pedaco.len()) as u64 > FONTE_MAX {
-            return Err(grande());
-        }
-        body.extend_from_slice(&pedaco);
-    }
-    if (200..300).contains(&status) {
-        Ok(body)
-    } else if is_bot_challenge(status, &body) {
-        Err(CHALLENGE.into())
-    } else if status == 404 || status == 410 {
-        Err(format!("a fonte não existe mais nesse endereço ({status})"))
-    } else {
-        Err(format!("o servidor da fonte recusou ({status})"))
+    match novidade::pedir(&novidade::cliente()?, url, None, &tokio::sync::Semaphore::new(1)).await {
+        Ok(novidade::Veio::Bytes(bytes, _)) => Ok(bytes),
+        Ok(novidade::Veio::Igual) => Err("o servidor da fonte recusou (304)".into()),
+        Err(falha) => Err(falha.frase),
     }
 }
 
@@ -1470,55 +1435,7 @@ async fn add_validated(shared: &std::sync::Arc<Shared>, catalogue: &Catalogue, u
 }
 
 async fn fetch_one(shared: &std::sync::Arc<Shared>, catalogue: &Catalogue, url: &str) {
-    shared.publish(|s| {
-        s.working = true;
-        s.status = "baixando a fonte".into();
-    });
-
-    let result = baixar_fonte(url).await;
-    let challenged = matches!(&result, Err(frase) if frase == CHALLENGE);
-    mark_protected(shared, url, challenged);
-
-    match result {
-        Ok((bytes, da_copia)) => {
-            /* Interpretar ANTES de guardar. Gravar um arquivo que depois não
-             * abre trocaria uma falha visível agora por uma falha silenciosa
-             * na próxima abertura. */
-            match Source::parse(&bytes) {
-                Ok(source) => {
-                    let count = source.usable().count();
-                    let name = source.name.clone();
-                    if let Err(error) = catalogue.store(url, &bytes) {
-                        shared.publish(move |s| s.status = format!("não gravei: {error}"));
-                    } else {
-                        catalogue.record(url, da_copia.then_some(AVISO_COPIA));
-                        shared.publish(move |s| {
-                            s.status = format!("{name}: {count} títulos")
-                        });
-                    }
-                }
-                Err(error) => {
-                    let frase = format!("a fonte não é um JSON válido: {error}");
-                    catalogue.record(url, Some(&frase));
-                    shared.publish(move |s| s.status = frase);
-                }
-            }
-        }
-        // A cópia importada pelo navegador continua valendo; só não atualiza.
-        Err(_) if challenged && catalogue.cached(url).is_some() => {
-            catalogue.record(url, Some(CHALLENGE));
-            let name = catalogue.cached(url).map(|s| s.name).unwrap_or_default();
-            shared.publish(move |s| {
-                s.status = format!("{name}: usando a cópia importada; o site pede verificação para atualizar")
-            });
-        }
-        Err(frase) => {
-            catalogue.record(url, Some(&frase));
-            shared.publish(move |s| s.status = frase);
-        }
-    }
-
-    shared.publish(|s| s.working = false);
+    novidade::atualizar(shared, catalogue, &[url.to_string()]).await;
 }
 
 fn publish_cached(
