@@ -1095,8 +1095,15 @@ pub struct Jogo {
 }
 
 impl Jogo {
-    /// Com a pasta do jogo da Steam, que a tela não procura: lê o disco e talvez a rede. Só nos serviços.
+    /// Com a pasta que a tela não procura, a do jogo da Steam e a do que mora em outro PC: lê o disco e
+    /// talvez a rede. Só nos serviços.
     pub fn com_pasta(mut self) -> Self {
+        if self.pasta.is_none() && self.steam_id == 0 {
+            match self.exe.take_if(|e| !e.is_file()) {
+                Some(_) => return self,
+                None => self.pasta = self.exe.as_deref().and_then(Path::parent).map(crate::saves::raiz_do_jogo),
+            }
+        }
         if self.pasta.is_none() && self.steam_id != 0 { self.pasta = crate::installed::steam_game_by_id(self.steam_id).map(|g| g.install_dir); }
         self
     }
