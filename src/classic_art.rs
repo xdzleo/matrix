@@ -727,47 +727,79 @@ fn pick_cover(data: &[u8]) -> Option<u32> {
  * Wi-Fi), o servidor caído ou o limite da API. A falta de capa só é marcada quando
  * nenhum pedido falhou assim. ANTES, abrir sem rede deixava todos os Clássicos sem
  * capa por um dia inteiro. */
-static INCERTOS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// A conta é de cada capa: a falha de uma não tira a certeza das que baixam ao lado dela.
+tokio::task_local! { static INCERTO: std::cell::Cell<bool>; }
 
 fn incerto() {
-    INCERTOS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let _ = INCERTO.try_with(|i| i.set(true));
 }
 
+/// Capas ao mesmo tempo, das casas que aguentam (ver `aguenta`).
+const JUNTAS: usize = 8;
+
+/* AS CASAS GRANDES E AS PEQUENAS. As capas do libretro moram no GitHub e as do LaunchBox numa CDN:
+ * arquivo parado, feito para muita gente ao mesmo tempo. XboxUnity, GameTDB e a busca da Nintendo
+ * continuam com um pedido por vez e a pausa antes de cada um. ANTES a pausa valia para todas, e mil
+ * capas de Clássicos levavam muitos minutos. */
+fn aguenta(url: &str) -> bool {
+    #[cfg(test)]
+    if juntas() == 1 { return false; }
+    [LIBRETRO, "https://images.launchbox-app.com"].iter().any(|casa| url.strip_prefix(casa).is_some_and(|r| r.starts_with('/')))
+}
+
+/// Uma casa grande não deu conta: até o fim desta passada, também ela vai uma por vez.
+static DEVAGAR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static VEZ: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn bounded_get(client: &reqwest::Client, url: String, limit: usize) -> Option<Vec<u8>> {
-    // Same courtesy spacing as the existing XboxUnity integration, one request
-    // at a time. Timeout includes body reads; no tokens/cookies are involved.
+    use std::sync::atomic::Ordering::Relaxed;
+    if aguenta(&url) && !DEVAGAR.load(Relaxed) {
+        match pedir(client, &url, limit).await {
+            Err(Aperto) => DEVAGAR.store(true, Relaxed),
+            Ok(veio) => return veio,
+        }
+    }
+    // Um pedido por vez, com a pausa antes. O prazo de cada um inclui o corpo; não há conta nem cookie.
+    let _vez = VEZ.lock().await;
     tokio::time::sleep(Duration::from_millis(350)).await;
-    let Ok(mut response) = client.get(url).send().await else {
-        incerto();
-        return None;
-    };
+    pedir(client, &url, limit).await.unwrap_or_else(|Aperto| { incerto(); None })
+}
+
+/// Pedidos demais (429), ou a resposta que não chegou inteira: na rede fraca, oito dividindo a linha
+/// podem passar do prazo onde uma sozinha não passa.
+struct Aperto;
+
+async fn pedir(client: &reqwest::Client, url: &str, limit: usize) -> Result<Option<Vec<u8>>, Aperto> {
+    #[cfg(test)]
+    let url = &juntas_testes::no_servidor(url);
+    let mut response = client.get(url).send().await.map_err(|_| Aperto)?;
     let status = response.status();
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Err(Aperto);
+    }
     if status.is_client_error() || status.is_server_error() {
         // 404 é resposta: não tem. Servidor caído, recusa (403) e limite (429) não são.
         if status != reqwest::StatusCode::NOT_FOUND && status != reqwest::StatusCode::GONE {
             incerto();
         }
-        return None;
+        return Ok(None);
     }
     if response.content_length().is_some_and(|n| n > limit as u64) {
-        return None;
+        return Ok(None);
     }
     let mut bytes = Vec::new();
     loop {
         let chunk = match response.chunk().await {
             Ok(Some(chunk)) => chunk,
             Ok(None) => break,
-            Err(_) => {
-                incerto();
-                return None;
-            }
+            Err(_) => return Err(Aperto),
         };
-        if bytes.len().checked_add(chunk.len())? > limit {
-            return None;
+        if bytes.len() + chunk.len() > limit {
+            return Ok(None);
         }
         bytes.extend_from_slice(&chunk);
     }
-    Some(bytes)
+    Ok(Some(bytes))
 }
 
 /// O console do repositório de capas do libretro.
@@ -824,11 +856,13 @@ async fn one(
     art: &Artwork,
     client: Option<&reqwest::Client>,
     root: &Path,
-    banks: &mut Banks,
+    bancos: &tokio::sync::Mutex<Banks>,
 ) -> Option<(Vec<u8>, bool)> {
     match art {
         Artwork::Libretro { repo, name } => {
             let client = client?;
+            // A trava cobre só a consulta: quem está baixando não segura as outras.
+            let mut banks = bancos.lock().await;
             if !banks.libretro.contains_key(repo) {
                 let list = libretro_index(client, root, repo).await.unwrap_or_default();
                 banks.libretro.insert(repo.clone(), list);
@@ -840,6 +874,7 @@ async fn one(
                 return None;
             }
             let mut exact = resolve_libretro(index, name)?;
+            drop(banks);
             for _ in 0..3 {
                 let url = format!("{LIBRETRO}/{repo}/master/Named_Boxarts/{}.png", percent(&exact));
                 let bytes = bounded_get(client, url, MAX_IMAGE).await?;
@@ -853,8 +888,10 @@ async fn one(
         Artwork::Caixa { console, nome } => {
             let client = client?;
             // `root` é a pasta das capas; os índices ficam ao lado dela.
+            let mut banks = bancos.lock().await;
             let boxes = banks.caixas.get_or_insert_with(|| crate::launchbox::Consoles::load(root.parent()?));
             let url = boxes.as_ref()?.cover(nome, console)?;
+            drop(banks);
             let bytes = bounded_get(client, url, MAX_IMAGE).await?;
             (bytes.starts_with(b"\x89PNG") || bytes.starts_with(&[0xff, 0xd8])).then_some((bytes, false))
         }
@@ -929,78 +966,96 @@ pub async fn fetch<F: FnMut(usize, usize)>(
         }))
         .build()
         .ok();
-    let mut ready = 0;
-    let mut banks = Banks::default();
+    let bancos = std::sync::Arc::new(tokio::sync::Mutex::new(Banks::default()));
+    // Uma compressão por vez, como sempre foi: o processador é dos jogos.
+    let comprime = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+    DEVAGAR.store(false, std::sync::atomic::Ordering::Relaxed);
     // Um índice de caixas novo responde o que o de antes não tinha: a falta antiga não vale.
     let indice = root.parent().and_then(|p| crate::launchbox::consoles_path(p).metadata().ok()?.modified().ok());
-    for key in &pending {
-        let Some(art) = decode(key) else { continue };
-        /* A marca mudou de nome com a regra acima: as antigas foram gravadas também
-         * quando a rede ou o servidor do libretro estavam fora, e seguravam a capa. */
-        let nome = crate::covers::Cache::file_name(key);
-        let _ = std::fs::remove_file(root.join(format!("{nome}.unity-retry")));
-        let miss = root.join(format!("{nome}.classico-sem-capa"));
-        let remote = !matches!(art, Artwork::Local { .. });
-        /* A falta de capa também se lembra: 15 minutos para o XboxUnity, que às
-         * vezes demora; um dia para os bancos estáticos, onde a falta é falta. */
-        let list = candidates(art);
-        let wait = if list.iter().any(|a| matches!(a, Artwork::Xbox360(_))) { 15 * 60 } else { 24 * 60 * 60 };
-        if remote
-            && miss
-                .metadata()
-                .and_then(|m| m.modified())
-                .ok()
-                .filter(|t| indice.is_none_or(|i| *t >= i))
-                .and_then(|t| SystemTime::now().duration_since(t).ok())
-                .is_some_and(|elapsed| elapsed < Duration::from_secs(wait))
-        {
-            continue;
+    let (mut ready, mut fila, mut em_curso) = (0, pending.iter(), tokio::task::JoinSet::new());
+    loop {
+        while em_curso.len() < juntas() {
+            let Some(key) = fila.next() else { break };
+            let (key, client, root, bancos, comprime) = ((*key).clone(), client.clone(), root.clone(), bancos.clone(), comprime.clone());
+            em_curso.spawn(INCERTO.scope(Default::default(), async move { uma(&key, client.as_ref(), &root, &bancos, &comprime, indice).await }));
         }
-        let antes = INCERTOS.load(std::sync::atomic::Ordering::Relaxed);
-        let mut stored = false;
-        /* A IMAGEM QUE NÃO ABRE NÃO ENCERRA A BUSCA: a capa quebrada do primeiro banco
-         * deixava o jogo sem capa por um dia, com a dos outros à mão. */
-        for candidate in &list {
-            let Some((bytes, jacket)) = one(candidate, client.as_ref(), &root, &mut banks).await else { continue };
-            let key_owned = (*key).clone();
-            let cache_root = root.clone();
-            stored = tokio::task::spawn_blocking(move || {
-                let _com = crate::covers::ImageCom::new();
-                let rgba = crate::covers::decode_fitted(
-                    &bytes,
-                    crate::covers::COVER_WIDTH,
-                    crate::covers::COVER_HEIGHT,
-                    jacket,
-                )
-                .ok()?;
-                let blocks = crate::bc7::encode(
-                    &rgba,
-                    crate::covers::COVER_WIDTH as usize,
-                    crate::covers::COVER_HEIGHT as usize,
-                );
-                crate::covers::Cache::at(cache_root)
-                    .put(&key_owned, &blocks)
-                    .ok()
-            })
-            .await
-            .ok()
-            .flatten()
-            .is_some();
-            if stored {
-                break;
-            }
-        }
-        let certeza = client.is_some() && INCERTOS.load(std::sync::atomic::Ordering::Relaxed) == antes;
-        if stored {
+        let Some(veio) = em_curso.join_next().await else { return ready };
+        if veio.unwrap_or(false) {
             ready += 1;
-            let _ = std::fs::remove_file(&miss);
             progress(ready, pending.len());
-        } else if remote && certeza {
-            crate::covers::marcar_falta(&miss);
         }
     }
-    ready
 }
+
+#[cfg(not(test))]
+fn juntas() -> usize { JUNTAS }
+#[cfg(test)]
+use juntas_testes::juntas;
+
+/// Uma capa, da primeira casa que a tiver. `true`: ficou no cache.
+async fn uma(key: &str, client: Option<&reqwest::Client>, root: &Path, bancos: &tokio::sync::Mutex<Banks>, comprime: &tokio::sync::Semaphore, indice: Option<SystemTime>) -> bool {
+    let Some(art) = decode(key) else { return false };
+    /* A marca mudou de nome com a regra acima: as antigas foram gravadas também
+     * quando a rede ou o servidor do libretro estavam fora, e seguravam a capa. */
+    let nome = crate::covers::Cache::file_name(key);
+    let _ = std::fs::remove_file(root.join(format!("{nome}.unity-retry")));
+    let miss = root.join(format!("{nome}.classico-sem-capa"));
+    let remote = !matches!(art, Artwork::Local { .. });
+    /* A falta de capa também se lembra: 15 minutos para o XboxUnity, que às
+     * vezes demora; um dia para os bancos estáticos, onde a falta é falta. */
+    let list = candidates(art);
+    let wait = if list.iter().any(|a| matches!(a, Artwork::Xbox360(_))) { 15 * 60 } else { 24 * 60 * 60 };
+    if remote
+        && miss
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .filter(|t| indice.is_none_or(|i| *t >= i))
+            .and_then(|t| SystemTime::now().duration_since(t).ok())
+            .is_some_and(|elapsed| elapsed < Duration::from_secs(wait))
+    {
+        return false;
+    }
+    /* A IMAGEM QUE NÃO ABRE NÃO ENCERRA A BUSCA: a capa quebrada do primeiro banco
+     * deixava o jogo sem capa por um dia, com a dos outros à mão. */
+    for candidate in &list {
+        let Some((bytes, jacket)) = one(candidate, client, root, bancos).await else { continue };
+        let (key, cache_root) = (key.to_string(), root.to_path_buf());
+        let _vez = comprime.acquire().await;
+        let stored = tokio::task::spawn_blocking(move || {
+            let _com = crate::covers::ImageCom::new();
+            let rgba = crate::covers::decode_fitted(
+                &bytes,
+                crate::covers::COVER_WIDTH,
+                crate::covers::COVER_HEIGHT,
+                jacket,
+            )
+            .ok()?;
+            let blocks = crate::bc7::encode(
+                &rgba,
+                crate::covers::COVER_WIDTH as usize,
+                crate::covers::COVER_HEIGHT as usize,
+            );
+            crate::covers::Cache::at(cache_root).put(&key, &blocks).ok()
+        })
+        .await
+        .ok()
+        .flatten()
+        .is_some();
+        if stored {
+            let _ = std::fs::remove_file(&miss);
+            return true;
+        }
+    }
+    if remote && client.is_some() && !INCERTO.with(|i| i.get()) {
+        crate::covers::marcar_falta(&miss);
+    }
+    false
+}
+
+#[cfg(test)]
+#[path = "classic_art_juntas_testes.rs"]
+mod juntas_testes;
 
 #[cfg(test)]
 mod tests {
@@ -1423,12 +1478,12 @@ mod tests {
         ];
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let client = reqwest::Client::builder().user_agent("Vitrine/teste").build().unwrap();
-        let mut banks = Banks::default();
+        let banks = tokio::sync::Mutex::new(Banks::default());
         for (n, (system, nome)) in nomes.iter().enumerate() {
             let mut g = game(t.write(nome, b"x"), *system);
             g.name = g.rom.file_stem().unwrap().to_string_lossy().into_owned();
             let achada = decode(&key(&g)).map(candidates).unwrap_or_default().into_iter()
-                .find_map(|c| rt.block_on(one(&c, Some(&client), &raiz, &mut banks)).map(|(b, _)| (c, b)));
+                .find_map(|c| rt.block_on(one(&c, Some(&client), &raiz, &banks)).map(|(b, _)| (c, b)));
             match achada {
                 Some((c, b)) => {
                     let banco = match c { Artwork::Libretro { .. } => "libretro", Artwork::Caixa { .. } => "launchbox", _ => "outro" };
