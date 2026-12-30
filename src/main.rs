@@ -582,6 +582,24 @@ fn largar_a_frente(hwnd: HWND) {
     unsafe { if GetForegroundWindow() == hwnd { let _ = SetForegroundWindow(GetShellWindow()); } }
 }
 
+/// Um jogo instalado na biblioteca, com a loja, a capa e o console dele.
+fn por_instalado(lib: &mut library::Library, game: &installed::Game) {
+    /* A FONTE VEM DA LOJA, e não é detalhe de rótulo: `Source::Local` é o que faz a ficha dizer "Instalado
+     * localmente" e o chip primário virar JOGAR em vez de BAIXAR. */
+    let fonte = match game.store {
+        installed::Store::Vitrine => library::Source::Local,
+        installed::Store::Classics => library::Source::Classics,
+        installed::Store::Steam => library::Source::Steam,
+    };
+    let index = lib.push(&game.name, fonte, 0, game.app_id as u64);
+    lib.set_cover_key(index, &game.cover_url);
+    lib.set_target(index, &game.target);
+    /* O CONSOLE DO CLÁSSICO, já na abertura. Só a procura de jogos o preenchia, e até ela rodar de novo o
+     * jogo sumia do filtro do console dele e ficava sem as conquistas e sem a ficha. */
+    if game.store == installed::Store::Classics { lib.plataforma[index] = console_do_alvo(&game.target); }
+    if !game.baixado_como.is_empty() { lib.por_outros_nomes(index, &game.baixado_como); }
+}
+
 /// Os controles mandados para outra tela deixam de comandar a Vitrine. Chamado ao abrir,
 /// ao trocar a escolha e quando os monitores ou os aparelhos mudam.
 fn aplicar_aparelhos(ui: &layout::UiState) {
@@ -3942,11 +3960,12 @@ unsafe fn run() -> windows::core::Result<()> {
         std::path::PathBuf::from(prefs_download.pasta.trim())
     };
     // Os ports já montados ficam onde nasceram, mesmo com a pasta de downloads trocada.
-    let pasta_do_recomp = prefs_download.pastas_de_jogos(&raiz_vitrine).into_iter().map(|p| p.join("Recomp"))
-        .find(|p| std::fs::read_dir(p).is_ok_and(|mut d| d.next().is_some()))
-        .unwrap_or_else(|| pasta_download.join("Recomp"));
-    let so_a_de_verdade = shot.is_some() || background_test || console_test || frame_limit.is_some() || bench_entrada > 0;
-    let (jogos_steam, jogos_daqui, mut steam_pendente) = varredura.para_a_abertura(so_a_de_verdade);
+    let recomps: Vec<_> = prefs_download.pastas_de_jogos(&raiz_vitrine).into_iter().map(|p| p.join("Recomp")).collect();
+    let pasta_do_recomp = jogos_abertura::Pergunta::nova(move || recomps.into_iter().find(|p| std::fs::read_dir(p).is_ok_and(|mut d| d.next().is_some())));
+    // `MATRIX_ABERTURA_DE_VERDADE`: um teste do programa inteiro que quer a abertura como a da pessoa.
+    let so_a_de_verdade = std::env::var_os("MATRIX_ABERTURA_DE_VERDADE").is_none() && (shot.is_some() || background_test || console_test || frame_limit.is_some() || bench_entrada > 0);
+    let jogos_abertura::Abertura { steam: jogos_steam, daqui: mut jogos_daqui, mut steam_pendente, mut daqui_pendente } = varredura.para_a_abertura(so_a_de_verdade);
+    let pasta_do_recomp = pasta_do_recomp.resposta().flatten().unwrap_or_else(|| pasta_download.join("Recomp"));
     let mut game_roots = jogos_abertura::pastas_de_jogos(&jogos_steam, &jogos_daqui);
     let sem_data = |v: &[jogos_abertura::Datado]| v.iter().map(|(g, _)| g.clone()).collect::<Vec<_>>();
     let installed = installed::juntar(sem_data(&jogos_steam.jogos), sem_data(&jogos_daqui));
@@ -3959,22 +3978,7 @@ unsafe fn run() -> windows::core::Result<()> {
     } else {
         let mut lib = library::Library::default();
         for game in &installed {
-            /* A FONTE VEM DA LOJA, e não é detalhe de rótulo: `Source::Local`
-             * é o que faz a ficha dizer "Instalado localmente" e o chip
-             * primário virar JOGAR em vez de BAIXAR. */
-            let fonte = match game.store {
-                installed::Store::Vitrine => library::Source::Local,
-                installed::Store::Classics => library::Source::Classics,
-                installed::Store::Steam => library::Source::Steam,
-            };
-            let index = lib.push(&game.name, fonte, 0, game.app_id as u64);
-            lib.set_cover_key(index, &game.cover_url);
-            lib.set_target(index, &game.target);
-            /* O CONSOLE DO CLÁSSICO, já na abertura. Só a procura de jogos o preenchia, e até
-             * ela rodar de novo o jogo sumia do filtro do console dele e ficava sem as
-             * conquistas e sem a ficha. */
-            if game.store == installed::Store::Classics { lib.plataforma[index] = console_do_alvo(&game.target); }
-            if !game.baixado_como.is_empty() { lib.por_outros_nomes(index, &game.baixado_como); }
+            por_instalado(&mut lib, game);
         }
         lib
     };
@@ -7997,6 +8001,25 @@ unsafe fn run() -> windows::core::Result<()> {
                 (steam_jogos, steam_versao) = (Vec::new(), u64::MAX);
             }
             steam_pendente = None;
+        }
+        // Os daqui que não chegaram a tempo na abertura (uma pasta em outro PC): entra o que faltava.
+        if let Some(chegou) = daqui_pendente.as_ref().and_then(|r| match r.try_recv() { Err(std::sync::mpsc::TryRecvError::Empty) => None, r => Some(r.unwrap_or_default()) }) {
+            daqui_pendente = None;
+            let novos = if sample_library { Vec::new() } else { jogos_abertura::faltam(&jogos_daqui, chegou) };
+            if !novos.is_empty() {
+                let marcas = marcar_foco(&ui, &lib, &visible);
+                let ja: std::collections::HashSet<String> = (0..lib.len()).map(|i| lib.target(i).to_lowercase()).collect();
+                for (g, _) in novos.iter().filter(|(g, _)| !ja.contains(&g.target.to_lowercase())) { por_instalado(&mut lib, g); }
+                sources.send(sources::Command::Covers(novos.iter().map(|(g, _)| g.cover_url.clone()).collect()));
+                jogos_daqui.extend(novos);
+                game_roots.extend(jogos_daqui.iter().map(|(g, _)| g.install_dir.clone()).filter(|d| d.components().count() > 2 && !game_roots.contains(d)).collect::<Vec<_>>());
+                order = lib.sorted_by_title();
+                visible = filtrar(&lib, &order, &ui);
+                reencontrar_foco(&mut ui, &lib, &visible, marcas);
+                console_layout::refresh_home(&mut ui, &lib, &order);
+                covers_dirty = true;
+                dirty = true;
+            }
         }
         if let Some(r) = steam.poll(&mut steam_versao) {
             dirty = true;

@@ -7,7 +7,9 @@
 //!
 //! Então são duas metades, lidas em threads desde o primeiro instante do programa:
 //! * AS DAQUI (a pasta de downloads, os clássicos, as outras lojas) são poucas e rápidas: a
-//!   abertura espera por elas, que terminam muito antes da placa de vídeo.
+//!   abertura espera por elas, que terminam muito antes da placa de vídeo. Mas uma pasta de jogos ou de
+//!   ROMs também pode estar em outro PC, e com ele desligado eram 21 s em toda abertura: passado um
+//!   segundo valem as da última vez, e o que faltar entra quando a leitura terminar.
 //! * A STEAM vem da lista guardada na última vez, que é a mesma em quase toda abertura. A de
 //!   verdade chega depois, pelo laço, e só mexe na grade se algo mudou.
 //!
@@ -31,11 +33,11 @@ pub struct Steam {
     pub raizes: Vec<PathBuf>,
 }
 
-/// Quanto a primeira abertura espera pelos jogos da Steam.
+/// Quanto a abertura espera por uma leitura que não tem o que pôr no lugar, ou que devia ser rápida.
 const PRIMEIRA_VEZ: std::time::Duration = std::time::Duration::from_secs(1);
 
 pub struct Varredura {
-    daqui: std::thread::JoinHandle<Vec<Datado>>,
+    daqui: mpsc::Receiver<Vec<Datado>>,
     steam: mpsc::Receiver<Steam>,
     raiz: PathBuf,
 }
@@ -46,7 +48,30 @@ pub struct Pendente {
     pub usada: Steam,
 }
 
+/// O que a abertura sabe dos jogos, e o que ainda vem.
+pub struct Abertura {
+    pub steam: Steam,
+    pub daqui: Vec<Datado>,
+    pub steam_pendente: Option<Pendente>,
+    /// Os daqui que não chegaram a tempo (ver `faltam`).
+    pub daqui_pendente: Option<mpsc::Receiver<Vec<Datado>>>,
+}
+
+/// Uma pergunta ao disco com hora para acabar. `None`: não respondeu a tempo, e a thread fica com ela.
+pub struct Pergunta<T>(mpsc::Receiver<T>, std::time::Instant);
+impl<T: Send + 'static> Pergunta<T> {
+    pub fn nova(f: impl FnOnce() -> T + Send + 'static) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let _ = std::thread::Builder::new().name("matrix-pergunta".into()).spawn(move || { let _ = tx.send(f()); });
+        Self(rx, std::time::Instant::now() + PRIMEIRA_VEZ)
+    }
+    pub fn resposta(self) -> Option<T> {
+        self.0.recv_timeout(self.1.saturating_duration_since(std::time::Instant::now())).ok()
+    }
+}
+
 fn arquivo(raiz: &Path) -> PathBuf { raiz.join("instalados-steam.json") }
+fn arquivo_daqui(raiz: &Path) -> PathBuf { raiz.join("instalados-daqui.json") }
 
 /// Começa a ler. `raiz` é a pasta de dados do programa.
 pub fn comecar(raiz: PathBuf) -> Varredura {
@@ -60,31 +85,47 @@ pub fn comecar(raiz: PathBuf) -> Varredura {
         if guardada(&guardar).as_ref() != Some(&s) { gravar(&guardar, &s); }
     });
     let r = raiz.clone();
-    let daqui = std::thread::spawn(move || {
+    let (tx, daqui) = mpsc::channel();
+    let _ = std::thread::Builder::new().name("matrix-daqui-instalados".into()).spawn(move || {
         let pastas = crate::download::Prefs::ler(&r).pastas_de_jogos(&r);
-        datar(installed::daqui(&pastas))
+        let v = datar(installed::daqui(&pastas));
+        let _ = tx.send(v.clone());
+        crate::wake::notify();
+        if guardados_daqui(&r).as_ref() != Some(&v) { gravar_daqui(&r, &v); }
     });
     Varredura { daqui, steam, raiz }
 }
 
 impl Varredura {
     /// A lista da abertura. `esperar`: só a de verdade serve (capturas e testes).
-    pub fn para_a_abertura(self, esperar: bool) -> (Steam, Vec<Datado>, Option<Pendente>) {
-        let daqui = self.daqui.join().unwrap_or_default();
-        if let Ok(s) = self.steam.try_recv() { return (s, daqui, None); }
-        if !esperar {
-            if let Some(usada) = guardada(&self.raiz) {
-                return (usada.clone(), daqui, Some(Pendente { steam: self.steam, usada }));
+    pub fn para_a_abertura(self, esperar: bool) -> Abertura {
+        let Self { daqui, steam, raiz } = self;
+        let (daqui, daqui_pendente) = if esperar { (daqui.recv().unwrap_or_default(), None) } else {
+            match daqui.recv_timeout(PRIMEIRA_VEZ) {
+                Ok(v) => (v, None),
+                Err(mpsc::RecvTimeoutError::Timeout) => (guardados_daqui(&raiz).unwrap_or_default(), Some(daqui)),
+                Err(mpsc::RecvTimeoutError::Disconnected) => Default::default(),
             }
-            match self.steam.recv_timeout(PRIMEIRA_VEZ) {
-                Ok(s) => return (s, daqui, None),
-                Err(mpsc::RecvTimeoutError::Timeout) => return (Steam::default(), daqui, Some(Pendente { steam: self.steam, usada: Steam::default() })),
+        };
+        let (steam, steam_pendente) = Self::da_steam(steam, &raiz, esperar);
+        Abertura { steam, daqui, steam_pendente, daqui_pendente }
+    }
+
+    fn da_steam(steam: mpsc::Receiver<Steam>, raiz: &Path, esperar: bool) -> (Steam, Option<Pendente>) {
+        if let Ok(s) = steam.try_recv() { return (s, None); }
+        if !esperar {
+            if let Some(usada) = guardada(raiz) {
+                return (usada.clone(), Some(Pendente { steam, usada }));
+            }
+            match steam.recv_timeout(PRIMEIRA_VEZ) {
+                Ok(s) => return (s, None),
+                Err(mpsc::RecvTimeoutError::Timeout) => return (Steam::default(), Some(Pendente { steam, usada: Steam::default() })),
                 // Sem a thread: lida aqui mesmo, abaixo.
                 Err(mpsc::RecvTimeoutError::Disconnected) => {}
             }
         }
         // Sem a thread (o Windows não deu uma), a leitura acontece aqui mesmo.
-        (self.steam.recv().unwrap_or_else(|_| ler_steam()), daqui, None)
+        (steam.recv().unwrap_or_else(|_| ler_steam()), None)
     }
 }
 
@@ -142,7 +183,38 @@ fn gravar(raiz: &Path, s: &Steam) {
     if std::fs::write(&temporario, texto).is_ok() { let _ = std::fs::rename(&temporario, arquivo(raiz)); }
 }
 
+/// Os daqui, como a última leitura os viu.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct GuardadosDaqui { versao: u32, jogos: Vec<LinhaDaqui> }
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LinhaDaqui { appid: u32, nome: String, alvo: String, capa: String, loja: u8, pasta: PathBuf, baixado_como: String, criada: u64 }
+
+const LOJAS: [installed::Store; 3] = [installed::Store::Steam, installed::Store::Vitrine, installed::Store::Classics];
+
+fn guardados_daqui(raiz: &Path) -> Option<Vec<Datado>> {
+    let g: GuardadosDaqui = serde_json::from_slice(&crate::update_store::read_bounded(&arquivo_daqui(raiz), 32 * 1024 * 1024).ok()?).ok()?;
+    if g.versao != VERSAO { return None; }
+    g.jogos.into_iter().map(|l| Some((Game { app_id: l.appid, name: l.nome, target: l.alvo, cover_url: l.capa, store: *LOJAS.get(l.loja as usize)?, install_dir: l.pasta, baixado_como: l.baixado_como }, l.criada))).collect()
+}
+
+fn gravar_daqui(raiz: &Path, v: &[Datado]) {
+    // Sem `..`: um campo novo no jogo não compila enquanto não for guardado aqui.
+    let jogos = v.iter().cloned().map(|(Game { app_id, name, target, cover_url, store, install_dir, baixado_como }, criada)| LinhaDaqui {
+        appid: app_id, nome: name, alvo: target, capa: cover_url, loja: LOJAS.iter().position(|l| *l == store).unwrap_or(0) as u8, pasta: install_dir, baixado_como, criada,
+    }).collect();
+    let Ok(texto) = serde_json::to_vec(&GuardadosDaqui { versao: VERSAO, jogos }) else { return };
+    let temporario = arquivo_daqui(raiz).with_extension("parcial");
+    if std::fs::write(&temporario, texto).is_ok() { let _ = std::fs::rename(&temporario, arquivo_daqui(raiz)); }
+}
+
 /* ---------------- Na biblioteca ---------------- */
+
+/// Os que a leitura atrasada trouxe e a abertura não mostrou. Os que ela não achou ficam na tela: o PC
+/// deles está desligado, e não é a pessoa que os apagou.
+pub fn faltam(mostrados: &[Datado], chegaram: Vec<Datado>) -> Vec<Datado> {
+    let ha: std::collections::HashSet<String> = mostrados.iter().map(|(g, _)| g.target.to_lowercase()).collect();
+    chegaram.into_iter().filter(|(g, _)| !ha.contains(&g.target.to_lowercase())).collect()
+}
 
 /// Os últimos instalados, do mais novo ao mais velho, para a fila do tema Xbox. A pasta de um
 /// clássico é a do emulador inteiro, e a data dela não diz nada.
@@ -222,7 +294,39 @@ mod tests {
 
     fn varredura(raiz: &Path, daqui: Vec<Datado>) -> (mpsc::Sender<Steam>, Varredura) {
         let (tx, rx) = mpsc::channel();
-        (tx, Varredura { daqui: std::thread::spawn(move || daqui), steam: rx, raiz: raiz.into() })
+        let (td, rd) = mpsc::channel();
+        td.send(daqui).unwrap();
+        (tx, Varredura { daqui: rd, steam: rx, raiz: raiz.into() })
+    }
+
+    #[test]
+    fn a_pasta_que_nao_responde_nao_segura_a_abertura() {
+        let dir = std::env::temp_dir().join(format!("matrix-daqui-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let baixado = |n: u32, loja| (Game { app_id: 0, name: format!("Baixado {n}"), target: format!(r"\\192.0.2.1\jogos\{n}.exe"), cover_url: "capa".into(), store: loja, install_dir: r"\\192.0.2.1\jogos".into(), baixado_como: "Outro nome".into() }, n as u64);
+        let antes = vec![baixado(1, installed::Store::Vitrine), baixado(2, installed::Store::Classics)];
+        gravar_daqui(&dir, &antes);
+        gravar(&dir, &steam(&[10]));
+        assert_eq!(guardados_daqui(&dir).as_ref(), Some(&antes), "volta igual, com a loja e o nome");
+        let ((_ts, steam_rx), (td, rd)) = (mpsc::channel(), mpsc::channel());
+        let t = std::time::Instant::now();
+        let a = Varredura { daqui: rd, steam: steam_rx, raiz: dir.clone() }.para_a_abertura(false);
+        assert!(t.elapsed() < PRIMEIRA_VEZ * 3, "esperou a rede: {:?}", t.elapsed());
+        assert_eq!((&a.daqui, &a.steam), (&antes, &steam(&[10])), "os da última vez");
+        // A leitura termina: só entra o que faltava, e o do PC desligado continua.
+        td.send(vec![baixado(2, installed::Store::Classics), baixado(3, installed::Store::Vitrine)]).unwrap();
+        let chegou = a.daqui_pendente.unwrap().try_recv().unwrap();
+        assert_eq!(faltam(&a.daqui, chegou), [baixado(3, installed::Store::Vitrine)]);
+        // Estragada ou de outra versão não conta.
+        std::fs::write(arquivo_daqui(&dir), b"{\"versao\":1,\"jog").unwrap();
+        assert_eq!(guardados_daqui(&dir), None);
+        std::fs::write(arquivo_daqui(&dir), b"{\"versao\":99,\"jogos\":[]}").unwrap();
+        assert_eq!(guardados_daqui(&dir), None);
+        assert_eq!(Pergunta::nova(|| 7).resposta(), Some(7));
+        let t = std::time::Instant::now();
+        assert_eq!(Pergunta::nova(|| std::thread::sleep(PRIMEIRA_VEZ * 5)).resposta(), None);
+        assert!(t.elapsed() < PRIMEIRA_VEZ * 3);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -232,13 +336,13 @@ mod tests {
         // Sem lista guardada: espera a de verdade.
         let (tx, v) = varredura(&dir, vec![jogo(1, 1)]);
         let envia = std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(50)); tx.send(steam(&[10])).unwrap(); });
-        let (s, daqui, pendente) = v.para_a_abertura(false);
+        let Abertura { steam: s, daqui, steam_pendente: pendente, .. } = v.para_a_abertura(false);
         envia.join().unwrap();
         assert_eq!((s, daqui.len(), pendente.is_none()), (steam(&[10]), 1, true));
         // Sem lista e com uma biblioteca que não responde: abre sem os da Steam, e eles entram depois.
         let (tx, v) = varredura(&dir, vec![jogo(1, 1)]);
         let t = std::time::Instant::now();
-        let (s, daqui, pendente) = v.para_a_abertura(false);
+        let Abertura { steam: s, daqui, steam_pendente: pendente, .. } = v.para_a_abertura(false);
         assert!(t.elapsed() < PRIMEIRA_VEZ * 3, "esperou a rede: {:?}", t.elapsed());
         assert_eq!((s, daqui.len()), (Steam::default(), 1));
         let pendente = pendente.unwrap();
@@ -249,13 +353,13 @@ mod tests {
         // As capturas e os testes esperam a de verdade, demore o que for.
         let (tx, v) = varredura(&dir, vec![]);
         let envia = std::thread::spawn(move || { std::thread::sleep(PRIMEIRA_VEZ + std::time::Duration::from_millis(200)); tx.send(steam(&[10])).unwrap(); });
-        let (s, _, pendente) = v.para_a_abertura(true);
+        let Abertura { steam: s, steam_pendente: pendente, .. } = v.para_a_abertura(true);
         envia.join().unwrap();
         assert_eq!((s, pendente.is_none()), (steam(&[10]), true));
         // Com lista guardada e a Steam que não responde: a guardada, na hora.
         gravar(&dir, &steam(&[10, 20]));
         let (tx, v) = varredura(&dir, vec![]);
-        let (s, _, pendente) = v.para_a_abertura(false);
+        let Abertura { steam: s, steam_pendente: pendente, .. } = v.para_a_abertura(false);
         let pendente = pendente.unwrap();
         assert_eq!(s, steam(&[10, 20]));
         assert!(pendente.chegou().is_none());
@@ -263,13 +367,13 @@ mod tests {
         assert_eq!(pendente.chegou(), Some(Some(steam(&[10]))));
         // Chegou igual: nada a mudar.
         let (tx, v) = varredura(&dir, vec![]);
-        let pendente = v.para_a_abertura(false).2.unwrap();
+        let pendente = v.para_a_abertura(false).steam_pendente.unwrap();
         tx.send(steam(&[10, 20])).unwrap();
         assert_eq!(pendente.chegou(), Some(None));
         // Já chegou antes de a tela precisar: vale a de verdade.
         let (tx, v) = varredura(&dir, vec![]);
         tx.send(steam(&[30])).unwrap();
-        let (s, _, pendente) = v.para_a_abertura(false);
+        let Abertura { steam: s, steam_pendente: pendente, .. } = v.para_a_abertura(false);
         assert!(s == steam(&[30]) && pendente.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
