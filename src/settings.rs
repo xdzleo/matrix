@@ -150,6 +150,32 @@ impl Escolhas {
     }
 }
 
+/// "REDEFINIR CONFIGURAÇÕES": as escolhas com que o Matrix é usado e testado no dia a dia. Não são as de fábrica: quem
+/// instala pela primeira vez continua com os atalhos e a área de trabalho do Windows até pedir os do Matrix.
+///
+/// FICA COMO ESTÁ o que é deste PC ou desta pessoa: a tela do console, a tela de cada aparelho e a ordem das listas.
+/// Contas, fontes, pasta de downloads, saves, bloqueio, energia e segurança nem moram aqui.
+///
+/// Campo por campo, sem `..`: uma opção nova não compila até alguém decidir o valor dela.
+pub fn recomendadas(atual: &Settings) -> Settings {
+    Settings {
+        monitor: atual.monitor.clone(),
+        aparelhos: atual.aparelhos.clone(),
+        ordem_catalogo: atual.ordem_catalogo.clone(),
+        ordem_biblioteca: atual.ordem_biblioteca.clone(),
+        sound: true, bridge_auto: true, pular_launcher: true, quick_resume: true, modo_jogo: false,
+        cartuchos_steam: true, login_na_tela: true, avisos_firewall: false,
+        controller_icons: crate::controller_glyphs::Preference::Xbox,
+        games_follow: true, animations_always: true, notificacao: "xbox360".into(), easyfps: false,
+        fullscreen_always: true, esconder_barra: true, barras_todas: true, controle_total: true, arranjos: true, nascer_aqui: true,
+        arquivos_win_e: true, painel_win_a: true, area_de_trabalho: true, recorte: true, alt_tab: true, copiados: true, executar: true,
+        win_setas: true, atalhos_sempre: true, sem_exclusiva: true, b_area: true, icones_relogio: true, avisos_de_fora: true,
+        achar_arquivos: true, zona_morta: 0, teclado_opacidade: OPACIDADE_DE_FABRICA, games_background: true,
+        steam_overlay_off: true, steam_bridge: true, abertura: true, celular: true,
+        tema: "tungsten".into(), ps5_video: "micro".into(), ps5_video_som: false, ps5_barra: String::new(), ps5_revelar: false,
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         // O som vem ligado porque é o que um console faz. Quem não quiser
@@ -178,7 +204,7 @@ pub fn load() -> Settings {
     parse(&text)
 }
 
-fn parse(text: &str) -> Settings {
+pub(crate) fn parse(text: &str) -> Settings {
     let mut out = Settings::default();
     for line in text.lines() {
         let line = line.trim();
@@ -259,7 +285,7 @@ pub fn save(settings: &Settings) {
     let _ = crate::update_store::atomic(&final_path, serialize(settings).as_bytes());
 }
 
-fn serialize(settings: &Settings) -> String {
+pub(crate) fn serialize(settings: &Settings) -> String {
     serialize_base(settings) + &format!("jogo_sem_foco={}\noverlay_steam={}\nconquistas_steam={}\nabertura={}\ncelular={}\ncatalogo={}\nbiblioteca={}\ntema={}\nps5_video={}\nps5_video_som={}\nps5_barra={}\nps5_revelar={}\nbarra_tarefas={}\nbarras_todas={}\ncontrole_total={}\narranjos={}\nnascer_aqui={}\nachar_arquivos={}\narquivos_win_e={}\npainel_win_a={}\narea_de_trabalho={}\nrecorte={}\nalt_tab={}\ncopiados={}\nexecutar={}\nwin_setas={}\natalhos_sempre={}\nsem_exclusiva={}\nb_area={}\nicones_relogio={}\navisos_de_fora={}\nmouse_zona_morta={}\nteclado_opacidade={}\npular_launcher={}\nquick_resume={}\navisos_firewall={}\ncartuchos_steam={}\nlogin_na_tela={}\nmodo_jogo={}\n", u8::from(settings.games_background), u8::from(!settings.steam_overlay_off), u8::from(settings.steam_bridge), u8::from(settings.abertura), u8::from(settings.celular), settings.ordem_catalogo, settings.ordem_biblioteca, settings.tema, settings.ps5_video, u8::from(settings.ps5_video_som), settings.ps5_barra, u8::from(settings.ps5_revelar), u8::from(settings.esconder_barra), u8::from(settings.barras_todas), u8::from(settings.controle_total), u8::from(settings.arranjos), u8::from(settings.nascer_aqui), u8::from(settings.achar_arquivos), u8::from(settings.arquivos_win_e), u8::from(settings.painel_win_a), u8::from(settings.area_de_trabalho), u8::from(settings.recorte), u8::from(settings.alt_tab), u8::from(settings.copiados), u8::from(settings.executar), u8::from(settings.win_setas), u8::from(settings.atalhos_sempre), u8::from(settings.sem_exclusiva), u8::from(settings.b_area), u8::from(settings.icones_relogio), u8::from(settings.avisos_de_fora), settings.zona_morta, settings.teclado_opacidade, u8::from(settings.pular_launcher), u8::from(settings.quick_resume), u8::from(settings.avisos_firewall), u8::from(settings.cartuchos_steam), u8::from(settings.login_na_tela), u8::from(settings.modo_jogo)) + &settings.aparelhos.linhas()
 }
 
@@ -320,6 +346,17 @@ mod tests {
         assert_eq!((parse("som=1\n").zona_morta, parse("mouse_zona_morta=x\n").zona_morta, parse("mouse_zona_morta=99\n").zona_morta), (0, 0, 30));
         assert_eq!(parse("som=1\n").controller_icons,crate::controller_glyphs::Preference::Auto);
         assert_eq!(parse("icones_controle=corrompido\n").controller_icons,crate::controller_glyphs::Preference::Auto);
+    }
+
+    #[test]
+    fn redefinir_troca_as_escolhas_e_guarda_o_que_e_deste_pc() {
+        let mut meu = Settings { monitor: "tv".into(), ordem_catalogo: "metacritic".into(), ordem_biblioteca: "recentes".into(), sound: false, tema: "ps5ish".into(), zona_morta: 20, ps5_barra: "som".into(), ..Default::default() };
+        meu.aparelhos.0.insert("gi:ab".into(), "tv".into());
+        let nova = recomendadas(&meu);
+        assert_eq!((&nova.monitor, &nova.aparelhos, &nova.ordem_catalogo, &nova.ordem_biblioteca), (&meu.monitor, &meu.aparelhos, &meu.ordem_catalogo, &meu.ordem_biblioteca));
+        assert!(nova.sound && nova.alt_tab && nova.area_de_trabalho && nova.tema == "tungsten" && nova.zona_morta == 0 && nova.ps5_barra.is_empty());
+        assert_eq!(recomendadas(&nova), nova, "duas vezes dá no mesmo");
+        assert_eq!(parse(&serialize(&nova)), nova, "e o arquivo guarda todas");
     }
 
     #[test]

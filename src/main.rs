@@ -691,8 +691,9 @@ fn mostrar_celular(ui: &mut layout::UiState, c: Option<&celular::Servidor>, liga
 }
 
 /// Grava as preferências com o estado atual da interface.
-fn save_prefs(ui: &layout::UiState) {
-    settings::save(&settings::Settings {
+fn save_prefs(ui: &layout::UiState) { settings::save(&prefs_de(ui)); }
+fn prefs_de(ui: &layout::UiState) -> settings::Settings {
+    settings::Settings {
         sound: ui.sound_on,
         controller_icons: ui.controller_icons,
         bridge_auto: ui.bridge_auto,
@@ -742,7 +743,71 @@ fn save_prefs(ui: &layout::UiState) {
         ordem_catalogo: ui.ordem_catalogo.chave().into(),
         ordem_biblioteca: xboxish::ordem_da_biblioteca(ui).chave().into(),
         tema: ui.tema.chave().into(),
-    });
+    }
+}
+/// O caminho de volta: as preferências na interface, sem mexer em mais nada. Ver `valer`.
+fn prefs_na_ui(ui: &mut layout::UiState, p: &settings::Settings) {
+    ui.sound_on = p.sound;
+    ui.controller_icons = p.controller_icons;
+    ui.bridge_auto = p.bridge_auto;
+    ui.pular_launcher = p.pular_launcher;
+    ui.quick_resume = p.quick_resume;
+    ui.modo_jogo = p.modo_jogo;
+    ui.cartuchos_steam = p.cartuchos_steam;
+    ui.login_na_tela = p.login_na_tela;
+    ui.avisos_firewall = p.avisos_firewall;
+    ui.monitor_id = p.monitor.clone();
+    ui.games_follow = p.games_follow;
+    ui.fullscreen_always = p.fullscreen_always;
+    ui.esconder_barra = p.esconder_barra;
+    ui.barras_todas = p.barras_todas;
+    ui.controle_total = p.controle_total;
+    ui.arranjos = p.arranjos;
+    ui.nascer_aqui = p.nascer_aqui;
+    ui.arquivos_win_e = p.arquivos_win_e;
+    ui.painel_win_a = p.painel_win_a;
+    ui.area_de_trabalho = p.area_de_trabalho;
+    ui.recorte = p.recorte;
+    ui.alt_tab = p.alt_tab;
+    ui.copiados = p.copiados;
+    ui.executar = p.executar;
+    ui.win_setas = p.win_setas;
+    ui.atalhos_sempre = p.atalhos_sempre;
+    ui.sem_exclusiva = p.sem_exclusiva;
+    ui.b_area = p.b_area;
+    ui.icones_relogio = p.icones_relogio;
+    ui.avisos_de_fora = p.avisos_de_fora;
+    ui.achar_arquivos = p.achar_arquivos;
+    ui.zona_morta = p.zona_morta;
+    ui.teclado_opacidade = p.teclado_opacidade;
+    ui.ps5_video = temas::VideoFundo::de_chave(&p.ps5_video);
+    ui.ps5_video_som = p.ps5_video_som;
+    ui.ps5_barra = ps5_guia::Barra::ler(&p.ps5_barra);
+    ui.ps5_revelar = p.ps5_revelar;
+    ui.games_background = p.games_background;
+    ui.steam_overlay_off = p.steam_overlay_off;
+    ui.steam_bridge = p.steam_bridge;
+    ui.aparelho_escolhas = p.aparelhos.clone();
+    ui.animations_always = p.animations_always;
+    ui.abertura = p.abertura;
+    ui.celular_ligado = p.celular;
+    ui.easyfps_on = p.easyfps;
+    ui.notificacao = toast_estilos::Estilo::de_chave(&p.notificacao);
+    ui.ordem_catalogo = listas::Ordem::de_chave(&p.ordem_catalogo);
+    xboxish::usar_ordem(ui, xboxish::OrdemDaBiblioteca::de_chave(&p.ordem_biblioteca));
+    ui.tema = temas::Tema::de_chave(&p.tema);
+}
+/// O que cada escolha liga fora da interface: vale na hora, e não mexe em arquivo nem no Windows.
+fn valer(ui: &layout::UiState) {
+    use std::sync::atomic::Ordering::Relaxed;
+    tela_cheia::sem_exclusiva(ui.sem_exclusiva);
+    teclado_flutuante::OPACIDADE.store(ui.teclado_opacidade, Relaxed);
+    mouse_controle::ZONA_MORTA.store(ui.zona_morta, Relaxed);
+    encaixe::AGRESSIVO.store(ui.controle_total, Relaxed);
+    sem_launcher::escolher(ui.pular_launcher);
+    retomar::ligar(ui.quick_resume);
+    steam_overlay::escolher(ui.steam_overlay_off);
+    ponte_steam::escolher(ui.steam_bridge);
 }
 /// "Já na tela ao ligar o PC": liga e desliga. Ligar liga também o "Iniciar com o Windows", sem o
 /// qual não vale nada.
@@ -4104,60 +4169,15 @@ unsafe fn run() -> windows::core::Result<()> {
      *
      * A PREFERÊNCIA É LIDA ANTES DE O SOM SUBIR, para quem desligou não ouvir
      * um clique antes de a escolha ser aplicada. */
-    ui.controller_icons = preferences.controller_icons;
-    ui.bridge_auto = preferences.bridge_auto;
+    prefs_na_ui(&mut ui, &preferences);
     ui.monitors = screens.clone();
     ui.monitor_choices = monitor_activation::available(&ui.monitors);
-    ui.monitor_id = preferences.monitor.clone();
-    ui.games_follow = preferences.games_follow;
-    ui.fullscreen_always = preferences.fullscreen_always;
-    ui.esconder_barra = preferences.esconder_barra;
-    ui.barras_todas = preferences.barras_todas;
-    ui.controle_total = preferences.controle_total;
-    ui.arranjos = preferences.arranjos;
-    ui.nascer_aqui = preferences.nascer_aqui;
-    ui.arquivos_win_e = preferences.arquivos_win_e;
-    ui.painel_win_a = preferences.painel_win_a;
-    ui.area_de_trabalho = preferences.area_de_trabalho;
-    ui.recorte = preferences.recorte;
-    ui.alt_tab = preferences.alt_tab;
-    ui.copiados = preferences.copiados;
-    ui.executar = preferences.executar;
-    ui.win_setas = preferences.win_setas;
-    ui.atalhos_sempre = preferences.atalhos_sempre;
-    ui.sem_exclusiva = preferences.sem_exclusiva;
-    ui.b_area = preferences.b_area;
-    tela_cheia::sem_exclusiva(ui.sem_exclusiva);
-    ui.icones_relogio = preferences.icones_relogio;
-    ui.avisos_de_fora = preferences.avisos_de_fora;
-    ui.achar_arquivos = preferences.achar_arquivos;
-    ui.zona_morta = preferences.zona_morta;
-    ui.teclado_opacidade = preferences.teclado_opacidade;
-    teclado_flutuante::OPACIDADE.store(ui.teclado_opacidade, std::sync::atomic::Ordering::Relaxed);
-    mouse_controle::ZONA_MORTA.store(ui.zona_morta, std::sync::atomic::Ordering::Relaxed);
-    encaixe::AGRESSIVO.store(ui.controle_total, std::sync::atomic::Ordering::Relaxed);
-    ui.ps5_video = temas::VideoFundo::de_chave(&preferences.ps5_video);
-    ui.ps5_video_som = preferences.ps5_video_som;
-    ui.ps5_barra = ps5_guia::Barra::ler(&preferences.ps5_barra);
-    ui.ps5_revelar = preferences.ps5_revelar;
-    ui.games_background = preferences.games_background;
-    ui.steam_overlay_off = preferences.steam_overlay_off;
-    ui.pular_launcher = preferences.pular_launcher;
-    sem_launcher::escolher(ui.pular_launcher);
-    ui.quick_resume = preferences.quick_resume;
-    ui.login_na_tela = preferences.login_na_tela;
     /* SEM A ESCOLHA NO ARQUIVO, VALE O QUE ESTÁ NA STEAM: uma versão mais antiga do Matrix apaga
      * do arquivo a opção que não conhece, e lê-la como "desligada" tiraria os jogos de lá. */
     ui.cartuchos_steam = preferences.cartuchos_steam || !settings::gravada("cartuchos_steam") && cartuchos::ha_jogos_na_steam(&raiz_vitrine);
-    ui.avisos_firewall = preferences.avisos_firewall;
-    ui.modo_jogo = preferences.modo_jogo;
-    retomar::ligar(ui.quick_resume);
+    valer(&ui);
     // O primeiro a saber que o PC vai desligar: ver `WM_QUERYENDSESSION`.
     let _ = windows::Win32::System::Threading::SetProcessShutdownParameters(0x3FF, 0);
-    steam_overlay::escolher(ui.steam_overlay_off);
-    ui.steam_bridge = preferences.steam_bridge;
-    ponte_steam::escolher(ui.steam_bridge);
-    ui.aparelho_escolhas = preferences.aparelhos.clone();
     /* Quais controles existem o Windows leva um segundo para dizer: a lista chega pelo laço.
      * O controle que a pessoa mandou para outra tela já fica de fora desde agora. */
     input::bloquear_controles(&ui.aparelho_escolhas.controles_fora_guardados(&ui.monitors, &ui.monitor_id));
@@ -11180,6 +11200,79 @@ unsafe fn run() -> windows::core::Result<()> {
                     (layout::SettingsSection::Sistema, 5) => {
                         ui.achar_arquivos = !ui.achar_arquivos;
                         save_prefs(&ui);
+                    }
+                    /* REDEFINIR: o primeiro A arma, o segundo troca. Vale na hora, e o que mexe fora do Matrix
+                     * (Steam, tela principal, início com o Windows) só é tocado se a escolha mudou. */
+                    (layout::SettingsSection::Sistema, settings_screen::SISTEMA_REDEFINIR) if ui.seguranca_armada != Some(settings_screen::SISTEMA_REDEFINIR) => {
+                        ui.seguranca_armada = Some(settings_screen::SISTEMA_REDEFINIR);
+                    }
+                    (layout::SettingsSection::Sistema, settings_screen::SISTEMA_REDEFINIR) => {
+                        ui.seguranca_armada = None;
+                        let antes = prefs_de(&ui);
+                        let nova = settings::recomendadas(&antes);
+                        prefs_na_ui(&mut ui, &nova);
+                        // Sem saída de áudio não há o que ligar, e a escolha gravada é a de verdade.
+                        match sound.as_mut() { Some(e) => e.set_enabled(nova.sound), None => ui.sound_on = false }
+                        if easy.enabled != nova.easyfps {
+                            easy.toggle();
+                            easy_hud = None;
+                            ui.easyfps = Default::default();
+                        }
+                        (ui.easyfps_on, ui.easyfps_status) = (easy.enabled, easy.status_label());
+                        // Gravado antes: o serviço do celular lê a escolha ao abrir.
+                        if !console_test { save_prefs(&ui); }
+                        valer(&ui);
+                        tela_cheia::ligar(ui.fullscreen_always);
+                        let reduzir = !ui.animations_always && motion::system_prefers_reduced();
+                        if reduzir != ui.motion.reduced {
+                            ui.motion = motion::Motion::default();
+                            ui.motion.reduced = reduzir;
+                        }
+                        if antes.tema != nova.tema {
+                            temas::usar(ui.tema);
+                            ui.console.pick = 0;
+                            ui.ps5 = Default::default();
+                            ui.xbox = Default::default();
+                            ui.x360 = Default::default();
+                            ui.blades = Default::default();
+                            (ui.console.row, ui.console.selected) = (0, 0);
+                            console_layout::refresh_home(&mut ui, &lib, &order);
+                            let ocupado = ui.pacote.ocupado;
+                            ui.pacote = pacote_tema::Resumo { ocupado, ..pacote_tema::resumo(ui.tema) };
+                            if let Some(engine) = sound.as_mut() { engine.usar_proprios(pacote_tema::sons(ui.tema)); }
+                        }
+                        ui.ps5_video_parado = false;
+                        ui.download_juntos = queue::PADRAO_SIMULTANEOS;
+                        ui.catalogue_status = "Configurações redefinidas.".into();
+                        if !console_test {
+                            downloads.send(download::Command::Juntos(ui.download_juntos));
+                            if antes.bridge_auto != nova.bridge_auto { bridge.send(ui_bridge::Command::Auto(ui.bridge_auto)); }
+                            if antes.steam_overlay_off != nova.steam_overlay_off && ui.running_name.is_empty() {
+                                let desligar = ui.steam_overlay_off;
+                                std::thread::spawn(move || if let Err(e) = steam_overlay::aplicar(desligar, true) { eprintln!("overlay da steam: {e}"); });
+                            }
+                            if antes.cartuchos_steam != nova.cartuchos_steam {
+                                cartuchos_enviados = None;
+                                if let Some(srv) = &cartuchos_srv { srv.ligar(ui.cartuchos_steam); }
+                                cartuchos_at = std::time::Instant::now() - std::time::Duration::from_secs(31);
+                                frases_dos_cartuchos(&mut ui, false);
+                            }
+                            if antes.games_follow != nova.games_follow {
+                                tela_dos_jogos(&ui);
+                                if let Some(screen) = monitors::chosen(&ui.monitors, &ui.monitor_id) { apply_primary(&screen.id, &mut ui); }
+                            }
+                            if antes.celular != nova.celular {
+                                celular = celular::Servidor::start(true);
+                                mostrar_celular(&mut ui, celular.as_ref(), true);
+                            }
+                            if !ui.inicia_com_windows {
+                                match inicio::ligar(true) {
+                                    Ok(()) => ui.inicia_com_windows = inicio::ligado(),
+                                    Err(e) => ui.catalogue_status = format!("Redefinidas, menos o início com o Windows: {e}"),
+                                }
+                            }
+                        }
+                        dirty = true;
                     }
                     (layout::SettingsSection::Sistema, 1) => {
                         ui.screen=layout::Screen::SystemPanel;ui.system.busy=system_panel.send(system_panel::Command::Read(ui.system.page));
@@ -18242,5 +18335,36 @@ mod medida_da_abertura {
         vez("settings::load", settings::load);
         vez("sources::Catalogue::open", sources::Catalogue::open);
         println!("{} jogos, {} telas", jogos.len(), telas.len());
+    }
+}
+
+#[cfg(test)]
+mod prefs_ida_e_volta {
+    use super::*;
+
+    /// Uma opção que só grava, ou que só lê, se perde ao reabrir. Com todas ao contrário, a que faltar aparece.
+    #[test]
+    fn toda_preferencia_vai_a_interface_e_volta() {
+        let recomendada = settings::recomendadas(&settings::Settings::default());
+        let ao_contrario: String = settings::serialize(&recomendada).lines().map(|l| match l.split_once('=') {
+            Some((k, "1")) => format!("{k}=0\n"),
+            Some((k, "0")) => format!("{k}=1\n"),
+            _ => format!("{l}\n"),
+        }).collect();
+        let ao_contrario = settings::Settings { animations_always: false, teclado_opacidade: 60, tema: "xbox".into(), ps5_video: "trailer".into(), notificacao: "aurora".into(), monitor: "tv".into(), ..settings::parse(&ao_contrario) };
+        assert!(!ao_contrario.alt_tab && !ao_contrario.sound && ao_contrario.easyfps);
+        for p in [&recomendada, &ao_contrario] {
+            let mut ui = layout::UiState::default();
+            prefs_na_ui(&mut ui, p);
+            let volta = prefs_de(&ui);
+            // A ordem vazia volta com o nome da de fábrica.
+            assert_eq!(settings::Settings { ordem_catalogo: p.ordem_catalogo.clone(), ordem_biblioteca: p.ordem_biblioteca.clone(), ..volta }, *p);
+        }
+        let mut ui = layout::UiState::default();
+        prefs_na_ui(&mut ui, &ao_contrario);
+        let nova = settings::recomendadas(&prefs_de(&ui));
+        prefs_na_ui(&mut ui, &nova);
+        assert_eq!(prefs_de(&ui), nova, "redefinir troca todas de uma vez");
+        assert_eq!(ui.monitor_id, "tv", "e a tela do console fica");
     }
 }
