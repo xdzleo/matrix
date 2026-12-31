@@ -320,6 +320,7 @@ mod settings;
 mod glass;
 mod motion;
 mod midia;
+mod ajustes_matrix;
 mod settings_screen;
 mod seguranca;
 mod inicio;
@@ -7214,7 +7215,7 @@ unsafe fn run() -> windows::core::Result<()> {
             telas_pedidas=false;
             if ativas==ui.monitors && lista!=ui.monitor_choices { settings_screen::trocar_telas(&mut ui,lista); dirty=true; }
         }
-        if ui.screen!=layout::Screen::Settings || layout::SettingsSection::ALL.get(ui.settings_section)!=Some(&layout::SettingsSection::Tela) {
+        if ui.screen!=layout::Screen::Settings || !settings_screen::mostra(&ui,layout::SettingsSection::Tela) {
             telas_em=None;
         } else if telas_pedidas {
             // Um aparelho mudou durante a leitura: a próxima sai assim que esta chegar.
@@ -9370,6 +9371,8 @@ unsafe fn run() -> windows::core::Result<()> {
                     aparelhos_lista.pedir();
                     ui.voltar_console=Some((layout::Screen::Settings,ui.console.page,ui.console.selected));
                     ui.screen=layout::Screen::Settings;ui.focus=Focus::Grid;ui.settings_focus=settings_screen::Focus::Categories;
+                    // A primeira vez abre no alto da lista; depois, na página de antes.
+                    if ajustes_matrix::nossa(&ui)&&ui.ajustes_pagina.is_none(){ajustes_matrix::ir(&mut ui,0,0);}
                     // Pela seção, e não por número: o 5 fixo virou "Controle" quando Notificações entrou na lista.
                     if console_action==Action::Apps{ui.settings_section=layout::SettingsSection::ALL.iter().position(|s|*s==layout::SettingsSection::Aplicativos).unwrap_or(0);ui.settings_action=0;if ui.tema==temas::Tema::Xbox{ui.settings_focus=settings_screen::Focus::Actions;}}
                     sources.send(sources::Command::LoadCached);
@@ -11092,7 +11095,7 @@ unsafe fn run() -> windows::core::Result<()> {
             }
             if let Some(e) = protecoes.tomar() { ui.seguranca = e; dirty = true; }
             if let Some(p) = tranca.tomar() { settings_screen::trocar_tranca(&mut ui, p); dirty = true; }
-            let secao_antes = ui.settings_section;
+            let pagina_antes = settings_screen::pagina(&ui);
             let escolhida = settings_screen::navigate(&mut ui, pending.up, pending.down,
                 pending.left, pending.right, pending.accept, pending.favorite, pending.tab_prev, pending.tab_next);
             // Y na entrada das Configurações do tema Xbox: a busca.
@@ -11106,11 +11109,12 @@ unsafe fn run() -> windows::core::Result<()> {
                 ui.system.busy = system_panel.send(system_panel::Command::Read(p));
             }
             let secao = layout::SettingsSection::ALL[ui.settings_section];
+            let entrou = pagina_antes != settings_screen::pagina(&ui);
             // Entrar em Segurança lê de novo: o estado pode ter mudado por fora.
-            if secao == layout::SettingsSection::Seguranca && secao_antes != ui.settings_section { protecoes.atualizar(); }
-            if settings_screen::da_tranca(secao, &ui).is_some() && (secao_antes != ui.settings_section || !tranca_lida) { tranca_lida = true; tranca.atualizar(); }
+            if entrou && settings_screen::mostra(&ui, layout::SettingsSection::Seguranca) { protecoes.atualizar(); }
+            if (entrou || !tranca_lida) && [layout::SettingsSection::Bloqueio, layout::SettingsSection::Energia].iter().any(|s| settings_screen::mostra(&ui, *s)) { tranca_lida = true; tranca.atualizar(); }
             // O mesmo para a Steam e o plugin: a pessoa pode ter instalado algo agora há pouco.
-            if secao == layout::SettingsSection::Aplicativos && (secao_antes != ui.settings_section || !cartuchos_visto) {
+            if (entrou || !cartuchos_visto) && settings_screen::mostra(&ui, layout::SettingsSection::Aplicativos) {
                 cartuchos_visto = true;
                 if let Some(srv) = &cartuchos_srv { srv.detectar(); }
             }

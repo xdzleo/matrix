@@ -352,6 +352,7 @@ impl Clock {
 }
 
 const SECTIONS: usize = SettingsSection::ALL.len();
+const _: () = assert!(crate::ajustes_matrix::PAGINAS.len() <= SECTIONS);
 const PAGES: usize = crate::system_panel::Page::ALL.len();
 
 /// Todos os canais da interface, num lugar só.
@@ -553,18 +554,25 @@ fn passo(ui: &mut UiState, dt: f32) -> bool {
     /* Os alvos são lidos antes de qualquer empréstimo mutável do movimento. */
     let screen = ui.screen;
     let keyboard = ui.keyboard.as_ref().map(|k| (k.row as f32, k.col as f32));
-    let section = ui.settings_section.min(SECTIONS - 1);
-    let action = ui.settings_action as f32;
+    let mut section = ui.settings_section.min(SECTIONS - 1);
+    let mut action = ui.settings_action as f32;
     let column = if ui.settings_focus == crate::settings_screen::Focus::Actions {
         1.0
     } else {
         0.0
     };
-    let action_count = crate::settings_screen::action_count(SettingsSection::ALL[section], ui);
-    let action_scroll = crate::settings_screen::rolagem(SettingsSection::ALL[section], ui.settings_action, action_count) as f32;
+    let mut action_count = crate::settings_screen::action_count(SettingsSection::ALL[section], ui);
+    let mut action_scroll = crate::settings_screen::rolagem(SettingsSection::ALL[section], ui.settings_action, action_count) as f32;
     let mut switch_targets = [0.0f32; 4];
     for (i, slot) in switch_targets.iter_mut().enumerate().take(action_count) {
         *slot = crate::settings_screen::switch_state(ui, section, i);
+    }
+    let mut secoes = SECTIONS;
+    // No Matrix a página junta linhas de mais de uma seção: o movimento segue o que está desenhado.
+    if screen == Screen::Settings && crate::ajustes_matrix::nossa(ui) {
+        let a = crate::ajustes_matrix::alvos(ui);
+        (section, action, action_scroll, action_count, switch_targets) = (a.pagina, a.linha as f32, a.rolagem, a.total, a.chaves);
+        secoes = crate::ajustes_matrix::PAGINAS.len();
     }
     let page = crate::system_panel::Page::ALL
         .iter()
@@ -763,9 +771,9 @@ fn passo(ui: &mut UiState, dt: f32) -> bool {
                 m.section_from = m.seen_section;
                 m.section_dir = if section > m.seen_section { 1.0 } else { -1.0 };
                 // LB/RB dão a volta: do último para o primeiro ainda é "para baixo".
-                if m.seen_section == SECTIONS - 1 && section == 0 {
+                if m.seen_section == secoes - 1 && section == 0 {
                     m.section_dir = 1.0;
-                } else if m.seen_section == 0 && section == SECTIONS - 1 {
+                } else if m.seen_section == 0 && section == secoes - 1 {
                     m.section_dir = -1.0;
                 }
                 m.seen_section = section;
@@ -1180,8 +1188,9 @@ mod tests {
             screen: Screen::Settings,
             ..Default::default()
         };
+        crate::ajustes_matrix::ir(&mut ui, 0, 0);
         assert!(!step(&mut ui, MAX_DT), "a primeira tela não anima do nada");
-        ui.settings_section = 1;
+        crate::ajustes_matrix::ir(&mut ui, 1, 0);
         assert!(step(&mut ui, 10.0), "um toque pede quadro");
         // Acordar depois de 10 s conta como um quadro de 60 Hz. A mola parte do embalo que
         // tinha (zero): o primeiro quadro já anda, sem tranco. Mesmo contrato de
@@ -1202,12 +1211,12 @@ mod tests {
 
     #[test]
     fn diag_tempo_por_secao() {
-        for alvo in 0..SECTIONS {
+        for alvo in 0..crate::ajustes_matrix::PAGINAS.len() {
             let mut ui = UiState { screen: Screen::Settings, ..Default::default() };
             step(&mut ui, 0.0);
-            ui.settings_section = alvo;
+            crate::ajustes_matrix::ir(&mut ui, alvo, 0);
             let (frames, _) = settle(&mut ui, 60.0);
-            eprintln!("DIAG secao {alvo} {:?}: {} ms", SettingsSection::ALL[alvo], frames as f32 * 1000.0 / 60.0);
+            eprintln!("DIAG secao {alvo} {:?}: {} ms", crate::ajustes_matrix::PAGINAS[alvo].qual, frames as f32 * 1000.0 / 60.0);
         }
     }
     #[test]
@@ -1218,7 +1227,7 @@ mod tests {
                 ..Default::default()
             };
             step(&mut ui, 0.0);
-            ui.settings_section = 4;
+            crate::ajustes_matrix::ir(&mut ui, 4, 0);
             let (frames, _) = settle(&mut ui, hz);
             let ms = frames as f32 * 1000.0 / hz;
             // Quatro posições de distância até o encaixe EXATO (o pouso visual vem bem antes,
@@ -1234,10 +1243,10 @@ mod tests {
             ..Default::default()
         };
         step(&mut ui, 0.0);
-        ui.settings_section = 3;
+        crate::ajustes_matrix::ir(&mut ui, 3, 0);
         step(&mut ui, 1.0 / 144.0);
         let before = ui.motion.section.get(0.0);
-        ui.settings_section = 0;
+        crate::ajustes_matrix::ir(&mut ui, 0, 0);
         step(&mut ui, 1.0 / 144.0);
         let after = ui.motion.section.get(0.0);
         // A mola guarda o embalo: no quadro da troca ela não salta (nem para trás, nem
@@ -1264,7 +1273,7 @@ mod tests {
         ui.motion.reduced = true;
         step(&mut ui, 0.0);
         ui.screen = Screen::Settings;
-        ui.settings_section = 5;
+        crate::ajustes_matrix::ir(&mut ui, 5, 0);
         ui.motion.press();
         assert!(!step(&mut ui, MAX_DT));
         assert_eq!(ui.motion.section.get(5.0), 5.0);
