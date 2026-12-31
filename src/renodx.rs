@@ -455,16 +455,20 @@ fn ler_pe_com(cab: &[u8], ler: &mut dyn FnMut(u64, usize) -> Option<Vec<u8>>) ->
 }
 
 /// O binário menciona (ASCII ou UTF-16) uma API moderna, ainda que não a importe.
-fn menciona_api_moderna(b: &[u8]) -> bool {
-    ["dxgi.dll", "d3d10.dll", "d3d10_1.dll", "d3d11.dll", "d3d12.dll"].iter().any(|n| {
-        let ascii = n.as_bytes();
-        let largo: Vec<u8> = n.bytes().flat_map(|c| [c, 0]).collect();
-        contem_sem_caixa(b, ascii) || contem_sem_caixa(b, &largo)
-    })
-}
+fn menciona_api_moderna(b: &[u8]) -> bool { menciona(b, &["dxgi", "d3d10", "d3d10_1", "d3d11", "d3d12"], true) }
 
-fn contem_sem_caixa(b: &[u8], agulha: &[u8]) -> bool {
-    agulha.len() <= b.len() && b.windows(agulha.len()).any(|w| w.eq_ignore_ascii_case(agulha))
+/// O binário tem o nome de uma destas DLLs, em qualquer caixa? UMA PASSADA SÓ: procura-se o ponto do
+/// ".dll", e o nome que vem antes dele decide. Comparar cada nome em cada byte levava segundos num
+/// executável de centenas de MB.
+fn menciona(b: &[u8], nomes: &[&str], largo: bool) -> bool {
+    memchr::memchr_iter(b'.', b).any(|i| {
+        let (antes, depois) = (&b[..i], &b[i + 1..]);
+        if depois.get(..3).is_some_and(|x| x.eq_ignore_ascii_case(b"dll")) {
+            nomes.iter().any(|n| antes.len() >= n.len() && antes[antes.len() - n.len()..].eq_ignore_ascii_case(n.as_bytes()))
+        } else if largo && depois.get(..7).is_some_and(|x| [x[0], x[2], x[4], x[6]] == [0; 4] && [x[1], x[3], x[5]].eq_ignore_ascii_case(b"dll")) {
+            nomes.iter().any(|n| antes.len() >= n.len() * 2 && antes[antes.len() - n.len() * 2..].chunks(2).zip(n.bytes()).all(|(c, q)| c[1] == 0 && c[0].eq_ignore_ascii_case(&q)))
+        } else { false }
+    })
 }
 
 /// O jogo só desenha em Vulkan? Ali o ReShade não entra por uma DLL na pasta (ver `camada_vulkan`).
@@ -472,12 +476,12 @@ pub(crate) fn so_vulkan(exe: &Path) -> bool {
     let Ok(b) = std::fs::read(exe) else { return false };
     let Some(pe) = ler_pe_bytes(&b) else { return false };
     let outra = pe.imports.iter().any(|i| i == "dxgi.dll" || i == "opengl32.dll" || i.starts_with("d3d")) || menciona_api_moderna(&b);
-    !outra && (pe.imports.iter().any(|i| i == "vulkan-1.dll") || contem_sem_caixa(&b, b"vulkan-1.dll"))
+    !outra && (pe.imports.iter().any(|i| i == "vulkan-1.dll") || menciona(&b, &["vulkan-1"], false))
 }
 
 /// O jogo sabe desenhar em Vulkan, entre outras? O Unity guarda isso na DLL dele.
 pub(crate) fn fala_vulkan(exe: &Path) -> bool {
-    [exe.to_path_buf(), exe.with_file_name("UnityPlayer.dll")].iter().any(|p| std::fs::read(p).is_ok_and(|b| contem_sem_caixa(&b, b"vulkan-1.dll")))
+    [exe.to_path_buf(), exe.with_file_name("UnityPlayer.dll")].iter().any(|p| std::fs::read(p).is_ok_and(|b| menciona(&b, &["vulkan-1"], false)))
 }
 
 /// O nome do proxy do ReShade para este executável (o `PickDllName`).
@@ -1292,6 +1296,79 @@ mod tests {
     }
 
     use super::*;
+
+    /// As buscas de antes, nome por nome e byte por byte: a passada única tem de responder igual.
+    fn contem_de_antes(b: &[u8], agulha: &[u8]) -> bool {
+        agulha.len() <= b.len() && b.windows(agulha.len()).any(|w| w.eq_ignore_ascii_case(agulha))
+    }
+    fn api_moderna_de_antes(b: &[u8]) -> bool {
+        ["dxgi.dll", "d3d10.dll", "d3d10_1.dll", "d3d11.dll", "d3d12.dll"].iter().any(|n| {
+            contem_de_antes(b, n.as_bytes()) || contem_de_antes(b, &n.bytes().flat_map(|c| [c, 0]).collect::<Vec<u8>>())
+        })
+    }
+
+    #[test]
+    fn a_passada_unica_acha_os_mesmos_nomes_que_a_busca_de_antes() {
+        let largo = |n: &str| n.bytes().flat_map(|c| [c, 0]).collect::<Vec<u8>>();
+        let mut s = 11u64;
+        let mut dado = move |n: usize| { s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (s >> 33) as usize % n };
+        let nomes = ["dxgi.dll", "d3d10.dll", "d3d10_1.dll", "d3d11.dll", "d3d12.dll", "vulkan-1.dll", "d3d9.dll"];
+        let (mut sim, mut nao) = (0, 0);
+        for volta in 0..4000 {
+            let mut b: Vec<u8> = (0..60 + dado(200)).map(|_| [b'.', 0, b'd', b'l', dado(256) as u8][dado(5)]).collect();
+            let n = nomes[dado(nomes.len())];
+            let n = if dado(2) == 0 { n.to_ascii_uppercase() } else { n.to_string() };
+            let mut n = if dado(2) == 0 { largo(&n) } else { n.into_bytes() };
+            // Um em três sai com uma letra trocada: não é o nome.
+            if dado(3) == 0 { let i = dado(n.len()); n[i] ^= 1 << dado(8); }
+            // No começo, no fim ou no meio; às vezes cortado pela ponta do arquivo.
+            let onde = [0, b.len() - n.len(), dado(b.len() - n.len())][dado(3)];
+            b[onde..onde + n.len()].copy_from_slice(&n);
+            if dado(8) == 0 { b.truncate(b.len() - 1); }
+            if dado(8) == 0 { b.remove(0); }
+            let certo = api_moderna_de_antes(&b);
+            assert_eq!(menciona_api_moderna(&b), certo, "volta {volta}: {b:?}");
+            let vulkan = contem_de_antes(&b, b"vulkan-1.dll");
+            assert_eq!(menciona(&b, &["vulkan-1"], false), vulkan, "volta {volta}: {b:?}");
+            if certo || vulkan { sim += 1 } else { nao += 1 }
+        }
+        assert!(sim > 500 && nao > 500, "{sim} {nao}");
+        for b in [&b""[..], b".", b".dll", b"dxgi.dl", b"xgi.dll"] { assert!(!menciona_api_moderna(b)); }
+    }
+
+    /// Só lê, e não diz o nome de jogo nenhum. `EXE_UM`: um executável só.
+    #[test]
+    #[ignore = "mede os executáveis dos jogos instalados"]
+    fn medir_o_que_o_executavel_menciona() {
+        let ms = |f: &mut dyn FnMut()| { let t = std::time::Instant::now(); f(); t.elapsed().as_secs_f64() * 1e3 };
+        let exes: Vec<PathBuf> = std::env::var_os("EXE_UM").map_or_else(|| {
+            let mut jogos = Vec::new();
+            println!("API\tlistar os jogos: {:.0} ms", ms(&mut || jogos = crate::installed::steam_games()));
+            jogos.into_iter().enumerate().filter_map(|(n, j)| {
+                let mut e = None;
+                let t = ms(&mut || e = executavel_do_jogo(&j.install_dir, &j.name, None));
+                if t > 300. { println!("API\tjogo da lista {n}: achar o executável {t:.0} ms"); }
+                e
+            }).collect()
+        }, |p| vec![p.into()]);
+        let comeco = std::time::Instant::now();
+        let mut soma = [0f64; 3];
+        for (n, exe) in exes.iter().enumerate() {
+            if comeco.elapsed().as_secs() > 60 { println!("API\tparou no jogo {n}"); break; }
+            let mut b = Vec::new();
+            let ler = ms(&mut || b = std::fs::read(exe).unwrap_or_default());
+            let (mut va, mut vb, mut iguais) = (Vec::new(), Vec::new(), (false, false, false, false));
+            for _ in 0..5 {
+                va.push(ms(&mut || { iguais.0 = api_moderna_de_antes(&b); iguais.1 = contem_de_antes(&b, b"vulkan-1.dll"); }));
+                vb.push(ms(&mut || { iguais.2 = menciona_api_moderna(&b); iguais.3 = menciona(&b, &["vulkan-1"], false); }));
+            }
+            assert_eq!((iguais.0, iguais.1), (iguais.2, iguais.3), "jogo {n}");
+            va.sort_by(f64::total_cmp); vb.sort_by(f64::total_cmp);
+            soma[0] += va[2]; soma[1] += vb[2]; soma[2] += ler;
+            println!("API\tjogo {n}\t{} MB\tler {ler:.0}\tapi {} vulkan {}\tantes {:.1} (pior {:.1})\tagora {:.2} (pior {:.2})\t{:.0}x", b.len() >> 20, iguais.0, iguais.1, va[2], va[4], vb[2], vb[4], va[2] / vb[2]);
+        }
+        println!("API\tSOMA\tler {:.0}\tantes {:.0}\tagora {:.0} ms", soma[2], soma[0], soma[1]);
+    }
     use std::path::PathBuf;
 
     /// O ajudante do DLSS 5 é de 64 bits, e isso conta a favor: num jogo de 32 ele ganhava.

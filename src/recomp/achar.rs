@@ -309,7 +309,7 @@ pub fn kind(exe: &Path) -> &'static str {
 }
 
 pub fn kind_of(bytes: &[u8]) -> &'static str {
-    let has = |n: &[u8]| bytes.windows(n.len()).any(|w| w == n);
+    let has = |n: &[u8]| memchr::memmem::find(bytes, n).is_some();
     if has(b"Inno Setup") {
         "inno"
     } else if has(b"Nullsoft Install") || has(b"NullsoftInst") {
