@@ -518,6 +518,12 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
             icon::SEARCH,
             End::Toggle(ui.achar_arquivos),
         ),
+        (Section::Sistema, SISTEMA_REDEFINIR) => (
+            "Redefinir configurações",
+            if ui.seguranca_armada == Some(SISTEMA_REDEFINIR) { "Aperte A de novo para redefinir todas as opções. B cancela." } else { "Volta às opções recomendadas. Contas, fontes, downloads, saves e telas ficam." },
+            icon::SETTINGS,
+            End::Arrow,
+        ),
         (Section::Sistema, _) => (
             "Encerrar Matrix",
             "Sair do console e voltar ao Windows. Requer confirmação.",
@@ -819,6 +825,8 @@ pub const CONTROLE_ZONA: usize = 4;
 pub const CONTROLE_TECLADO: usize = 5;
 /// A linha de quantos jogos baixam ao mesmo tempo, em Downloads.
 pub const DOWNLOADS_JUNTOS: usize = 1;
+/// Redefinir, na seção Sistema. O primeiro A arma em `seguranca_armada`, que já se desfaz ao andar e no B.
+pub const SISTEMA_REDEFINIR: usize = 6;
 /// As linhas fixas de Controle e aparelhos; depois delas, uma por aparelho.
 pub const CONTROLE_FIXAS: usize = 6;
 

@@ -4569,8 +4569,8 @@ impl SettingsSection {
             // Uma linha por provedor, o automático, sincronizar tudo, a credencial e sair.
             SettingsSection::Nuvem => crate::settings_screen::NUVEM_SAIR + 1,
             SettingsSection::Celular => 1,
-            // Recuperação, configurações, encerrar, iniciar com o Windows, já na tela e os arquivos na busca.
-            SettingsSection::Sistema => 6,
+            // Recuperação, configurações, encerrar, iniciar com o Windows, já na tela, os arquivos na busca e redefinir.
+            SettingsSection::Sistema => 7,
             SettingsSection::Emulators => 1,
             // Mais um por monitor ligado: ver `settings_screen::action_count`.
             SettingsSection::Tela => 1,
