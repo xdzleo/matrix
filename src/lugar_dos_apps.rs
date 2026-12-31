@@ -4,7 +4,7 @@
 //! SÓ O QUE ELA MEXEU É LEMBRADO. Uma janela que acabou de nascer ainda está onde o Windows a pôs, e isso não é
 //! escolha de ninguém: conta o que mudou depois de ela já estar à vista.
 //!
-//! A TELA EM QUE NASCE CONTINUA SENDO A DA PESSOA (`nasce_aqui`): daqui vem o lugar dentro dela.
+//! A TELA EM QUE NASCE CONTINUA SENDO A DA PESSOA (`nascer`): daqui vem o lugar dentro dela.
 //!
 //! Aqui só a decisão e o arquivo, sem chamar o Windows. Quem lê e move as janelas é `encaixe`.
 use std::collections::HashMap;

@@ -1,4 +1,4 @@
-//! A MÃO NAS JANELAS: ouve do Windows quando uma janela começa e acaba de ser arrastada, e quando uma nasce.
+//! A MÃO NAS JANELAS: ouve do Windows quando uma janela começa e acaba de ser arrastada.
 //!
 //! ARRASTANDO (mouse ou cursor do controle): levou a janela para o alto da tela, a paleta de arranjos
 //! desce (`arranjo_vidro`); soltou num pedaço dela, a janela vai para o lugar. Nos cantos, nos lados e no alto da
@@ -6,31 +6,23 @@
 //!
 //! ESTICANDO uma janela que o Matrix encaixou, as vizinhas acompanham a divisa (`arranjo::acompanhar`).
 //!
-//! NASCENDO: com mais de uma tela, o app vem para a tela em que a pessoa estava (`nasce_aqui`).
-//!
 //! NUMA THREAD PRÓPRIA, que dorme. Os avisos são do `SetWinEventHook`; o cursor só é olhado enquanto há uma
-//! janela na mão, e o gancho das janelas que nascem só existe com "o app nasce na tela em que você está" ligado. Nada aqui segura o
+//! janela na mão. Nada aqui segura o
 //! arrasto: quem move a janela é o Windows, e a gente só olha.
 use crate::arranjo::{self, Alvo, Paleta};
-use crate::nasce_aqui::{self, Nova, Rastro};
 use std::cell::RefCell;
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
-use windows::Win32::System::SystemInformation::{GetSystemTimeAsFileTime, GetTickCount};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// O que a pessoa ligou nas Configurações.
 static ARRANJOS: AtomicBool = AtomicBool::new(false);
-static NASCER: AtomicBool = AtomicBool::new(false);
 static THREAD: AtomicU32 = AtomicU32::new(0);
-static TELAS: AtomicU32 = AtomicU32::new(0);
 const MUDOU: u32 = WM_APP + 41;
 const PERGUNTE: u32 = WM_APP + 42;
 const PEGUE: u32 = WM_APP + 43;
@@ -40,27 +32,22 @@ static PERGUNTA: std::sync::Mutex<Option<(isize, isize, arranjo::Arranjo, usize)
 
 /// De quanto em quanto o cursor é olhado com uma janela na mão: uma volta de uma tela de 144 Hz.
 const OLHADA: Duration = Duration::from_millis(7);
-/// De quanto em quanto se anota em que tela o cursor está, com duas ou mais.
-const PASSO: Duration = Duration::from_millis(400);
 /// As janelas de vidro ficam prontas por um tempo: quem arrasta uma costuma arrastar outra.
 const GUARDADA: Duration = Duration::from_secs(20);
 
 /// Chamada pelo laço a cada volta: barata quando nada mudou. A thread só nasce no primeiro ligado.
-pub fn acertar(arranjos: bool, nascer: bool) {
-    let telas = unsafe { GetSystemMetrics(SM_CMONITORS) }.max(0) as u32;
+pub fn acertar(arranjos: bool) {
     static PRIMEIRA: AtomicBool = AtomicBool::new(true);
     let mudou = ARRANJOS.swap(arranjos, Ordering::AcqRel) != arranjos;
     // Na primeira também: o Matrix de antes pode ter caído com ele desligado.
     if mudou || PRIMEIRA.swap(false, Ordering::AcqRel) {
         encaixe_do_windows(arranjos);
     }
-    let mudou = NASCER.swap(nascer, Ordering::AcqRel) != nascer || mudou;
-    let mudou = TELAS.swap(telas, Ordering::AcqRel) != telas || mudou;
     if !mudou {
         return;
     }
     match THREAD.load(Ordering::Acquire) {
-        0 if arranjos || nascer => comecar(),
+        0 if arranjos => comecar(),
         0 => {}
         t => unsafe {
             let _ = PostThreadMessageW(t, MUDOU, WPARAM(0), LPARAM(0));
@@ -140,12 +127,7 @@ struct Estado {
     tela: Option<crate::arranjo_vidro::Tela>,
     guardar_em: Option<Instant>,
     largar_em: Option<Instant>,
-    rastro: Rastro,
-    passo_em: Option<Instant>,
-    vistas: HashSet<(usize, u32)>,
-    /// As que apareceram ainda sem jeito de app (o título e o tamanho vêm depois), e as levadas, para conferir.
-    esperando: Vec<Espera>,
-    ganchos: [HWINEVENTHOOK; 2],
+    gancho: HWINEVENTHOOK,
 }
 
 /// O ENCAIXE DO WINDOWS (arrastar até a beira) fica desligado enquanto o do Matrix vale: com os dois, cada um poria a
@@ -185,25 +167,12 @@ pub fn encerrar() {
     encaixe_do_windows(false);
 }
 
-struct Espera {
-    h: HWND,
-    do_mesmo: bool,
-    ate: Instant,
-    /// Já foi levada para esta tela: se o programa a puxar de volta logo em seguida, vai mais uma vez.
-    levada: Option<isize>,
-    olhar_em: Instant,
-}
-
 thread_local! {
     static AVISOS: RefCell<Vec<(u32, isize)>> = const { RefCell::new(Vec::new()) };
 }
 
 unsafe extern "system" fn evento(_: HWINEVENTHOOK, qual: u32, h: HWND, objeto: i32, filho: i32, _: u32, _: u32) {
     if h.0.is_null() || objeto != OBJID_WINDOW.0 || filho != 0 {
-        return;
-    }
-    // Do Windows chega cada menu e dica: o que não é janela de programa para aqui.
-    if qual == EVENT_OBJECT_SHOW && (GetWindowLongW(h, GWL_STYLE) as u32 & WS_CHILD.0 != 0 || GetWindowLongW(h, GWL_EXSTYLE) as u32 & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0) {
         return;
     }
     AVISOS.with(|a| a.borrow_mut().push((qual, h.0 as isize)));
@@ -248,11 +217,11 @@ unsafe fn laco(pronta: std::sync::mpsc::Sender<()>) {
             let h = HWND(h as *mut _);
             match qual {
                 EVENT_SYSTEM_MOVESIZESTART => e.pegou(h),
-                EVENT_SYSTEM_MOVESIZEEND => e.soltou(h),
-                _ => e.nasceu(h),
+                _ => e.soltou(h),
             }
         }
         e.volta(Instant::now());
+        crate::nascer::NA_MAO.store(e.mao.as_ref().map_or(0, |m| m.h.0 as isize), Ordering::Release);
     }
 }
 
@@ -265,20 +234,6 @@ unsafe fn cursor() -> POINT {
     let mut c = POINT::default();
     let _ = GetCursorPos(&mut c);
     c
-}
-
-fn hora() -> u64 {
-    let t = unsafe { GetSystemTimeAsFileTime() };
-    (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64
-}
-
-/// Há quanto tempo ninguém mexe em nada, em `FILETIME`.
-unsafe fn ultimo_toque(agora: u64) -> u64 {
-    let mut i = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
-    if !GetLastInputInfo(&mut i).as_bool() {
-        return 0;
-    }
-    agora.saturating_sub(GetTickCount().wrapping_sub(i.dwTime) as u64 * 10_000)
 }
 
 fn tamanho(r: RECT) -> (i32, i32) {
@@ -299,35 +254,15 @@ unsafe fn esticando() -> bool {
 }
 
 impl Estado {
-    /// Os ganchos de acordo com o que está ligado.
+    /// O gancho de acordo com o que está ligado.
     unsafe fn ligar(&mut self) {
-        let fora = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
-        // Com uma tela só também: a janela que nasce vai para onde a pessoa deixou a última (`lugar_dos_apps`).
-        let quer = [ARRANJOS.load(Ordering::Acquire), NASCER.load(Ordering::Acquire)];
-        let varias = TELAS.load(Ordering::Acquire) > 1;
-        if self.passo_em.is_some() != (quer[1] && varias) {
-            self.passo_em = (quer[1] && varias).then(Instant::now);
-        }
-        let quais = [(EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND), (EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW)];
-        for i in 0..2 {
-            let tem = !self.ganchos[i].is_invalid();
-            if quer[i] && !tem {
-                self.ganchos[i] = SetWinEventHook(quais[i].0, quais[i].1, None, Some(evento), 0, 0, fora);
-                if i == 1 {
-                    // As que já estavam abertas não são novas.
-                    self.vistas = crate::alternar::listar(HWND::default()).iter().map(|j| (j.hwnd, crate::bridge_win::dono(HWND(j.hwnd as *mut _)))).collect();
-                    self.rastro = Rastro::default();
-                }
-            } else if !quer[i] && tem {
-                let _ = UnhookWinEvent(std::mem::take(&mut self.ganchos[i]));
-                if i == 0 {
-                    (self.mao, self.tela) = (None, None);
-                    crate::arranjo_completar::fechar();
-                } else {
-                    self.esperando.clear();
-                    self.vistas.clear();
-                }
-            }
+        let quer = ARRANJOS.load(Ordering::Acquire);
+        if quer && self.gancho.is_invalid() {
+            self.gancho = SetWinEventHook(EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND, None, Some(evento), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        } else if !quer && !self.gancho.is_invalid() {
+            let _ = UnhookWinEvent(std::mem::take(&mut self.gancho));
+            (self.mao, self.tela) = (None, None);
+            crate::arranjo_completar::fechar();
         }
     }
 
@@ -335,7 +270,7 @@ impl Estado {
     fn proxima(&self, agora: Instant) -> Option<Instant> {
         let mao = self.mao.as_ref().map(|_| agora + OLHADA);
         let escolha = crate::arranjo_completar::aberta().then_some(agora + Duration::from_millis(100));
-        [mao, escolha, self.guardar_em, self.largar_em, self.passo_em, self.esperando.iter().map(|e| e.olhar_em).min()].into_iter().flatten().min()
+        [mao, escolha, self.guardar_em, self.largar_em].into_iter().flatten().min()
     }
 
     unsafe fn volta(&mut self, agora: Instant) {
@@ -356,11 +291,6 @@ impl Estado {
                 g.trim();
             }
         }
-        if self.passo_em.is_some_and(|t| agora >= t) {
-            self.passo_em = Some(agora + PASSO);
-            self.anotar();
-        }
-        self.conferir(agora);
     }
 
     /* ------------ na mão ------------ */
@@ -488,76 +418,6 @@ impl Estado {
         }
     }
 
-    /* ------------ as que nascem ------------ */
-
-    unsafe fn anotar(&mut self) {
-        let agora = hora();
-        let tela = windows::Win32::Graphics::Gdi::MonitorFromPoint(cursor(), windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST).0 as isize;
-        self.rastro.anotar(agora, tela, ultimo_toque(agora));
-    }
-
-    unsafe fn nasceu(&mut self, h: HWND) {
-        if self.ganchos[1].is_invalid() || !GetWindow(h, GW_OWNER).unwrap_or_default().0.is_null() {
-            return;
-        }
-        let pid = crate::bridge_win::dono(h);
-        if pid == 0 || self.vistas.contains(&(h.0 as usize, pid)) {
-            return;
-        }
-        if self.vistas.len() > 2000 {
-            self.vistas.retain(|(h, _)| IsWindow(HWND(*h as *mut _)).as_bool());
-        }
-        self.vistas.insert((h.0 as usize, pid));
-        let frente = GetForegroundWindow();
-        // Ela mesma já na frente não diz de onde veio: então conta como chamada de fora.
-        let do_mesmo = frente != h && !frente.0.is_null() && crate::bridge_win::dono(frente) == pid;
-        let agora = Instant::now();
-        self.esperando.push(Espera { h, do_mesmo, ate: agora + Duration::from_secs(4), levada: None, olhar_em: agora });
-    }
-
-    unsafe fn conferir(&mut self, agora: Instant) {
-        if self.esperando.iter().all(|e| e.olhar_em > agora) {
-            return;
-        }
-        self.anotar();
-        // Quem cuida da TV de quem joga, e do app que o Matrix abriu, já escolheu a tela.
-        let ocupada = crate::guarda_tv::armada() || crate::encaixe::destino_em_vigor();
-        let rastro = &self.rastro;
-        let na_mao = self.mao.as_ref().map(|m| m.h);
-        self.esperando.retain_mut(|e| {
-            if e.olhar_em > agora {
-                return true;
-            }
-            if ocupada || agora > e.ate || !IsWindow(e.h).as_bool() || na_mao == Some(e.h) {
-                return false;
-            }
-            let tela = crate::monitors::of_window(e.h).0 as isize;
-            if let Some(para) = e.levada {
-                if tela != para {
-                    crate::encaixe::levar_para(e.h.0 as usize, para);
-                }
-                return false;
-            }
-            e.olhar_em = agora + Duration::from_millis(30);
-            let pid = crate::bridge_win::dono(e.h);
-            if !crate::alternar::e_de_app(e.h) || retangulo(e.h).is_none_or(|r| tamanho(r).0 < 64 || tamanho(r).1 < 64) {
-                return true;
-            }
-            // Jogo tem a tela dele, escolhida nas Configurações.
-            if crate::game_session::pid_pode_ser_jogo(pid) {
-                return false;
-            }
-            let para = crate::bridge_win::nascido(pid).and_then(|nasceu| nasce_aqui::destino(Nova { tela, agora: hora(), nasceu, do_mesmo: e.do_mesmo }, rastro));
-            // A que o programa abriu de dentro dele, ele mesmo põe no lugar.
-            if !e.do_mesmo {
-                crate::encaixe::renascer(e.h.0 as usize, para.unwrap_or(tela));
-            }
-            let Some(para) = para else { return false };
-            crate::encaixe::levar_para(e.h.0 as usize, para);
-            (e.levada, e.olhar_em) = (Some(para), agora + Duration::from_millis(400));
-            true
-        });
-    }
 }
 
 #[cfg(test)]
@@ -605,7 +465,7 @@ mod tests {
             let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let v: Vec<HWND> = std::env::var("JANELAS").unwrap().split('|').map(|t| FindWindowW(None, &windows::core::HSTRING::from(t)).unwrap()).collect();
             let segurar: u64 = std::env::var("SEGURAR").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
-            acertar(true, false);
+            acertar(true);
             let onde = cursor();
             let t = crate::encaixe::telas().into_iter().find(|t| t.alca == crate::monitors::of_window(v[0]).0 as isize).unwrap();
             let k = crate::encaixe::escala(&t);

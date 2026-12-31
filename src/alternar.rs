@@ -314,7 +314,7 @@ pub(crate) unsafe fn dono_de_verdade(hwnd: HWND) -> u32 {
     achado.1
 }
 
-unsafe fn exe_de(pid: u32) -> String {
+pub(crate) unsafe fn exe_de(pid: u32) -> String {
     let Ok(processo) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return String::new() };
     let mut caminho = [0u16; 1024];
     let mut n = caminho.len() as u32;

@@ -67,7 +67,7 @@ pub struct Settings {
     pub controle_total: bool,
     /// A paleta de arranjos ao arrastar uma janela ("arranjos=0" desliga). Ver `arrasto`.
     pub arranjos: bool,
-    /// App novo na tela em que a pessoa está ("nascer_aqui=0" desliga). Ver `nasce_aqui`.
+    /// App novo na tela em que a pessoa está ("nascer_aqui=0" desliga). Ver `nascer`.
     pub nascer_aqui: bool,
     /// Win+E abre os arquivos do Matrix ("arquivos_win_e=1" liga). Ver `arquivos`.
     pub arquivos_win_e: bool,

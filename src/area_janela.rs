@@ -509,6 +509,7 @@ fn abrir(caminhos: Vec<PathBuf>, tela: isize, verbo: Option<&'static str>) {
                 ..Default::default()
             };
             i.Anonymous.hMonitor = HANDLE(tela as *mut _);
+            crate::nascer::pedir_da_area(&c, tela);
             if let Err(e) = ShellExecuteExW(&mut i) {
                 eprintln!("area: não abriu ({e})");
             }

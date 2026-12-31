@@ -213,7 +213,7 @@ fn duas_telas_de_verdade() {
 
         /* ---- o app nasce na tela da barra ---- */
         let exe = std::env::current_exe().unwrap().to_string_lossy().to_lowercase();
-        encaixe::nascer_em(exe, b.alca, false);
+        crate::nascer::pedir(&exe, b.alca, false);
         let tres = Filho::nascer("ajudante três");
         passar(1200);
         n.ver("app aberto nasce na tela da barra", tres.tela() == b.alca, tres.visto());
@@ -321,7 +321,7 @@ fn agressivo_de_verdade() {
         let frente = GetForegroundWindow();
         let t = encaixe::telas()[0];
         let f = Filho::nascer("ajudante agressivo");
-        encaixe::nascer_em("x".into(), t.alca, true);
+        crate::nascer::pedir("x", t.alca, true);
         encaixe::assumir(f.1 .0 as usize);
         passar(900);
         n.ver("a janela nova nasce maximizada", IsZoomed(f.1).as_bool(), f.visto());

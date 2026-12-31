@@ -25,8 +25,8 @@
 //! abre a troca de aplicativo, por onde se volta à Tungsten. Com o cursor do analógico (ou um mouse), um clique no ícone vale o A.
 //!
 //! DOIS OU MAIS MONITORES: uma barra em cada tela. A do console lista tudo (um número no
-//! canto do ícone diz em que tela está a janela que não é dali); as outras, só as janelas
-//! delas, como a barra do Windows faz. LB e RB passam o foco de uma barra para a outra.
+//! canto do ícone diz em que tela está a janela que não é dali); as outras, os mesmos fixados e só as
+//! janelas delas: o que se abre por uma barra nasce na tela dela. LB e RB passam o foco de uma barra para a outra.
 //! Onde o Windows não tem barra, a faixa é reservada como uma appbar comum, e janela
 //! maximizada para em cima dela.
 //!
@@ -1249,7 +1249,7 @@ pub fn atualizar(console: HMONITOR, passiva: bool, outras: bool) {
                     juntar(&retrato.fixados, &janelas.iter().filter(fica).cloned().collect::<Vec<_>>())
                 } else {
                     let dela: Vec<_> = janelas.iter().filter(fica).filter(|j| onde.get(&j.hwnd) == Some(&numero)).cloned().collect();
-                    juntar(&[], &dela)
+                    juntar(&retrato.fixados, &dela)
                 };
                 assentar(&mut itens, &b.itens);
                 itens.insert(0, Item::botao_iniciar());

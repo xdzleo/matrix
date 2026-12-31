@@ -323,7 +323,7 @@ fn preparar_a_vinda(a: &Alvo, tela: isize) {
     if let Alvo::Programa { caminho, .. } = a {
         let exe = caminho.to_string_lossy().to_lowercase();
         let nome = caminho.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        crate::encaixe::nascer_em(exe.clone(), tela, false);
+        crate::nascer::pedir(&exe, tela, false);
         crate::alternar::garantir(crate::alternar::Esperado::App { exe, nome }, crate::teclas::painel());
     }
 }

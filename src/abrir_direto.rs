@@ -97,6 +97,11 @@ pub fn abrir(caminho: &str, tela: isize) -> bool {
     }
 }
 
+/// O programa que este arquivo abre, em minúsculas; `None` se quem decide é o Windows.
+pub fn programa_de(caminho: &str) -> Option<String> {
+    unsafe { pronta(caminho) }.map(|r| r.exe.to_string_lossy().to_lowercase())
+}
+
 /// O mesmo para um programa com argumentos, que a pessoa escreveu (ver `executar`). `pasta`: a de trabalho.
 pub fn abrir_com(exe: &Path, args: &str, pasta: &Path, tela: isize) -> bool {
     do_programa(exe.to_path_buf(), args.to_string(), Some(pasta.to_path_buf()), SW_SHOWNORMAL, None).is_some_and(|r| unsafe { lancar(&r, tela) })
@@ -108,6 +113,7 @@ unsafe fn lancar(r: &Receita, tela: isize) -> bool {
         Ok(p) => {
             // Ele nasceu pelo serviço do Windows, e não daqui: sem isto a janela abriria atrás.
             let _ = AllowSetForegroundWindow(p.dwProcessId);
+            crate::nascer::e_este(p.dwProcessId);
             let _ = CloseHandle(p.hThread);
             let _ = CloseHandle(p.hProcess);
             true

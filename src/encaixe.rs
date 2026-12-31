@@ -298,23 +298,15 @@ pub fn outra_tela(passo: i32) {
 /// o Windows recuse; e o segundo X na barra mata o programa. Com mouse e teclado, nada disso.
 pub static AGRESSIVO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
-/// A tela onde o app que o controle abriu deve nascer, e até quando isso vale.
-static DESTINO: Mutex<Option<(isize, std::time::Instant)>> = Mutex::new(None);
-
 /// Uma janela nova apareceu com o controle em uso (uma vez por janela).
 pub fn assumir(janela: usize) {
-    let destino = DESTINO.lock().unwrap_or_else(|e| e.into_inner()).filter(|(_, ate)| std::time::Instant::now() < *ate).map(|d| d.0);
+    let destino = crate::nascer::destino_do_controle();
     let tela = destino.unwrap_or_else(|| unsafe {
         let mut c = POINT::default();
         let _ = GetCursorPos(&mut c);
         MonitorFromPoint(c, MONITOR_DEFAULTTONEAREST).0 as isize
     });
     pedir(Pedido::Assumir { janela: janela as isize, tela, frente: destino.is_some() });
-}
-
-/// O Matrix acabou de abrir um app para uma tela: quem escolhe onde ele nasce é `nascer_em`.
-pub fn destino_em_vigor() -> bool {
-    DESTINO.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|(_, ate)| std::time::Instant::now() < ate)
 }
 
 static LEMBRANDO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -400,6 +392,10 @@ pub fn adiante(janela: usize) {
 pub fn levar_para(janela: usize, tela: isize) {
     pedir(Pedido::Levar { janela: janela as isize, tela, cursor: false });
 }
+/// O mesmo, e o cursor vai junto se quem abriu foi o controle.
+pub fn levar_com(janela: usize, tela: isize, cursor: bool) {
+    pedir(Pedido::Levar { janela: janela as isize, tela, cursor });
+}
 pub fn juntar(tela: isize) {
     pedir(Pedido::Juntar(tela));
 }
@@ -421,85 +417,6 @@ pub unsafe fn cursor_junto(janela: usize) {
     let x = ((v.left + v.right) / 2).clamp(t.left, t.right - 1);
     let y = ((v.top + v.bottom) / 2).clamp(t.top, t.bottom - 1);
     crate::mouse_controle::mover_para(x, y);
-}
-
-/// O APP ABERTO PELA BARRA NASCE NA TELA DELA. O Windows abre cada programa onde ele estava
-/// da última vez, e quem abriu pelo controle, olhando a TV, via nada acontecer. As janelas
-/// novas do programa vêm para a tela uma vez cada (a de abertura e a de verdade); depois
-/// disso, nenhuma é tocada. `exe` vazio (app da Loja): só a primeira janela que aparecer.
-pub fn nascer_em(exe: String, tela: isize, cursor: bool) {
-    use std::time::{Duration, Instant};
-    *DESTINO.lock().unwrap_or_else(|e| e.into_inner()) = cursor.then(|| (tela, Instant::now() + Duration::from_secs(20)));
-    if telas().len() < 2 {
-        return;
-    }
-    let havia: std::collections::HashSet<usize> = unsafe { crate::alternar::listar(HWND::default()) }.iter().map(|j| j.hwnd).collect();
-    let _ = std::thread::Builder::new().name("tungsten-nascer".into()).spawn(move || unsafe {
-        vigiar_novas(exe, havia, Duration::from_secs(20), |janela| pedir(Pedido::Levar { janela: janela as isize, tela, cursor }));
-    });
-}
-
-thread_local! {
-    /// As janelas que apareceram e ainda não foram olhadas, e até quando se insiste em cada uma.
-    static APARECERAM: std::cell::RefCell<Vec<(isize, std::time::Instant)>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// As janelas novas do programa, uma vez cada, assim que o Windows avisa que apareceram. Muita janela nasce
-/// sem título nem jeito de app, e só vira uma logo depois: nela se insiste por um segundo. A olhada geral,
-/// de meio em meio segundo, é só para o aviso que se perdeu.
-unsafe fn vigiar_novas(exe: String, mut vistas: std::collections::HashSet<usize>, limite: std::time::Duration, mut achou: impl FnMut(usize)) {
-    use std::time::{Duration, Instant};
-    use windows::Win32::UI::Accessibility::*;
-    unsafe extern "system" fn evento(_: HWINEVENTHOOK, _: u32, h: HWND, objeto: i32, filho: i32, _: u32, _: u32) {
-        if !h.0.is_null() && objeto == OBJID_WINDOW.0 && filho == 0 && GetWindowLongW(h, GWL_STYLE) as u32 & WS_CHILD.0 == 0 {
-            APARECERAM.with(|a| a.borrow_mut().push((h.0 as isize, std::time::Instant::now() + std::time::Duration::from_secs(1))));
-        }
-    }
-    let fora = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
-    // O app da Loja aparece escondido e só depois é descoberto: é o segundo aviso.
-    let ganchos = [EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED].map(|e| SetWinEventHook(e, e, None, Some(evento), 0, 0, fora));
-    let mut fim = Instant::now() + limite;
-    let mut geral = Instant::now();
-    let mut primeira = true;
-    'tudo: while Instant::now() < fim {
-        let agora = Instant::now();
-        let pendente = APARECERAM.with(|a| {
-            let mut a = a.borrow_mut();
-            a.retain(|(h, ate)| *ate > agora && !vistas.contains(&(*h as usize)) && IsWindow(HWND(*h as *mut _)).as_bool());
-            (!a.is_empty(), a.iter().any(|(h, _)| crate::alternar::e_de_app(HWND(*h as *mut _))))
-        });
-        if pendente.1 || agora >= geral {
-            geral = agora + Duration::from_millis(500);
-            for j in crate::alternar::listar(HWND::default()) {
-                // A de outro programa fica na conta: a do app da Loja só diz de quem é um instante depois.
-                if vistas.contains(&j.hwnd) || !do_programa(&j.icone, &exe) {
-                    continue;
-                }
-                vistas.insert(j.hwnd);
-                achou(j.hwnd);
-                if exe.is_empty() {
-                    break 'tudo;
-                }
-                if std::mem::take(&mut primeira) {
-                    fim = Instant::now() + Duration::from_secs(6);
-                }
-            }
-        }
-        let espera = if pendente.0 { Duration::from_millis(30) } else { geral.saturating_duration_since(Instant::now()) };
-        MsgWaitForMultipleObjectsEx(None, espera.as_millis() as u32, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-        let mut m = MSG::default();
-        while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
-            DispatchMessageW(&m);
-        }
-    }
-    for g in ganchos {
-        let _ = UnhookWinEvent(g);
-    }
-}
-
-/// A janela (pela chave do ícone, que traz o executável) é do programa aberto?
-fn do_programa(icone: &str, exe: &str) -> bool {
-    exe.is_empty() || icone.strip_prefix("app-icone:").is_some_and(|e| e == exe)
 }
 
 /// A outra metade. Janela em quarto conta pelo lado; solta ou maximizada vai para a esquerda.
@@ -1494,64 +1411,6 @@ mod tests {
         }
     }
 
-    /// Quanto demora entre a janela de outro programa aparecer e o Matrix saber dela: o jeito de antes, de
-    /// olhar a cada 80 ms, contra o aviso do Windows. Roda na área separada (`scripts/area-separada.py`).
-    #[test]
-    #[ignore = "abre janelas de outro processo"]
-    fn a_janela_nova_e_percebida_na_hora() {
-        use std::time::{Duration, Instant};
-        unsafe {
-            // Sem nome de programa, o vigia sai na primeira: o de uma rodada não pesa na seguinte.
-            let eu = String::new();
-            let medir = |novo: bool| -> f64 {
-                let havia: std::collections::HashSet<usize> = crate::alternar::listar(HWND::default()).iter().map(|j| j.hwnd).collect();
-                let (tx, rx) = mpsc::channel();
-                let (exe, vistas) = (eu.clone(), havia.clone());
-                std::thread::spawn(move || {
-                    if novo {
-                        return vigiar_novas(exe, vistas, Duration::from_secs(8), |h| drop(tx.send((Instant::now(), h))));
-                    }
-                    let fim = Instant::now() + Duration::from_secs(8);
-                    while Instant::now() < fim {
-                        std::thread::sleep(Duration::from_millis(80));
-                        for j in crate::alternar::listar(HWND::default()) {
-                            if !vistas.contains(&j.hwnd) && do_programa(&j.icone, &exe) {
-                                return drop(tx.send((Instant::now(), j.hwnd)));
-                            }
-                        }
-                    }
-                });
-                let visto = std::thread::spawn(move || {
-                    let fim = Instant::now() + Duration::from_secs(8);
-                    while Instant::now() < fim {
-                        if FindWindowW(windows::core::w!("tungsten-ajudante"), None).is_ok_and(|h| IsWindowVisible(h).as_bool()) {
-                            return Instant::now();
-                        }
-                        std::hint::spin_loop();
-                    }
-                    panic!("o ajudante não abriu");
-                });
-                let filho = crate::teste_duas_telas::Filho::nascer("nasce");
-                let t0 = visto.join().unwrap();
-                let (t, h) = rx.recv_timeout(Duration::from_secs(8)).expect("não percebeu a janela");
-                assert_eq!(h, filho.1 .0 as usize, "percebeu outra janela");
-                drop(filho);
-                std::thread::sleep(Duration::from_millis(60));
-                t.saturating_duration_since(t0).as_secs_f64() * 1000.
-            };
-            let (mut antes, mut depois) = (Vec::new(), Vec::new());
-            for _ in 0..30 {
-                antes.push(medir(false));
-                depois.push(medir(true));
-            }
-            for (nome, v) in [("antes", &mut antes), ("depois", &mut depois)] {
-                v.sort_by(f64::total_cmp);
-                println!("{nome}: mediana {:.1} ms, pior {:.1} ms", v[v.len() / 2], v[v.len() - 1]);
-            }
-            assert!(depois[depois.len() / 2] < antes[antes.len() / 2]);
-        }
-    }
-
     #[test]
     fn metades_e_quartos_cobrem_a_area_sem_fresta() {
         let t = r(-1921, 0, 0, 1041);
@@ -1608,14 +1467,6 @@ mod tests {
         assert_eq!(seguinte(&[3, 5, 8], Some(8)), Some(3));
         assert_eq!(seguinte(&[3, 5], Some(99)), Some(3), "a anterior fechou");
         assert_eq!(seguinte(&[], Some(1)), None);
-    }
-
-    #[test]
-    fn so_as_janelas_do_programa_aberto_mudam_de_tela() {
-        assert!(do_programa("app-icone:c:\\ff\\firefox.exe", "c:\\ff\\firefox.exe"));
-        assert!(!do_programa("app-icone:c:\\d\\discord.exe", "c:\\ff\\firefox.exe"));
-        assert!(!do_programa("", "c:\\ff\\firefox.exe"));
-        assert!(do_programa("", ""));
     }
 
     #[test]

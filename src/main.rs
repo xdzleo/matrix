@@ -69,7 +69,7 @@ mod modo_jogo;
 mod arranjo_vidro;
 mod arrasto;
 mod mao_livre;
-mod nasce_aqui;
+mod nascer;
 mod winhttp;
 mod loja_api;
 mod prioridade_rede;
@@ -5550,7 +5550,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     barra_console::soltar(false);
                     mouse_controle::abrindo();
                     mouse_controle::LIVRE.store(true,std::sync::atomic::Ordering::Release);
-                    encaixe::nascer_em(exe.clone(),tela,barra_console::pelo_controle()&&!$dividida);
+                    nascer::pedir(&exe,tela,barra_console::pelo_controle()&&!$dividida);
                     alternar::garantir(alternar::Esperado::App{exe,nome:atalho.file_stem().map(|n|n.to_string_lossy().into_owned()).unwrap_or_default()},hwnd);
                     // Quem abre é o Explorer, e ele demora a responder: o laço não espera.
                     foco_trava::liberar();
@@ -5612,7 +5612,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     mouse_controle::LIVRE.store(true,std::sync::atomic::Ordering::Release);
                     let exe=caminho.extension().filter(|e|e.eq_ignore_ascii_case("exe")).map_or(String::new(),|_|caminho.to_string_lossy().to_lowercase());
                     let nome=caminho.file_stem().map(|n|n.to_string_lossy().into_owned()).unwrap_or_default();
-                    encaixe::nascer_em(exe.clone(),tela,barra_console::pelo_controle()&&!$dividida);
+                    nascer::pedir(&exe,tela,barra_console::pelo_controle()&&!$dividida);
                     alternar::garantir(alternar::Esperado::App{exe,nome},hwnd);
                     foco_trava::liberar();
                     let _=std::thread::Builder::new().name("matrix-abrir".into()).spawn(move||launch::abrir_arquivo(&caminho,tela));
@@ -5685,7 +5685,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 barra_console::Acao::AbrirApp{id,nome,exe,tela}=>{
                     mouse_controle::abrindo();
                     mouse_controle::LIVRE.store(true,std::sync::atomic::Ordering::Release);
-                    encaixe::nascer_em(exe.clone(),tela,barra_console::pelo_controle()&&!$dividida);
+                    nascer::pedir(&exe,tela,barra_console::pelo_controle()&&!$dividida);
                     alternar::garantir(alternar::Esperado::App{exe,nome},hwnd);
                     foco_trava::liberar();
                     let _=std::thread::Builder::new().name("matrix-abrir".into()).spawn(move||launch::abrir_na_tela(&format!(r"shell:AppsFolder\{id}"),tela));
@@ -5902,7 +5902,8 @@ unsafe fn run() -> windows::core::Result<()> {
             // Sem nada do Windows à vista, o Iniciar também é sempre o nosso: na dashboard, no jogo e no vídeo.
             tecla_windows::sempre_nosso(if ui.area_de_trabalho && ui.esconder_barra && !background_test && !console_test { hwnd.0 as usize } else { 0 });
             tecla_windows::menu_no_win_g(if background_test || console_test { 0 } else { hwnd.0 as usize });
-            arrasto::acertar(ui.arranjos && !background_test && !console_test, ui.nascer_aqui && !background_test && !console_test);
+            arrasto::acertar(ui.arranjos && !background_test && !console_test);
+            nascer::acertar(ui.nascer_aqui && !background_test && !console_test);
             if let Some(desde) = apps_na_area {
                 let tela = tela_console.0 as isize;
                 if livre && barra_console::telas_a_vista().contains(&tela) {
@@ -9503,7 +9504,7 @@ unsafe fn run() -> windows::core::Result<()> {
                         let _=SetWindowPos(hwnd,HWND_NOTOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
                         // Nasce na tela do console, como o da barra: o Windows o abre onde ele
                         // estava da última vez, às vezes no monitor que ninguém está olhando.
-                        encaixe::nascer_em(app.exe(),monitors::of_window(hwnd).0 as isize,!dividida);
+                        nascer::pedir(&app.exe(),monitors::of_window(hwnd).0 as isize,!dividida);
                         mouse_controle::abrindo();
                         alternar::garantir(alternar::Esperado::App{exe:app.exe(),nome:app.nome.clone()},hwnd);
                         launch::abrir_na_tela(&app.endereco(),monitors::of_window(hwnd).0 as isize);
@@ -9581,7 +9582,7 @@ unsafe fn run() -> windows::core::Result<()> {
                             jogo_sem_foco::menu(false);
                             mouse_controle::LIVRE.store(true,std::sync::atomic::Ordering::Release);
                             let _=SetWindowPos(hwnd,HWND_NOTOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
-                            encaixe::nascer_em(String::new(),monitors::of_window(hwnd).0 as isize,!dividida);
+                            nascer::pedir("",monitors::of_window(hwnd).0 as isize,!dividida);
                             mouse_controle::abrindo();
                             alternar::garantir(alternar::Esperado::App{exe:String::new(),nome:String::new()},hwnd);
                             launch::abrir_sem_admin(&f.caminho);
