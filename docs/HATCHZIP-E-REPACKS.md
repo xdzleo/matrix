@@ -176,8 +176,15 @@ Os 4.332 arquivos saem idênticos (SHA-256). O que sobra é o algoritmo do repac
 `work`) é vista no índice das partes, em milissegundos (`src/freearc.rs`). Antes, o caminho
 direto desempacotava o repack inteiro, descobria a sobra e começava tudo de novo pelo setup.
 
-**A ordem das partes** vai do Matrix para o desempacotador (`--order`): a mais demorada primeiro. O tamanho
-engana: o áudio (`mpzz`) é um fluxo só, de ponta a ponta, num núcleo só, a uns 13 MB/s. Com oito núcleos ou
+**E, quando é das conhecidas, é feita aqui** (`src/etapa_final.rs`), ao lado do desempacotar: recomprimir
+(`fgpack.exe`), corrigir (`X.x5` refaz `X`) e abrir o pacote de dentro (`*.fgpack`). O roteiro do repack não é
+executado: é lido, e cada linha tem de ser exatamente a conhecida. O setup traz o MD5 de cada arquivo do jogo
+pronto (`fitgirl.md5` e os `.addon` dos idiomas): todos são conferidos, e só então o repack pode sair. Uma linha
+estranha, uma soma diferente, pouco disco: o que foi escrito sai, e quem instala é o setup, com o repack inteiro.
+Enquanto não acaba, `vitrine.por-terminar` fica no destino; interrompida, a instalação recomeça do zero.
+
+**A ordem das partes** vai do Matrix para o desempacotador (`--order`): a do roteiro, depois a mais demorada. O
+tamanho engana: o áudio (`mpzz`) é um fluxo só, de ponta a ponta, num núcleo só, a uns 13 MB/s. Com oito núcleos ou
 mais, uma quarta faixa: dois idiomas ocupavam três com áudio, e a parte principal esperava.
 
 **Com um jogo à vista**, os descompactadores ficam na prioridade mais baixa do Windows e uma

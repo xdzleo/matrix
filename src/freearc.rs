@@ -15,11 +15,14 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 /// Um bloco de dados: o compressor e quanto ele tem guardado e aberto.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Bloco {
     pub metodo: String,
     pub guardado: u64,
     pub aberto: u64,
+    /// Onde ele começa no arquivo, e quantos arquivos (sem as pastas) saem dele.
+    pub onde: u64,
+    pub arquivos: usize,
 }
 
 /// O que sai de um arquivo FreeArc.
@@ -134,20 +137,22 @@ pub fn ler(caminho: &Path) -> Option<Indice> {
         Some(bloco)
     })? {
         if tipo == DIRETORIO {
-            let bytes = abrir(&pedaco(&mut f, rodape_em.checked_sub(atras)?, guardado)?, &metodo, aberto)?;
-            diretorio(&bytes, &mut indice)?;
+            let em = rodape_em.checked_sub(atras)?;
+            let bytes = abrir(&pedaco(&mut f, em, guardado)?, &metodo, aberto)?;
+            diretorio(&bytes, em, &mut indice)?;
         }
     }
     (!indice.arquivos.is_empty()).then_some(indice)
 }
 
 /// O bloco de diretório: tudo em colunas (as contas de cada bloco, os nomes, os tamanhos).
-fn diretorio(bytes: &[u8], indice: &mut Indice) -> Option<()> {
+fn diretorio(bytes: &[u8], em: u64, indice: &mut Indice) -> Option<()> {
     let mut d = Fita(bytes);
     let blocos = d.numero()? as usize;
     let quantos = d.lista(blocos, Fita::numero)?;
     let metodos = d.lista(blocos, Fita::texto)?;
-    let _onde = d.lista(blocos, Fita::numero)?;
+    // Contado para trás, a partir do próprio diretório.
+    let atras = d.lista(blocos, Fita::numero)?;
     let guardados = d.lista(blocos, Fita::numero)?;
     let pastas = d.numero()? as usize;
     let pastas = d.lista(pastas, Fita::texto)?;
@@ -159,9 +164,15 @@ fn diretorio(bytes: &[u8], indice: &mut Indice) -> Option<()> {
     d.0 = d.0.get(total.checked_mul(4)?..)?;
     let e_pasta = d.lista(total, |d| d.byte().map(|b| b != 0))?;
     let mut i = 0usize;
-    for ((q, metodo), guardado) in quantos.iter().zip(metodos).zip(guardados) {
+    for (((q, metodo), guardado), atras) in quantos.iter().zip(metodos).zip(guardados).zip(atras) {
         let faixa = i..i + *q as usize;
-        indice.blocos.push(Bloco { metodo, guardado, aberto: tamanhos[faixa.clone()].iter().sum() });
+        indice.blocos.push(Bloco {
+            metodo,
+            guardado,
+            aberto: tamanhos[faixa.clone()].iter().sum(),
+            onde: em.checked_sub(atras)?,
+            arquivos: faixa.clone().filter(|j| !e_pasta[*j]).count(),
+        });
         for j in faixa.filter(|j| !e_pasta[*j]) {
             let pasta = pastas.get(usize::try_from(na_pasta[j]).ok()?)?;
             let nome = if pasta.is_empty() { nomes[j].clone() } else { format!("{pasta}/{}", nomes[j]) };
@@ -173,8 +184,25 @@ fn diretorio(bytes: &[u8], indice: &mut Indice) -> Option<()> {
 }
 
 #[cfg(test)]
-mod testes {
+pub(crate) mod testes {
     use super::*;
+
+    /// Um pacote de verdade, só guardado (sem compressão), com os arquivos numa pasta.
+    pub(crate) fn guardado(pasta: &str, arquivos: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut tudo = ASSINATURA.to_vec();
+        for (_, b) in arquivos { tudo.extend(*b); }
+        let dados = tudo.len() - 4;
+        let mut dir = Vec::new();
+        for n in [1, arquivos.len()] { dir.extend(numero(n as u64)); }
+        dir.extend(texto("storing"));
+        for n in [dados, dados, 1] { dir.extend(numero(n as u64)); } // onde (para trás), guardado, pastas
+        dir.extend(texto(pasta));
+        for (n, _) in arquivos { dir.extend(texto(n)); }
+        for _ in arquivos { dir.extend(numero(0)); }
+        for (_, b) in arquivos { dir.extend(numero(b.len() as u64)); }
+        dir.extend(vec![0; arquivos.len() * 5]);
+        fechar(tudo, dir)
+    }
 
     fn numero(n: u64) -> Vec<u8> {
         // Sempre na forma de nove bytes: é a que cabe em qualquer valor.
@@ -206,6 +234,11 @@ mod testes {
         dir.extend([0; 12]);
         dir.extend([1, 0, 0]);
         dir.push(0);
+        fechar(b"ArC\x01dados do jogo".to_vec(), dir)
+    }
+
+    /// Os dados, o diretório, o rodapé e os descritores.
+    fn fechar(mut tudo: Vec<u8>, dir: Vec<u8>) -> Vec<u8> {
         let mut rodape = numero(1);
         rodape.extend(numero(DIRETORIO));
         rodape.extend(texto("storing"));
@@ -214,7 +247,6 @@ mod testes {
         rodape.extend(numero(dir.len() as u64));
         rodape.extend(numero(dir.len() as u64));
         rodape.extend([0; 4]);
-        let mut tudo = b"ArC\x01dados do jogo".to_vec();
         tudo.extend(dir);
         tudo.extend(d);
         let fim = descritor(4, &rodape);
@@ -235,7 +267,8 @@ mod testes {
     fn o_indice_diz_o_que_vai_sair() {
         let i = em_disco("inteiro", &sintetico()).unwrap();
         assert_eq!(i.arquivos, [("jogo.exe".to_string(), 100), ("Dados/som/a.x5".to_string(), 5_000_000_000)], "sem as pastas, com `/`");
-        assert_eq!(i.blocos[1], Bloco { metodo: "srep:m3f+magic2".into(), guardado: 77, aberto: 5_000_000_100 });
+        assert_eq!(i.blocos[1], Bloco { metodo: "srep:m3f+magic2".into(), guardado: 77, aberto: 5_000_000_100, onde: 17, arquivos: 2 });
+        assert_eq!(i.blocos[0].arquivos, 0, "o bloco que só tem a pasta");
         assert_eq!(i.aberto(), 5_000_000_100);
     }
 
