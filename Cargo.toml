@@ -25,6 +25,8 @@ base64 = "0.22"
 windows-core = "0.58"
 zeroize = "1"
 sha2 = "0.10"
+# As somas que o próprio repack traz são MD5 (`etapa_final`): já vem no lock por dependência.
+md-5 = "0.10"
 # Busca das assinaturas dos instaladores (`instalador::examinar`): já vem no lock por dependência.
 memchr = "2"
 # O índice dos `.bin` do FreeArc, que é LZMA puro (`freearc.rs`): também já vinha no lock.

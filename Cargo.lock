@@ -9597,6 +9597,7 @@ dependencies = [
  "lowlat-host",
  "lowlat-kessel",
  "lzma-rust2",
+ "md-5",
  "memchr",
  "msa-device",
  "opus",
