@@ -757,24 +757,62 @@ fn direitos_ativos(lista: &serde_json::Value) -> Vec<(String, bool)> {
         .collect()
 }
 
-/// Nome e arte de cada produto, vinte por pedido. Só o que é jogo para PC.
+/// O que o catálogo público diz de um produto: título, capa e família. `None`: não é jogo de PC.
+type FichaDaLoja = Option<(String, String, String)>;
+
+/// Nome, capa e família quase nunca mudam, e buscar os de um catálogo inteiro do Game Pass levava
+/// segundos a cada abertura. Valem por um dia; vencidas, ainda servem se a Microsoft não responder.
+const UM_DIA: u64 = 86_400;
+
+/// Nome e arte de cada produto. Só o que é jogo para PC.
 fn catalogo(ids: &[(String, bool)]) -> Vec<Produto> {
+    catalogo_com(ids, "https://displaycatalog.mp.microsoft.com", &crate::celular_base::raiz_vitrine().join("catalogo-xbox-1.json"), crate::session_store::now())
+}
+
+fn catalogo_com(ids: &[(String, bool)], servico: &str, arquivo: &Path, agora: u64) -> Vec<Produto> {
+    // Um arquivo cortado ou estragado é o mesmo que nenhum.
+    let mut guardadas: HashMap<String, (u64, FichaDaLoja)> = std::fs::read(arquivo).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    // Com o relógio atrasado, a data no futuro não prende uma ficha para sempre.
+    let vale = |quando: u64| quando <= agora && agora - quando < UM_DIA;
+    let faltam: Vec<&str> = ids.iter().map(|(id, _)| id.as_str()).filter(|id| !guardadas.get(*id).is_some_and(|(q, _)| vale(*q))).collect();
+    let novas = buscar_fichas(&faltam, servico);
+    if !novas.is_empty() {
+        guardadas.extend(novas.into_iter().map(|(id, f)| (id, (agora, f))));
+        guardadas.retain(|_, (q, _)| agora.saturating_sub(*q) < 60 * UM_DIA);
+        if let Ok(b) = serde_json::to_vec(&guardadas) { let _ = crate::session_store::atomic_write(arquivo, &b); }
+    }
+    let mut saida: Vec<Produto> = ids.iter().filter_map(|(id, game_pass)| {
+        let (titulo, capa, familia) = guardadas.get(id)?.1.clone()?;
+        Some(Produto { id: id.clone(), titulo, capa, game_pass: *game_pass, conta: String::new(), familia })
+    }).collect();
+    saida.sort_by_cached_key(|p| p.titulo.to_lowercase());
+    saida
+}
+
+/// Vinte por pedido, oito pedidos ao mesmo tempo. O que não teve resposta fica de fora.
+fn buscar_fichas(ids: &[&str], servico: &str) -> Vec<(String, FichaDaLoja)> {
+    if ids.is_empty() { return Vec::new(); }
     let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return Vec::new() };
     let Ok(cliente) = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).build() else { return Vec::new() };
-    let game_pass: HashMap<&str, bool> = ids.iter().map(|(id, g)| (id.as_str(), *g)).collect();
-    let mut saida = Vec::new();
-    for lote in ids.chunks(20) {
-        let big: Vec<&str> = lote.iter().map(|(id, _)| id.as_str()).collect();
-        let url = format!(
-            "https://displaycatalog.mp.microsoft.com/v7.0/products?bigIds={}&market={MERCADO}&languages=pt-br&fieldsTemplate=details",
-            big.join(",")
-        );
-        let resposta = rt.block_on(async { cliente.get(&url).send().await.ok()?.json::<serde_json::Value>().await.ok() });
-        let Some(raiz) = resposta else { continue };
-        saida.extend(produtos_do_catalogo(&raiz, &game_pass));
-    }
-    saida.sort_by(|a, b| a.titulo.to_lowercase().cmp(&b.titulo.to_lowercase()));
-    saida
+    let mut lotes = ids.chunks(20).map(|l| format!("{servico}/v7.0/products?bigIds={}&market={MERCADO}&languages=pt-br&fieldsTemplate=details", l.join(",")));
+    let mut novas = Vec::new();
+    rt.block_on(async {
+        let mut em_curso = tokio::task::JoinSet::new();
+        loop {
+            while em_curso.len() < 8 {
+                let Some(url) = lotes.next() else { break };
+                let cliente = cliente.clone();
+                em_curso.spawn(async move { cliente.get(&url).send().await.ok()?.error_for_status().ok()?.json::<serde_json::Value>().await.ok() });
+            }
+            let Some(resposta) = em_curso.join_next().await else { break };
+            let Ok(Some(raiz)) = resposta else { continue };
+            let mut jogos: HashMap<String, Produto> = produtos_do_catalogo(&raiz, &HashMap::new()).into_iter().map(|p| (p.id.clone(), p)).collect();
+            for id in raiz["Products"].as_array().into_iter().flatten().filter_map(|p| p["ProductId"].as_str()) {
+                novas.push((id.to_string(), jogos.remove(id).map(|p| (p.titulo, p.capa, p.familia))));
+            }
+        }
+    });
+    novas
 }
 
 fn produtos_do_catalogo(raiz: &serde_json::Value, game_pass: &HashMap<&str, bool>) -> Vec<Produto> {
@@ -1118,6 +1156,116 @@ fn nome_de_pasta(titulo: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Como era: um pedido por vez, tudo de novo a cada leitura da conta.
+    fn catalogo_de_antes(ids: &[(String, bool)], servico: &str) -> Vec<Produto> {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let cliente = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).build().unwrap();
+        let game_pass: HashMap<&str, bool> = ids.iter().map(|(id, g)| (id.as_str(), *g)).collect();
+        let mut saida = Vec::new();
+        for lote in ids.chunks(20) {
+            let big: Vec<&str> = lote.iter().map(|(id, _)| id.as_str()).collect();
+            let url = format!("{servico}/v7.0/products?bigIds={}&market={MERCADO}&languages=pt-br&fieldsTemplate=details", big.join(","));
+            let Some(raiz) = rt.block_on(async { cliente.get(&url).send().await.ok()?.json::<serde_json::Value>().await.ok() }) else { continue };
+            saida.extend(produtos_do_catalogo(&raiz, &game_pass));
+        }
+        saida.sort_by(|a, b| a.titulo.to_lowercase().cmp(&b.titulo.to_lowercase()));
+        saida
+    }
+
+    /// Uma loja de mentira. Os produtos `C…` são de console, os `X…` ela não conhece, e um lote com `RUIM` dá erro 500.
+    fn loja_falsa() -> (String, Arc<std::sync::atomic::AtomicUsize>, Arc<std::sync::atomic::AtomicBool>) {
+        use std::{io::{Read, Write}, sync::atomic::*};
+        let ouve = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", ouve.local_addr().unwrap());
+        let (pedidos, fora) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+        let (n, f) = (pedidos.clone(), fora.clone());
+        std::thread::spawn(move || for c in ouve.incoming().flatten() {
+            let (n, f) = (n.clone(), f.clone());
+            std::thread::spawn(move || {
+                let mut c = c;
+                let (mut lido, mut b) = (Vec::new(), [0u8; 4096]);
+                while !lido.windows(4).any(|w| w == b"\r\n\r\n") { match c.read(&mut b) { Ok(k) if k > 0 => lido.extend_from_slice(&b[..k]), _ => return } }
+                n.fetch_add(1, Ordering::SeqCst);
+                let t = String::from_utf8_lossy(&lido).into_owned();
+                let ids = t.split("bigIds=").nth(1).unwrap().split('&').next().unwrap().replace("%2C", ",");
+                let ruim = f.load(Ordering::SeqCst) || ids.contains("RUIM");
+                let produtos: Vec<serde_json::Value> = ids.split(',').filter(|i| !i.starts_with('X')).map(|i| {
+                    let onde = if i.starts_with('C') { "Windows.Xbox" } else { "Windows.Desktop" };
+                    serde_json::json!({"ProductId": i, "ProductType": "Game", "Properties": {"PackageFamilyName": format!("Fam.{i}")},
+                        "LocalizedProperties": [{"ProductTitle": format!("Jogo {}", i.chars().rev().collect::<String>()), "Images": [{"ImagePurpose": "Poster", "Uri": format!("//img/{i}")}]}],
+                        "DisplaySkuAvailabilities": [{"Sku": {"Properties": {"Packages": [{"PlatformDependencies": [{"PlatformName": onde}]}]}}}]})
+                }).collect();
+                let corpo = serde_json::json!({"Products": produtos}).to_string();
+                let _ = write!(c, "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{corpo}", if ruim { "500 Erro" } else { "200 OK" }, corpo.len());
+            });
+        });
+        (base, pedidos, fora)
+    }
+
+    #[test]
+    fn o_catalogo_guardado_responde_igual_e_so_pede_o_que_falta() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let d = std::env::temp_dir().join(format!("vitrine-catalogo-xbox-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let (arq, (loja, pedidos, fora)) = (d.join("c.json"), loja_falsa());
+        let ids = |de: usize, ate: usize| -> Vec<(String, bool)> { (de..ate).map(|n| (format!("{}{n:03}", ["P", "P", "P", "C", "X"][n % 5]), n % 2 == 0)).collect() };
+        let ver = |v: &[Produto]| format!("{v:?}");
+        let hoje = 20_000 * UM_DIA;
+        let quer = catalogo_de_antes(&ids(0, 230), &loja);
+        assert_eq!(quer.len(), 138);
+        pedidos.store(0, SeqCst);
+        assert_eq!(ver(&catalogo_com(&ids(0, 230), &loja, &arq, hoje)), ver(&quer));
+        assert_eq!(pedidos.swap(0, SeqCst), 12);
+        // De novo: só os que a loja não conhece são perguntados.
+        assert_eq!(ver(&catalogo_com(&ids(0, 230), &loja, &arq, hoje + UM_DIA - 1)), ver(&quer));
+        assert_eq!(pedidos.swap(0, SeqCst), 3);
+        // Um jogo novo na conta entra na hora, e o que saiu dela não aparece.
+        let certo = catalogo_de_antes(&ids(100, 235), &loja);
+        pedidos.store(0, SeqCst);
+        assert_eq!(ver(&catalogo_com(&ids(100, 235), &loja, &arq, hoje + 5)), ver(&certo));
+        assert_eq!(pedidos.swap(0, SeqCst), 2);
+        // Vencida, ou com o relógio atrasado: pede tudo.
+        for quando in [hoje + 2 * UM_DIA, hoje - 9] { catalogo_com(&ids(0, 230), &loja, &arq, quando); assert_eq!(pedidos.swap(0, SeqCst), 12); }
+        // Vencida e a loja fora do ar: vale o que se sabia, e nada é estragado.
+        fora.store(true, SeqCst);
+        assert_eq!(ver(&catalogo_com(&ids(0, 230), &loja, &arq, hoje + 5 * UM_DIA)), ver(&quer));
+        assert!(catalogo_com(&ids(0, 230), &loja, &d.join("outro.json"), hoje).is_empty() && !d.join("outro.json").exists());
+        fora.store(false, SeqCst);
+        // Um lote com erro não leva os outros.
+        let mut com_ruim = ids(0, 60);
+        com_ruim[25].0 = "RUIM".into();
+        assert_eq!(catalogo_com(&com_ruim, &loja, &d.join("r.json"), hoje).len(), 24);
+        // Cortada, vazia ou de lixo: como se não houvesse.
+        let inteiro = std::fs::read(&arq).unwrap();
+        for b in [&inteiro[..inteiro.len() / 2], &inteiro[..inteiro.len() - 1], b"", b"[3]"] {
+            std::fs::write(&arq, b).unwrap();
+            assert_eq!(ver(&catalogo_com(&ids(0, 230), &loja, &arq, hoje)), ver(&quer));
+        }
+        assert!(catalogo_com(&[], &loja, &arq, hoje).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// O catálogo público do Game Pass, sem conta nenhuma.
+    #[test]
+    #[ignore = "fala com o catálogo da Microsoft"]
+    fn medir_catalogo_da_loja() {
+        const LOJA: &str = "https://displaycatalog.mp.microsoft.com";
+        let ids: Vec<(String, bool)> = catalogo_game_pass().into_iter().map(|i| (i, true)).collect();
+        let arq = std::env::temp_dir().join(format!("vitrine-catalogo-medida-{}.json", std::process::id()));
+        for volta in 0..5 {
+            let _ = std::fs::remove_file(&arq);
+            let mut t = std::time::Instant::now();
+            let mut passo = || { let d = t.elapsed().as_secs_f64() * 1e3; t = std::time::Instant::now(); d };
+            let a = catalogo_de_antes(&ids, LOJA); let antes = passo();
+            let b = catalogo_com(&ids, LOJA, &arq, 1); let primeira = passo();
+            let c = catalogo_com(&ids, LOJA, &arq, 1); let depois = passo();
+            assert_eq!(format!("{b:?}"), format!("{c:?}"));
+            println!("XBC\t{volta}\t{} ids, {} jogos\tantes {antes:.0}\tprimeira {primeira:.0}\tdepois {depois:.1} ms\tigual a antes: {}\t{} bytes", ids.len(), a.len(), format!("{a:?}") == format!("{b:?}"), std::fs::metadata(&arq).unwrap().len());
+        }
+        let _ = std::fs::remove_file(&arq);
+    }
 
     /// A conta Xbox guardada entra como conta da loja (`import-account --store`): fica no
     /// cofre e lê a biblioteca escolhida pelo nome. Com a conta que já é a da loja, não muda nada.
