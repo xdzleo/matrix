@@ -1602,6 +1602,13 @@ pub fn ancora(tela: isize) -> Option<Ancora> {
     ancora_em(tela, |i| i.iniciar)
 }
 
+/// O do menu Iniciar com a barra fora da vista: o lugar é o mesmo que ela daria.
+pub fn ancora_sem_barra(tela: isize, volta: usize) -> Option<Ancora> {
+    let t = crate::monitors::rect_of_id(tela)?;
+    let alto = ((t.bottom - t.top) as f32 / 18.).round() as i32;
+    Some(Ancora { barra: 0, tela, tudo: t, faixa: RECT { top: t.bottom - alto, ..t }, botao: (t.left + t.right) / 2, cores: cores_do_vidro(crate::temas::no_xbox()), fechado: crate::barra_vidro::sem_transparencia(), volta })
+}
+
 /// O do painel das telas.
 pub fn ancora_das_telas(tela: isize) -> Option<Ancora> {
     ancora_em(tela, |i| i.telas)

@@ -1,6 +1,7 @@
-//! A TECLA WINDOWS ABRE O MENU INICIAR DO MATRIX (`iniciar`) enquanto a barra dele está à vista. Sem a
-//! barra (na dashboard, no jogo, com um vídeo em tela cheia), a tecla é do Windows, e nenhum gancho existe,
-//! a não ser que a pessoa tenha ligado um dos atalhos de `teclas`, que usam este mesmo gancho.
+//! A TECLA WINDOWS ABRE O MENU INICIAR DO MATRIX (`iniciar`), e o Ctrl+Esc também. Com a barra dele à vista, é
+//! ela que abre. Sem a barra (na dashboard, no jogo, com um vídeo em tela cheia), quem abre é o laço, por cima
+//! do que estiver na frente (`sem_barra`): era ali que o menu do Windows ainda aparecia. Com o Matrix fechado
+//! ou travado, ou num jogo com anti-cheat sem a opção dos atalhos, a tecla é do Windows.
 //!
 //! SÓ O TOQUE SOZINHO. Win+E, Win+R, Win+setas e as outras passam como sempre: a descida nunca é
 //! segurada. Na subida, uma tecla sem função entra no meio, e quem mais estiver ouvindo (o Windows, o
@@ -9,7 +10,7 @@
 //! O ÚLTIMO GANCHO A ENTRAR OUVE PRIMEIRO, e o Smooth também ouve esta tecla: o nosso é refeito de tempos em
 //! tempos, para um programa aberto depois não ficar na frente. Serve também se o Windows o tirar.
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
@@ -17,6 +18,68 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const REFAZER_MS: u32 = 15_000;
+
+/// A janela do Matrix, quando o Iniciar é dele também sem a barra; 0, a tecla ali é do Windows.
+static MATRIX: AtomicUsize = AtomicUsize::new(0);
+/// O pedido, à espera do laço.
+static PEDIDO: AtomicBool = AtomicBool::new(false);
+/// O Esc do Ctrl+Esc desceu para nós: a repetição e a subida dele também não passam.
+static ESC_NOSSO: AtomicBool = AtomicBool::new(false);
+
+/// Do laço: a janela do Matrix, ou 0.
+pub fn sempre_nosso(janela: usize) {
+    MATRIX.store(janela, Ordering::Release);
+}
+
+/// Para o laço: pediram o Iniciar sem a barra à vista? Cada toque vale uma vez.
+pub fn pediu() -> bool {
+    PEDIDO.swap(false, Ordering::AcqRel)
+}
+
+/// Sem barra que responda, o laço abre o menu. Se ele não estiver respondendo, a tecla é do Windows.
+fn sem_barra() -> bool {
+    let h = MATRIX.load(Ordering::Acquire);
+    let foi = h != 0 && !unsafe { IsHungAppWindow(HWND(h as *mut _)) }.as_bool();
+    if foi {
+        PEDIDO.store(true, Ordering::Release);
+        crate::wake::notify();
+    }
+    foi
+}
+
+fn abre_o_iniciar() -> bool {
+    !crate::guarda_tv::armada() && (crate::barra_console::tecla_windows() || sem_barra())
+}
+
+/* O ESC É O B DA DASHBOARD, TAMBÉM QUANDO O WINDOWS NÃO LHE DEU A FRENTE. Depois do menu ou da Pesquisa do
+ * Windows, a frente fica com a janela deles já invisível, ou com a área de trabalho: a dashboard está na tela, e o
+ * Esc ia para ninguém. O controle já tinha essa saída (o laço o lê sem a frente); o teclado, não. Só com ela à
+ * vista de verdade, no meio da tela, e ninguém mais usando a frente. */
+unsafe fn esc_da_dashboard() -> bool {
+    use crate::monitors::{encoberta, is_shell};
+    let h = HWND(MATRIX.load(Ordering::Acquire) as *mut _);
+    if h.is_invalid() || !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() || crate::barra_console::EM_FOCO.load(Ordering::Acquire) {
+        return false;
+    }
+    let frente = GetAncestor(GetForegroundWindow(), GA_ROOT);
+    if frente == h || !(frente.is_invalid() || is_shell(frente) || encoberta(frente) || crate::barra_console::e_barra(frente.0 as usize)) {
+        return false;
+    }
+    let mut r = RECT::default();
+    let meio = GetWindowRect(h, &mut r).map(|()| POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 });
+    meio.is_ok_and(|p| GetAncestor(WindowFromPoint(p), GA_ROOT) == h) && !IsHungAppWindow(h).as_bool() && PostMessageW(h, WM_KEYDOWN, WPARAM(VK_ESCAPE.0 as usize), LPARAM(1)).is_ok()
+}
+
+/// O Esc chegou. `so_ctrl`: com o Ctrl, sem Alt, Shift nem a tecla Windows.
+fn com_esc(nosso: bool, desce: bool, so_ctrl: bool) -> ComE {
+    match (nosso, desce) {
+        // A subida se perdeu, e este é outro toque do Esc: não é mais nosso.
+        (true, true) if !so_ctrl => ComE::Passa,
+        (true, _) => ComE::Engole,
+        (false, true) if so_ctrl => ComE::Abre,
+        _ => ComE::Passa,
+    }
+}
 
 /// A tecla desceu, e nenhuma outra desceu depois dela.
 static SOZINHA: AtomicBool = AtomicBool::new(false);
@@ -66,6 +129,18 @@ unsafe extern "system" fn teclado(codigo: i32, w: WPARAM, l: LPARAM) -> LRESULT 
             SOZINHA.store(false, Ordering::Relaxed);
             return LRESULT(1);
         }
+        if !injetada && k.vkCode == VK_ESCAPE.0 as u32 {
+            let desce = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+            let baixa = |v: VIRTUAL_KEY| GetAsyncKeyState(v.0 as i32) < 0;
+            let so_ctrl = desce && baixa(VK_CONTROL) && ![VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN].into_iter().any(baixa);
+            let e = com_esc(ESC_NOSSO.load(Ordering::Relaxed), desce, so_ctrl);
+            let sozinho = desce && e == ComE::Passa && ![VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN].into_iter().any(baixa);
+            let engole = e == ComE::Engole || e == ComE::Abre && abre_o_iniciar() || sozinho && esc_da_dashboard();
+            ESC_NOSSO.store(engole && desce, Ordering::Relaxed);
+            if engole {
+                return LRESULT(1);
+            }
+        }
         let (nosso, opcao, abrir): (_, _, fn() -> bool) = if k.vkCode == VK_A.0 as u32 { (&A_NOSSO, &WIN_A, crate::barra_console::tecla_do_rapido) } else { (&E_NOSSO, &WIN_E, crate::barra_console::tecla_dos_arquivos) };
         if !injetada && [VK_E, VK_A].iter().any(|v| v.0 as u32 == k.vkCode) && (nosso.load(Ordering::Relaxed) || opcao.load(Ordering::Relaxed)) {
             let desce = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
@@ -83,7 +158,7 @@ unsafe extern "system" fn teclado(codigo: i32, w: WPARAM, l: LPARAM) -> LRESULT 
                 return LRESULT(1);
             }
         }
-        if !injetada && passo(&SOZINHA, k.vkCode, matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN)) && !crate::guarda_tv::armada() && crate::barra_console::tecla_windows() {
+        if !injetada && passo(&SOZINHA, k.vkCode, matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN)) && abre_o_iniciar() {
             let tecla = |vk: u16, sobe: bool| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT {
                 wVk: VIRTUAL_KEY(vk), dwFlags: if sobe { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..Default::default() } } };
             SendInput(&[tecla(0xE8, false), tecla(0xE8, true), tecla(k.vkCode as u16, true)], std::mem::size_of::<INPUT>() as i32);
@@ -189,6 +264,24 @@ mod tests {
         assert_eq!(com_e(false, e, false, true), ComE::Passa);
         assert_eq!(com_e(false, false, true, true), ComE::Passa);
         assert!(!WIN_E.load(Ordering::Relaxed) && !WIN_A.load(Ordering::Relaxed), "desligado de fábrica");
+    }
+
+    #[test]
+    fn sem_o_matrix_a_tecla_e_do_windows() {
+        sempre_nosso(0);
+        assert!(!sem_barra() && !pediu() && !unsafe { esc_da_dashboard() });
+        PEDIDO.store(true, Ordering::Release);
+        assert!(pediu() && !pediu(), "cada toque vale uma vez");
+    }
+
+    #[test]
+    fn ctrl_esc_e_so_ele() {
+        assert_eq!(com_esc(false, true, true), ComE::Abre);
+        assert_eq!(com_esc(true, true, true), ComE::Engole, "segurado, não abre de novo");
+        assert_eq!(com_esc(true, false, false), ComE::Engole, "a subida é de quem engoliu a descida");
+        assert_eq!(com_esc(false, true, false), ComE::Passa, "o Esc sozinho, e Ctrl+Shift+Esc");
+        assert_eq!(com_esc(true, true, false), ComE::Passa, "a subida se perdeu, e este é outro Esc");
+        assert_eq!(com_esc(false, false, false), ComE::Passa);
     }
 
     #[test]
