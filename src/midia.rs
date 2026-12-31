@@ -35,7 +35,13 @@ use windows::Win32::Media::MediaFoundation::*;
 /// O tamanho da textura da mídia: 720p, o mesmo do trailer escolhido.
 pub const W: u32 = 1280;
 pub const H: u32 = 720;
+#[cfg(test)]
 const PITCH: usize = W as usize * 4;
+/// O vídeo de fundo (PS5ish e Xbox) ocupa a tela inteira: sobe em 1080p, o melhor que a loja
+/// tem. Vídeo menor que isso continua em W×H, sem ser inchado à toa.
+const ALTA: (usize, usize) = (1920, 1080);
+/// Acima desta duração o trailer em 1080p passaria do teto do download: fica o de 720p.
+const ALTA_ATE_S: f64 = 200.0;
 /// O maior tamanho de uma captura na placa: o da loja. A ficha a mostra na tela inteira.
 const CAPTURA_W: u32 = 1920;
 const CAPTURA_H: u32 = 1080;
@@ -47,7 +53,7 @@ const MAX_CHUNKS: u32 = 160;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Item {
     Trailer(String),
-    /// O micro trailer do mesmo manifesto: um MP4 curto, mudo, em laço.
+    /// Quatro trechos curtos do trailer, em alta, mudos e em laço (ver `baixar_trecho`).
     Micro(String),
     /// O trailer com a faixa de som dele (ver `Player::set_volume`), em laço.
     TrailerSom(String),
@@ -86,6 +92,9 @@ pub struct Quadro {
 impl Quadro {
     fn de_video(bgra: Vec<u8>) -> Self {
         Self { bgra, w: W, h: H }
+    }
+    fn da_tela(bgra: Vec<u8>, tela: (usize, usize)) -> Self {
+        Self { bgra, w: tela.0 as u32, h: tela.1 as u32 }
     }
 }
 
@@ -146,6 +155,8 @@ impl Palco {
 struct Reuso {
     /// O pedido que está tocando (0: nenhum, e nada fica guardado).
     dono: u64,
+    /// Quantos bytes tem um quadro dele.
+    tamanho: usize,
     livre: Option<Vec<u8>>,
 }
 
@@ -187,14 +198,14 @@ impl Shared {
     fn devolver(&self, generation: u64, quadro: Quadro) {
         let bgra = quadro.bgra;
         if let Ok(mut r) = self.reuso.lock() {
-            if r.dono == generation && r.livre.is_none() && bgra.len() == PITCH * H as usize {
+            if r.dono == generation && r.livre.is_none() && bgra.len() == r.tamanho {
                 r.livre = Some(bgra);
             }
         }
     }
     /// O buffer do próximo quadro: o devolvido, ou um novo, todo preto.
-    fn folha(&self) -> Vec<u8> {
-        self.reuso.lock().ok().and_then(|mut r| r.livre.take()).unwrap_or_else(|| vec![0u8; PITCH * H as usize])
+    fn folha(&self, tamanho: usize) -> Vec<u8> {
+        self.reuso.lock().ok().and_then(|mut r| r.livre.take()).filter(|b| b.len() == tamanho).unwrap_or_else(|| vec![0u8; tamanho])
     }
 }
 
@@ -202,9 +213,9 @@ impl Shared {
 struct Tocando<'a>(&'a Shared);
 
 impl<'a> Tocando<'a> {
-    fn novo(shared: &'a Shared, generation: u64) -> Self {
+    fn novo(shared: &'a Shared, generation: u64, tamanho: usize) -> Self {
         if let Ok(mut r) = shared.reuso.lock() {
-            *r = Reuso { dono: generation, livre: None };
+            *r = Reuso { dono: generation, tamanho, livre: None };
         }
         Self(shared)
     }
@@ -363,6 +374,7 @@ fn run(rx: mpsc::Receiver<Cmd>, shared: Arc<Shared>) {
     let Some(dir) = root() else { return };
     // Quem já tinha a pasta grande de antes do teto: cabe nele na primeira abertura.
     podar(&dir, CACHE_MAX);
+    let mut podada = Instant::now();
     let mut next: Option<Cmd> = None;
     loop {
         let cmd = match next.take() {
@@ -376,6 +388,11 @@ fn run(rx: mpsc::Receiver<Cmd>, shared: Arc<Shared>) {
             Cmd::Stop => continue,
             Cmd::Show(item, generation) => (item, generation),
         };
+        // O Matrix fica dias aberto: o prazo dos vídeos também vence sem reabrir.
+        if podada.elapsed() > Duration::from_secs(6 * 3600) {
+            podar(&dir, CACHE_MAX);
+            podada = Instant::now();
+        }
         let result = match &item {
             Item::Shot(url) => show_shot(&rt, &client, &dir, url).map(|quadro| shared.publish(generation, quadro)),
             Item::Trailer(url) => play_trailer(&rt, &client, &dir, url, false, generation, &shared, &rx, &mut next),
@@ -483,24 +500,24 @@ fn abrir_captura(bytes: &[u8]) -> Result<Quadro, String> {
     Ok(Quadro { bgra, w, h })
 }
 
-/// O maior retângulo com a proporção da imagem dentro de W×H, centrado (lados pares).
-fn fit(w: usize, h: usize) -> (usize, usize, usize, usize) {
+/// O maior retângulo com a proporção da imagem dentro da tela, centrado (lados pares).
+fn fit(w: usize, h: usize, tela: (usize, usize)) -> (usize, usize, usize, usize) {
     if w == 0 || h == 0 {
-        return (0, 0, W as usize, H as usize);
+        return (0, 0, tela.0, tela.1);
     }
-    let (mut tw, mut th) = (W as usize, H as usize);
+    let (mut tw, mut th) = tela;
     if w * th > h * tw {
         th = (tw * h / w).max(2) & !1;
     } else {
         tw = (th * w / h).max(2) & !1;
     }
-    ((W as usize - tw) / 2, (H as usize - th) / 2, tw, th)
+    ((tela.0 - tw) / 2, (tela.1 - th) / 2, tw, th)
 }
 
-/// O menor tamanho com a proporção da imagem que enche W×H (lados pares). O canto é zero:
+/// O menor tamanho com a proporção da imagem que enche a tela (lados pares). O canto é zero:
 /// quem corta a sobra é `copy_frame`.
-fn cobre(w: usize, h: usize) -> (usize, usize, usize, usize) {
-    let (bw, bh) = (W as usize, H as usize);
+fn cobre(w: usize, h: usize, tela: (usize, usize)) -> (usize, usize, usize, usize) {
+    let (bw, bh) = tela;
     if w == 0 || h == 0 {
         return (0, 0, bw, bh);
     }
@@ -511,12 +528,13 @@ fn cobre(w: usize, h: usize) -> (usize, usize, usize, usize) {
 /// Uma foto qualquer inteira na textura, com barras pretas, sem esticar.
 fn fit_image(bytes: &[u8]) -> Result<Vec<u8>, String> {
     let (w, h) = crate::covers::image_size(bytes).map_err(|e| format!("imagem: {e}"))?;
-    let (x0, y0, tw, th) = fit(w as usize, h as usize);
+    let (x0, y0, tw, th) = fit(w as usize, h as usize, (W as usize, H as usize));
     let rgba = crate::covers::decode_to_rgba(bytes, tw as u32, th as u32).map_err(|e| format!("imagem: {e}"))?;
-    let mut out = vec![0u8; PITCH * H as usize];
+    let pitch = W as usize * 4;
+    let mut out = vec![0u8; pitch * H as usize];
     for y in 0..th {
         let src = &rgba[y * tw * 4..(y + 1) * tw * 4];
-        let dst = &mut out[(y0 + y) * PITCH + x0 * 4..(y0 + y) * PITCH + (x0 + tw) * 4];
+        let dst = &mut out[(y0 + y) * pitch + x0 * 4..(y0 + y) * pitch + (x0 + tw) * 4];
         for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
             d.copy_from_slice(&[s[2], s[1], s[0], 255]);
         }
@@ -548,9 +566,9 @@ fn iso_seconds(value: &str) -> Option<f64> {
     Some(total)
 }
 
-/// Os endereços do início e dos pedaços da versão de vídeo mais perto de 720p, ou do som
+/// Os endereços do início e dos pedaços da versão de vídeo mais perto de `alvo` linhas, ou do som
 /// (`tipo` é o `contentType` do manifesto).
-fn dash_plan(mpd: &str, mpd_url: &str, tipo: &str) -> Result<Vec<String>, String> {
+fn dash_plan(mpd: &str, mpd_url: &str, tipo: &str, alvo: u32) -> Result<Vec<String>, String> {
     // `attr` já procura o primeiro ` nome="` do texto; cortar um byte antes do achado
     // caía no meio de uma letra acentuada (e no zero, abaixo do começo).
     let total = attr(mpd, "mediaPresentationDuration").and_then(iso_seconds)
@@ -559,8 +577,8 @@ fn dash_plan(mpd: &str, mpd_url: &str, tipo: &str) -> Result<Vec<String>, String
     let mut best: Option<(&str, u32)> = None;
     for rep in video.split("<Representation").skip(1) {
         let tag = &rep[..rep.find('>').unwrap_or(rep.len())];
-        let Some(height) = attr(tag, "height").and_then(|h| h.parse::<u32>().ok()).or((tipo != "video").then_some(H)) else { continue };
-        let score = |h: u32| if h <= H { H - h } else { (h - H) * 4 };
+        let Some(height) = attr(tag, "height").and_then(|h| h.parse::<u32>().ok()).or((tipo != "video").then_some(alvo)) else { continue };
+        let score = |h: u32| if h <= alvo { alvo - h } else { (h - alvo) * 4 };
         if best.is_none_or(|(_, b)| score(height) < score(b)) {
             best = Some((rep, height));
         }
@@ -622,20 +640,13 @@ fn play_trailer(
     rx: &mpsc::Receiver<Cmd>,
     next: &mut Option<Cmd>,
 ) -> Result<(), String> {
-    let path = dir.join(cache_name(mpd_url, "mp4"));
-    // Outro pedido no meio do caminho: guarda e sai, sem erro.
-    let interrupted = |next: &mut Option<Cmd>| {
-        if let Ok(cmd) = rx.try_recv() {
-            *next = Some(cmd);
-            return true;
-        }
-        !shared.current(generation)
-    };
+    // Com som é o fundo da tela inteira, em alta; o da ficha e o da capa, pequenos, em 720p.
+    let path = dir.join(cache_name(mpd_url, if com_som { "alta.mp4" } else { "mp4" }));
     let som = dir.join(cache_name(mpd_url, "som.mp4"));
     // O som que falta não segura o vídeo: sem ele, toca mudo.
     let faixas = [("video", &path), ("audio", &som)];
     for (tipo, path) in faixas.into_iter().take(1 + com_som as usize).filter(|(_, p)| !p.exists()) {
-        match baixar_faixa(rt, client, mpd_url, tipo, path, || interrupted(next)) {
+        match baixar_faixa(rt, client, mpd_url, tipo, com_som, path, || shared.current(generation)) {
             Ok(true) => {}
             Ok(false) => return Ok(()),
             Err(e) if tipo == "audio" => eprintln!("midia: som do trailer: {e}"),
@@ -672,10 +683,21 @@ fn play_micro(
     rx: &mpsc::Receiver<Cmd>,
     next: &mut Option<Cmd>,
 ) -> Result<(), String> {
-    let url = endereco_micro(mpd_url).ok_or("endereço do manifesto")?;
-    let path = dir.join(cache_name(&url, "mp4"));
+    let mut path = dir.join(cache_name(mpd_url, "trecho.mp4"));
     if !path.exists() {
-        gravar(&path, &rt.block_on(get(client, &url, MAX_TRAILER))?)?;
+        match baixar_trecho(rt, client, mpd_url, &path, || shared.current(generation)) {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
+            // Sem o trecho em alta, o micro trailer da loja (480p) ainda serve.
+            Err(e) => {
+                eprintln!("midia: trecho em alta: {e}");
+                let url = endereco_micro(mpd_url).ok_or("endereço do manifesto")?;
+                path = dir.join(cache_name(&url, "mp4"));
+                if !path.exists() {
+                    gravar(&path, &rt.block_on(get(client, &url, MAX_TRAILER))?)?;
+                }
+            }
+        }
     }
     tocar(&path);
     loop {
@@ -701,16 +723,19 @@ fn gravar(path: &Path, bytes: &[u8]) -> Result<(), String> {
  * da Home), de 20 a 160 MB cada, e sem teto a pasta crescia um trailer por jogo olhado,
  * para sempre: dezenas de gigas em semanas de uso. Passando do teto, saem os usados há
  * mais tempo (`tocar` marca o uso). */
-const CACHE_MAX: u64 = 2 * 1024 * 1024 * 1024;
+const CACHE_MAX: u64 = 4 * 1024 * 1024 * 1024;
+/// Um vídeo que ninguém vê há este tempo sai, mesmo com espaço sobrando.
+const VALIDADE: Duration = Duration::from_secs(7 * 24 * 3600);
 
 /// O arquivo é desta mídia (`cache_name`, ou a sobra de um `gravar` interrompido)? A pasta
 /// é dividida com as artes da ficha, os logos e as marcas de falta, que não são daqui.
 fn da_midia(nome: &str) -> bool {
     let Some((base, ext)) = nome.split_once('.') else { return false };
-    base.len() == 16 && base.bytes().all(|b| b.is_ascii_hexdigit()) && (matches!(ext, "mp4" | "som.mp4" | "jpg" | "part") || ext.ends_with(".part"))
+    base.len() == 16 && base.bytes().all(|b| b.is_ascii_hexdigit()) && (matches!(ext, "mp4" | "alta.mp4" | "trecho.mp4" | "som.mp4" | "jpg" | "part") || ext.ends_with(".part"))
 }
 
-/// Apaga os arquivos da mídia usados há mais tempo até o total caber em `limite`.
+/// Apaga os vídeos vencidos e, depois, os arquivos usados há mais tempo até o total caber
+/// em `limite`.
 fn podar(dir: &Path, limite: u64) {
     let Ok(entradas) = std::fs::read_dir(dir) else { return };
     let mut arquivos: Vec<(std::time::SystemTime, u64, PathBuf)> = entradas
@@ -721,6 +746,11 @@ fn podar(dir: &Path, limite: u64) {
             m.is_file().then(|| (m.modified().unwrap_or(std::time::UNIX_EPOCH), m.len(), e.path()))
         })
         .collect();
+    let agora = std::time::SystemTime::now();
+    arquivos.retain(|(usado, _, caminho)| {
+        let vencido = caminho.extension().is_some_and(|e| e != "jpg") && agora.duration_since(*usado).is_ok_and(|d| d > VALIDADE);
+        !(vencido && std::fs::remove_file(caminho).is_ok())
+    });
     let mut total: u64 = arquivos.iter().map(|a| a.1).sum();
     if total <= limite {
         return;
@@ -744,20 +774,49 @@ fn tocar(path: &Path) {
     }
 }
 
-/// Uma faixa do trailer (vídeo ou som) inteira no disco. `false`: chegou outro pedido.
-fn baixar_faixa(rt: &tokio::runtime::Runtime, client: &reqwest::Client, mpd_url: &str, tipo: &str, path: &Path, mut interrupted: impl FnMut() -> bool) -> Result<bool, String> {
-    let mpd = String::from_utf8(rt.block_on(get(client, mpd_url, 1024 * 1024))?).map_err(|_| "manifesto ilegível")?;
-    let urls = dash_plan(&mpd, mpd_url, tipo)?;
-    let mut file = Vec::with_capacity(24 * 1024 * 1024);
-    for (n, url) in urls.iter().enumerate() {
-        if interrupted() {
-            return Ok(false);
+/// Vários endereços ao mesmo tempo, na ordem pedida. `None`: chegou outro pedido, e o que
+/// faltava é largado na hora (andar pela fileira não espera o vídeo de quem já passou).
+fn baixar_juntos(rt: &tokio::runtime::Runtime, client: &reqwest::Client, urls: &[String], ainda: impl Fn() -> bool) -> Option<Vec<Result<Vec<u8>, String>>> {
+    rt.block_on(async {
+        let mut idas = tokio::task::JoinSet::new();
+        for (n, url) in urls.iter().cloned().enumerate() {
+            let client = client.clone();
+            idas.spawn(async move { (n, get(&client, &url, MAX_TRAILER).await) });
         }
-        match rt.block_on(get(client, url, MAX_TRAILER)) {
-            Ok(part) => file.extend_from_slice(&part),
-            // Um pedaço a mais no fim (duração arredondada para cima) pode não existir.
-            Err(_) if n + 1 == urls.len() && n > 1 => break,
-            Err(e) => return Err(e),
+        let mut partes: Vec<Result<Vec<u8>, String>> = urls.iter().map(|_| Err("rede: não veio".into())).collect();
+        while !idas.is_empty() {
+            if !ainda() {
+                return None;
+            }
+            if let Ok(Some(Ok((n, r)))) = tokio::time::timeout(Duration::from_millis(50), idas.join_next()).await {
+                partes[n] = r;
+            }
+        }
+        Some(partes)
+    })
+}
+
+fn manifesto(rt: &tokio::runtime::Runtime, client: &reqwest::Client, mpd_url: &str) -> Result<String, String> {
+    String::from_utf8(rt.block_on(get(client, mpd_url, 1024 * 1024))?).map_err(|_| "manifesto ilegível".into())
+}
+
+/// Uma faixa do trailer (vídeo ou som) inteira no disco. `false`: chegou outro pedido.
+fn baixar_faixa(rt: &tokio::runtime::Runtime, client: &reqwest::Client, mpd_url: &str, tipo: &str, alta: bool, path: &Path, ainda: impl Fn() -> bool) -> Result<bool, String> {
+    let mpd = manifesto(rt, client, mpd_url)?;
+    let curto = attr(&mpd, "mediaPresentationDuration").and_then(iso_seconds).is_some_and(|s| s <= ALTA_ATE_S);
+    let urls = dash_plan(&mpd, mpd_url, tipo, if alta && curto { ALTA.1 as u32 } else { H })?;
+    let mut file = Vec::with_capacity(24 * 1024 * 1024);
+    let mut n = 0;
+    for lote in urls.chunks(6) {
+        let Some(partes) = baixar_juntos(rt, client, lote, &ainda) else { return Ok(false) };
+        for parte in partes {
+            n += 1;
+            match parte {
+                Ok(parte) => file.extend_from_slice(&parte),
+                // Um pedaço a mais no fim (duração arredondada para cima) pode não existir.
+                Err(_) if n == urls.len() && n > 2 => break,
+                Err(e) => return Err(e),
+            }
         }
         if file.len() > MAX_TRAILER {
             return Err("trailer grande demais".into());
@@ -767,9 +826,41 @@ fn baixar_faixa(rt: &tokio::runtime::Runtime, client: &reqwest::Client, mpd_url:
     Ok(true)
 }
 
+/// Os pedaços do trailer que viram o fundo curto: quatro, espalhados, longe do começo (a
+/// classificação etária) e do fim (o logotipo). `total` não conta o início, que é o zero.
+fn pedacos_do_trecho(total: usize) -> Vec<usize> {
+    if total <= 4 { (1..=total).collect() } else { (0..4).map(|k| 1 + total * (2 * k + 1) / 8).collect() }
+}
+
+/* O MICRO TRAILER DA LOJA TEM 854×480, e na TV 4K o fundo saía borrado. O manifesto do mesmo
+ * trailer tem 1080p em pedaços de três segundos que se bastam: quatro deles dão os doze
+ * segundos que o fundo mostra, por uns 9 MB, sem baixar o trailer inteiro. */
+fn baixar_trecho(rt: &tokio::runtime::Runtime, client: &reqwest::Client, mpd_url: &str, path: &Path, ainda: impl Fn() -> bool) -> Result<bool, String> {
+    let urls = dash_plan(&manifesto(rt, client, mpd_url)?, mpd_url, "video", ALTA.1 as u32)?;
+    let pedidos: Vec<String> = std::iter::once(0).chain(pedacos_do_trecho(urls.len() - 1)).map(|i| urls[i].clone()).collect();
+    let Some(partes) = baixar_juntos(rt, client, &pedidos, ainda) else { return Ok(false) };
+    let mut file = Vec::new();
+    for (n, parte) in partes.into_iter().enumerate() {
+        match parte {
+            Ok(parte) => file.extend_from_slice(&parte),
+            // O último de um trailer curtinho pode não existir; os outros têm de vir.
+            Err(_) if n + 1 == pedidos.len() && n > 1 => {}
+            Err(e) => return Err(e),
+        }
+    }
+    gravar(path, &file)?;
+    Ok(true)
+}
+
+/// O tempo que falta num vídeo feito de trechos: entre um e outro o relógio dele salta, e o
+/// fundo ficaria parado esperando. Devolve quanto descontar.
+fn salto(antes: Option<i64>, ts: i64) -> i64 {
+    antes.map_or(0, |a| if ts - a > 10_000_000 { ts - a - 166_667 } else { 0 })
+}
+
 /// Toca o arquivo uma vez. Devolve `true` se foi interrompido por outro pedido.
 /// Com `sound`, o som desse arquivo (o próprio vídeo, ou a faixa à parte) sai junto.
-/// Com `cobrir` (o fundo do PS5ish), o quadro enche a textura e a sobra é cortada, como o
+/// Com `cobrir` (o fundo do PS5ish e do Xbox, em alta), o quadro enche a textura e a sobra é cortada, como o
 /// `UniformToFill` do original; sem, entra inteiro, com barras.
 fn decode_once(path: &Path, generation: u64, shared: &Shared, rx: &mpsc::Receiver<Cmd>, next: &mut Option<Cmd>, sound: Option<&Path>, cobrir: bool) -> Result<bool, String> {
     let mf = |e: windows::core::Error| format!("vídeo: {e}");
@@ -791,7 +882,9 @@ fn decode_once(path: &Path, generation: u64, shared: &Shared, rx: &mpsc::Receive
         let turn = (360 - native.GetUINT32(&MF_MT_VIDEO_ROTATION).unwrap_or(0) % 360) % 360;
         let (dw, dh) = if turn % 180 == 90 { (nh, nw) } else { (nw, nh) };
         let cobrir = cobrir && turn == 0;
-        let rect = if cobrir { cobre(dw, dh) } else { fit(dw, dh) };
+        let tela = if cobrir && (nw > W as usize || nh > H as usize) { ALTA } else { (W as usize, H as usize) };
+        let folha = tela.0 * tela.1 * 4;
+        let rect = if cobrir { cobre(dw, dh, tela) } else { fit(dw, dh, tela) };
         let wanted = MFCreateMediaType().map_err(mf)?;
         wanted.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(mf)?;
         wanted.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32).map_err(mf)?;
@@ -805,13 +898,14 @@ fn decode_once(path: &Path, generation: u64, shared: &Shared, rx: &mpsc::Receive
         let size = actual.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(((ask.0 as u64) << 32) | ask.1 as u64);
         let (fw, fh) = ((size >> 32) as usize, (size & 0xffff_ffff) as usize);
         let default_stride = actual.GetUINT32(&MF_MT_DEFAULT_STRIDE).map(|v| v as i32).unwrap_or(fw as i32 * 4);
-        let place = Place { x0: rect.0, y0: rect.1, w: rect.2, h: rect.3, turn };
+        let place = Place { x0: rect.0, y0: rect.1, w: rect.2, h: rect.3, turn, tela };
         let _audio = sound.map(|som| crate::midia_som::Som::abrir(som, shared.paused.clone(), shared.volume.clone()));
         // A folha guardada são 3,7 MB a mais entre um quadro e outro: só onde as threads a menos
         // já devolveram muito mais que isso.
-        let _tocando = menor.then(|| Tocando::novo(shared, generation));
+        let _tocando = (menor || tela == ALTA).then(|| Tocando::novo(shared, generation, folha));
         let mut started = Instant::now();
         let mut first_ts: Option<i64> = None;
+        let mut antes: Option<i64> = None;
         loop {
             // Parado: o relógio do vídeo para junto (o som para sozinho).
             if shared.paused.load(Ordering::Acquire) {
@@ -844,7 +938,11 @@ fn decode_once(path: &Path, generation: u64, shared: &Shared, rx: &mpsc::Receive
                 return Ok(false);
             }
             let Some(sample) = sample else { continue };
-            let t0 = *first_ts.get_or_insert(ts);
+            let t0 = first_ts.get_or_insert(ts);
+            if cobrir {
+                *t0 += salto(antes.replace(ts), ts);
+            }
+            let t0 = *t0;
             let due = started + Duration::from_nanos(((ts - t0).max(0) as u64) * 100);
             let now = Instant::now();
             // Atrasado demais (a máquina engasgou): este quadro não vale a cópia.
@@ -865,7 +963,7 @@ fn decode_once(path: &Path, generation: u64, shared: &Shared, rx: &mpsc::Receive
                 return Ok(true);
             }
             let buffer = sample.ConvertToContiguousBuffer().map_err(mf)?;
-            let mut out = shared.folha();
+            let mut out = shared.folha(folha);
             if let Ok(two_d) = buffer.cast::<IMF2DBuffer>() {
                 let mut scan0 = std::ptr::null_mut();
                 let mut pitch = 0i32;
@@ -885,7 +983,7 @@ fn decode_once(path: &Path, generation: u64, shared: &Shared, rx: &mpsc::Receive
                 }
                 let _ = buffer.Unlock();
             }
-            shared.publish(generation, Quadro::de_video(out));
+            shared.publish(generation, Quadro::da_tela(out, tela));
         }
     }
 }
@@ -938,21 +1036,25 @@ struct Place {
     w: usize,
     h: usize,
     turn: u32,
+    /// O tamanho da saída inteira.
+    tela: (usize, usize),
 }
 
-/// Copia um quadro BGRX para o retângulo da saída de W×H (o resto fica preto). No
+/// Copia um quadro BGRX para o retângulo da saída (o resto fica preto). No
 /// tamanho certo e sem giro, linha a linha; senão, pelo vizinho mais próximo.
 unsafe fn copy_frame(scan0: *const u8, pitch: isize, fw: usize, fh: usize, out: &mut [u8], at: Place) {
     if scan0.is_null() || fw == 0 || fh == 0 || at.w == 0 || at.h == 0 {
         return;
     }
+    let (tw, th) = at.tela;
+    let passo = tw * 4;
     // Maior que a textura (`cobre`): só o meio dele entra.
-    if at.turn == 0 && (at.w > W as usize || at.h > H as usize) {
-        let (cx, cy) = ((at.w - W as usize) / 2, (at.h - H as usize) / 2);
-        for y in 0..H as usize {
+    if at.turn == 0 && (at.w > tw || at.h > th) {
+        let (cx, cy) = ((at.w - tw) / 2, (at.h - th) / 2);
+        for y in 0..th {
             let sy = ((y + cy) * fh / at.h).min(fh - 1);
             let src = scan0.offset(pitch * sy as isize);
-            let row = &mut out[y * PITCH..y * PITCH + W as usize * 4];
+            let row = &mut out[y * passo..y * passo + tw * 4];
             if fw == at.w {
                 copia_opaca(src.add(cx * 4), row);
             } else {
@@ -968,7 +1070,7 @@ unsafe fn copy_frame(scan0: *const u8, pitch: isize, fw: usize, fh: usize, out: 
     if at.turn == 0 && fw == at.w && fh == at.h {
         for y in 0..fh {
             let src = scan0.offset(pitch * y as isize);
-            let row = &mut out[(at.y0 + y) * PITCH + at.x0 * 4..(at.y0 + y) * PITCH + (at.x0 + fw) * 4];
+            let row = &mut out[(at.y0 + y) * passo + at.x0 * 4..(at.y0 + y) * passo + (at.x0 + fw) * 4];
             copia_opaca(src, row);
         }
         return;
@@ -983,7 +1085,7 @@ unsafe fn copy_frame(scan0: *const u8, pitch: isize, fw: usize, fh: usize, out: 
                 _ => (x * fw / at.w, y * fh / at.h),
             };
             let (sx, sy) = (sx.min(fw - 1), sy.min(fh - 1));
-            let dst = (at.y0 + y) * PITCH + (at.x0 + x) * 4;
+            let dst = (at.y0 + y) * passo + (at.x0 + x) * 4;
             std::ptr::copy_nonoverlapping(scan0.offset(pitch * sy as isize).add(sx * 4), out.as_mut_ptr().add(dst), 4);
             out[dst + 3] = 255;
         }
@@ -1119,6 +1221,7 @@ impl MediaTexture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const TELA: (usize, usize) = (W as usize, H as usize);
 
     #[test]
     fn manifesto_do_xbox_com_linha_do_tempo() {
@@ -1128,7 +1231,7 @@ mod tests {
 <SegmentTemplate media="Video/2/segment_$Number$.cmfv" initialization="Video/2/init.cmfi" timescale="1000">
 <SegmentTimeline><S t="0" d="7000" r="3"/><S t="28000" d="4199"/></SegmentTimeline></SegmentTemplate></Representation>
 </AdaptationSet></Period></MPD>"#;
-        let urls = dash_plan(mpd, "https://cdn.trailers.xboxservices.com/x/manifest.mpd", "video").unwrap();
+        let urls = dash_plan(mpd, "https://cdn.trailers.xboxservices.com/x/manifest.mpd", "video", H).unwrap();
         assert_eq!(urls.len(), 6, "o início e 5 pedaços");
         assert_eq!(urls[0], "https://cdn.trailers.xboxservices.com/x/Video/2/init.cmfi");
         assert_eq!(urls[1], "https://cdn.trailers.xboxservices.com/x/Video/2/segment_1.cmfv");
@@ -1142,7 +1245,7 @@ mod tests {
 <Representation id="0" width="1920" height="1080"><SegmentTemplate timescale="1000000" duration="3000000" initialization="dash_h264/init-stream$RepresentationID$.m4s" media="dash_h264/chunk-stream$RepresentationID$-$Number%05d$.m4s" startNumber="1"></SegmentTemplate></Representation>
 <Representation id="1" width="1280" height="720"><SegmentTemplate timescale="1000000" duration="3000000" initialization="dash_h264/init-stream$RepresentationID$.m4s" media="dash_h264/chunk-stream$RepresentationID$-$Number%05d$.m4s" startNumber="1"></SegmentTemplate></Representation>
 </AdaptationSet><AdaptationSet id="1" contentType="audio"></AdaptationSet></Period></MPD>"#;
-        let urls = dash_plan(mpd, "https://v.example/t/1/dash_h264.mpd?t=9", "video").unwrap();
+        let urls = dash_plan(mpd, "https://v.example/t/1/dash_h264.mpd?t=9", "video", H).unwrap();
         assert_eq!(urls[0], "https://v.example/t/1/dash_h264/init-stream1.m4s");
         assert_eq!(urls[1], "https://v.example/t/1/dash_h264/chunk-stream1-00001.m4s");
         assert_eq!(urls.len(), 1 + 17);
@@ -1152,15 +1255,15 @@ mod tests {
     #[test]
     fn o_video_de_fundo_enche_a_tela_e_corta_a_sobra() {
         for (w, h) in [(1920, 1080), (600, 338), (2560, 1080), (640, 480), (720, 1280)] {
-            let (_, _, tw, th) = cobre(w, h);
+            let (_, _, tw, th) = cobre(w, h, TELA);
             assert!(tw >= W as usize && th >= H as usize && (tw == W as usize || th == H as usize), "{w}x{h}: {tw}x{th}");
         }
-        assert_eq!(cobre(1920, 1080), (0, 0, W as usize, H as usize));
+        assert_eq!(cobre(1920, 1080, TELA), (0, 0, W as usize, H as usize));
         // Cada coluna com a sua cor: nenhuma borda preta, e o meio continua no meio.
-        let (_, _, tw, th) = cobre(2560, 1080);
+        let (_, _, tw, th) = cobre(2560, 1080, TELA);
         let quadro: Vec<u8> = (0..tw * th).flat_map(|i| [10 + ((i % tw) * 200 / tw) as u8, 50, 60, 0]).collect();
         let mut out = vec![0u8; PITCH * H as usize];
-        unsafe { copy_frame(quadro.as_ptr(), tw as isize * 4, tw, th, &mut out, Place { x0: 0, y0: 0, w: tw, h: th, turn: 0 }) };
+        unsafe { copy_frame(quadro.as_ptr(), tw as isize * 4, tw, th, &mut out, Place { x0: 0, y0: 0, w: tw, h: th, turn: 0, tela: TELA }) };
         let em = |x: usize, y: usize| out[y * PITCH + x * 4];
         assert!(em(0, 0) > 10 && em(W as usize - 1, H as usize - 1) > em(0, 0));
         assert!((em(W as usize / 2, 300) as i32 - 110).abs() <= 1);
@@ -1172,7 +1275,7 @@ mod tests {
     fn a_copia_opaca_e_a_mesma_de_antes() {
         for (w, h) in [(854usize, 480usize), (1280, 720), (434, 244), (2, 2), (1280, 536)] {
             let quadro: Vec<u8> = (0..w * h * 4).map(|i| (i as u32).wrapping_mul(2654435761).to_le_bytes()[3]).collect();
-            let r = Place { x0: (W as usize - w) / 2, y0: (H as usize - h) / 2, w, h, turn: 0 };
+            let r = Place { x0: (W as usize - w) / 2, y0: (H as usize - h) / 2, w, h, turn: 0, tela: TELA };
             let mut antes = vec![7u8; PITCH * H as usize];
             for y in 0..h {
                 let de = (r.y0 + y) * PITCH + r.x0 * 4;
@@ -1196,8 +1299,8 @@ mod tests {
         p.devolver(Quadro::de_video(vec![1; PITCH * H as usize]));
         assert!(livre().is_none());
         {
-            let _t = Tocando::novo(s, 3);
-            let a = s.folha();
+            let _t = Tocando::novo(s, 3, PITCH * H as usize);
+            let a = s.folha(PITCH * H as usize);
             assert!(a.len() == PITCH * H as usize && a.iter().all(|v| *v == 0), "a primeira é toda preta");
             let onde = a.as_ptr() as usize;
             s.publish(3, Quadro::de_video(a));
@@ -1206,14 +1309,14 @@ mod tests {
             // Um só fica: o segundo devolvido é solto.
             p.devolver(Quadro::de_video(vec![2; PITCH * H as usize]));
             assert_eq!(livre(), Some(onde));
-            let b = s.folha();
+            let b = s.folha(PITCH * H as usize);
             assert_eq!(b.as_ptr() as usize, onde);
             // Publicado por cima de um que a tela não leu: o não lido volta sem passar por ela.
             s.publish(3, Quadro::de_video(b));
             s.publish(3, Quadro::de_video(vec![0; PITCH * H as usize]));
             assert_eq!(livre(), Some(onde));
             // De outro vídeo, ou de outro tamanho (uma captura): não serve.
-            s.folha();
+            s.folha(PITCH * H as usize);
             s.devolver(2, Quadro::de_video(vec![0; PITCH * H as usize]));
             p.devolver(Quadro { bgra: vec![0; 64], w: 4, h: 4 });
             assert!(livre().is_none());
@@ -1282,9 +1385,65 @@ mod tests {
         let mpd = r#"<MPD mediaPresentationDuration="PT5S"><AdaptationSet id="0" contentType="video"></AdaptationSet>
 <AdaptationSet id="1" contentType="audio"><Representation id="4" bandwidth="128000"><SegmentTemplate timescale="1" duration="3" initialization="dash_h264/init-stream$RepresentationID$.m4s" media="dash_h264/chunk-stream$RepresentationID$-$Number%05d$.m4s" startNumber="1"></SegmentTemplate></Representation></AdaptationSet></MPD>"#;
         let url = "https://v.example/t/1/dash_h264.mpd?t=9";
-        let urls = dash_plan(mpd, url, "audio").unwrap();
+        let urls = dash_plan(mpd, url, "audio", H).unwrap();
         assert_eq!(urls, ["https://v.example/t/1/dash_h264/init-stream4.m4s", "https://v.example/t/1/dash_h264/chunk-stream4-00001.m4s", "https://v.example/t/1/dash_h264/chunk-stream4-00002.m4s"]);
         assert_eq!(endereco_micro(url).as_deref(), Some("https://v.example/t/1/microtrailer.mp4"));
+    }
+
+    /// O fundo pede 1080p, e o trecho fica no miolo do trailer.
+    #[test]
+    fn o_fundo_e_em_alta_e_do_miolo_do_trailer() {
+        let rep = |id: u32, h: u32| format!(r#"<Representation id="{id}" height="{h}"><SegmentTemplate timescale="1" duration="3" initialization="i$RepresentationID$" media="c$RepresentationID$-$Number$"></SegmentTemplate></Representation>"#);
+        let mpd = format!(r#"<MPD mediaPresentationDuration="PT30S"><AdaptationSet contentType="video">{}{}{}</AdaptationSet></MPD>"#, rep(0, 1080), rep(1, 720), rep(2, 480));
+        let u = |alvo| dash_plan(&mpd, "https://v/a.mpd", "video", alvo).unwrap()[0].clone();
+        assert_eq!((u(1080), u(720)), ("https://v/i0".into(), "https://v/i1".into()));
+        assert_eq!(pedacos_do_trecho(10), [2, 4, 7, 9]);
+        assert_eq!(pedacos_do_trecho(3), [1, 2, 3]);
+        for n in 1..=160 {
+            let p = pedacos_do_trecho(n);
+            assert!(p.windows(2).all(|w| w[0] < w[1]) && *p.last().unwrap() <= n && p[0] >= 1, "{n}: {p:?}");
+        }
+        // De um trecho ao outro não há espera; dentro dele, o relógio é o do vídeo.
+        assert_eq!((salto(None, 60_000_000), salto(Some(0), 333_333), salto(Some(0), 120_000_000)), (0, 0, 119_833_333));
+    }
+
+    /// Trailers de verdade, do download ao quadro: `-- --ignored fundo_em_alta_de_verdade --nocapture`.
+    #[test]
+    #[ignore]
+    fn fundo_em_alta_de_verdade() {
+        let cpu = || unsafe {
+            use windows::Win32::{Foundation::FILETIME, System::Threading::{GetCurrentProcess, GetProcessTimes}};
+            let mut t = [FILETIME::default(); 4];
+            let [a, b, c, d] = &mut t;
+            GetProcessTimes(GetCurrentProcess(), a, b, c, d).unwrap();
+            [t[2], t[3]].iter().map(|f| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) as f64 / 1e4).sum::<f64>()
+        };
+        let mut p = Player::start();
+        for url in std::env::var("FUNDOS").unwrap().split_whitespace() {
+            for item in [Item::Micro(url.into()), Item::TrailerSom(url.into())] {
+                p.set_volume(0.0);
+                let ini = Instant::now();
+                p.show(Some(item.clone()));
+                let mut chegadas: Vec<Instant> = Vec::new();
+                let (mut tam, mut c0) = ((0, 0), 0.0);
+                while chegadas.first().map_or(ini.elapsed().as_secs() < 60, |t| t.elapsed().as_secs_f32() < 14.0) && p.status() != Status::Failed {
+                    if let Some(q) = p.take() {
+                        if chegadas.is_empty() { c0 = cpu(); }
+                        chegadas.push(Instant::now());
+                        tam = (q.w, q.h);
+                        if chegadas.len() == 200 {
+                            if let Ok(d) = std::env::var("FUNDOS_FOTOS") { std::fs::write(format!("{d}/{}-{}.bgra", cache_name(url, "x"), matches!(item, Item::Micro(_))), &q.bgra).unwrap(); }
+                        }
+                        p.devolver(q);
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let maior = chegadas.windows(2).map(|w| (w[1] - w[0]).as_millis()).max().unwrap_or(0);
+                let nome = if matches!(item, Item::Micro(_)) { "trecho" } else { "trailer" };
+                println!("{nome}: {tam:?} primeiro {:?} ms, {:.1} q/s, maior espera {maior} ms, {:.0}% de um nucleo", chegadas.first().map(|t| (*t - ini).as_millis()), chegadas.len() as f64 / 14.0, (cpu() - c0) / 140.0);
+                assert!(!chegadas.is_empty());
+            }
+        }
     }
 
     #[test]
@@ -1297,8 +1456,8 @@ mod tests {
     /// Manifesto torto (a duração colada numa letra acentuada) não derruba o programa.
     #[test]
     fn manifesto_torto_nao_derruba() {
-        assert!(dash_plan("émediaPresentationDuration=\"PT5S\"", "https://v.example/a.mpd", "video").is_err());
-        assert!(dash_plan("mediaPresentationDuration=\"PT5S\"", "https://v.example/a.mpd", "video").is_err());
+        assert!(dash_plan("émediaPresentationDuration=\"PT5S\"", "https://v.example/a.mpd", "video", H).is_err());
+        assert!(dash_plan("mediaPresentationDuration=\"PT5S\"", "https://v.example/a.mpd", "video", H).is_err());
     }
 
     /// A pasta da mídia cabe no teto, os usados há mais tempo saem primeiro, e o que não é
@@ -1391,7 +1550,12 @@ mod tests {
         tocar(&velho);
         podar(&dir, 250);
         assert!(velho.exists() && novo.exists() && !meio.exists() && arte.exists());
+        // Sete dias sem ninguém ver: o vídeo sai mesmo cabendo; a captura e a arte ficam.
+        let dia = 24 * 3600;
+        let (vencido, trecho) = (arquivo("000000000000000d.alta.mp4", 7 * dia + 60), arquivo("000000000000000e.trecho.mp4", 8 * dia));
+        let (quase, foto) = (arquivo("000000000000000f.trecho.mp4", 7 * dia - 60), arquivo("00000000000000aa.jpg", 30 * dia));
         podar(&dir, 1000);
+        assert!(!vencido.exists() && !trecho.exists() && quase.exists() && foto.exists() && arte.exists());
         assert!(velho.exists() && novo.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1399,5 +1563,5 @@ mod tests {
 
 #[cfg(test)]
 pub(crate) fn plano_para_teste(mpd: &str, url: &str) -> Vec<String> {
-    dash_plan(mpd, url, "video").unwrap_or_default()
+    dash_plan(mpd, url, "video", H).unwrap_or_default()
 }

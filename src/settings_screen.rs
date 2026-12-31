@@ -544,7 +544,7 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
         ),
         (Section::Temas, i) if i == crate::temas::Tema::TODOS.len() => (
             "Micro trailer no fundo",
-            "PS5ish e Xbox: um vídeo curto e mudo atrás do jogo em destaque, indo e voltando com a arte.",
+            "PS5ish e Xbox: trechos curtos do trailer em 1080p, sem som, indo e voltando com a arte.",
             icon::VIDEO,
             End::Toggle(ui.ps5_video == crate::temas::VideoFundo::Micro),
         ),
