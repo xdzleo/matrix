@@ -1868,6 +1868,8 @@ pub struct UiState {
     pub download_juntos: usize,
     /// Qual secao das configuracoes esta aberta.
     pub settings_section: usize,
+    /// A página das Configurações no tema Matrix (`ajustes_matrix`). `None`: nunca abriram.
+    pub ajustes_pagina: Option<usize>,
     /// Qual acao da secao esta em foco.
     pub settings_action: usize,
     /// O que a pessoa digitou na busca das Configurações (tema Xbox).
@@ -2231,6 +2233,7 @@ impl Default for UiState {
             download_pasta: String::new(),
             download_juntos: crate::queue::PADRAO_SIMULTANEOS,
             settings_section: 0,
+            ajustes_pagina: None,
             settings_action: 0,
             ajustes_busca: String::new(),
             galeria: Default::default(),

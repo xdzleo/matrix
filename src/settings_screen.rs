@@ -1,6 +1,7 @@
 //! Full-screen, two-column settings for a television and a single controller.
 //! Native atlas icons and retained GPU resources; layout performs no I/O.
 use crate::{
+    ajustes_matrix as arrumada,
     controller_glyphs::{Button, Preference},
     layout::{Fonts, QuadList, SettingsSection as Section, UiState},
     system_icons as icon,
@@ -33,6 +34,9 @@ pub fn navigate(
 ) -> Option<usize> {
     if ui.tema == crate::temas::Tema::Xbox {
         return crate::xboxish::navegar_nos_ajustes(ui, up, down, left, right, accept, previous, next);
+    }
+    if arrumada::nossa(ui) {
+        return arrumada::navegar(ui, up, down, left, right, accept, previous, next);
     }
     ui.settings_section = ui.settings_section.min(Section::ALL.len() - 1);
     if previous || next {
@@ -97,6 +101,16 @@ pub fn navigate(
     } else {
         None
     }
+}
+
+/// A página à vista: nos temas que têm uma por seção, a seção.
+pub fn pagina(ui: &UiState) -> usize {
+    if arrumada::nossa(ui) { arrumada::lugar(ui).0 } else { ui.settings_section }
+}
+
+/// A página à vista é a desta seção? O laço relê ao entrar nela o que pode ter mudado por fora.
+pub fn mostra(ui: &UiState, secao: Section) -> bool {
+    if arrumada::nossa(ui) { arrumada::PAGINAS[arrumada::lugar(ui).0].secao == secao } else { Section::ALL.get(ui.settings_section) == Some(&secao) }
 }
 
 pub fn back(ui: &mut UiState) -> bool {
@@ -187,28 +201,6 @@ impl Write for Label {
         self.data[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
         self.len += n;
         if n < s.len() { Err(std::fmt::Error) } else { Ok(()) }
-    }
-}
-
-fn section_icon(section: Section) -> char {
-    match section {
-        Section::Fontes => icon::LINK,
-        Section::Debrid => icon::CLOUD,
-        Section::Downloads => icon::DOWNLOAD,
-        Section::Som => icon::VOLUME,
-        Section::Notificacoes => icon::STAR,
-        Section::Controle => icon::GAME,
-        Section::Aplicativos => icon::APPS,
-        Section::Xbox => icon::ACCOUNT,
-        Section::Nuvem => icon::CLOUD,
-        Section::Celular => icon::PHONE,
-        Section::Sistema => icon::SETTINGS,
-        Section::Emulators => icon::LIBRARY,
-        Section::Tela => icon::MONITOR,
-        Section::Seguranca => icon::KEY,
-        Section::Bloqueio => icon::CLOCK,
-        Section::Energia => icon::POWER,
-        Section::Temas => icon::APPS,
     }
 }
 
@@ -369,13 +361,13 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
         ),
         (Section::Aplicativos, 4) => (
             "Direto para o jogo",
-            "O launcher do jogo fica escondido e o Jogar dele é apertado sozinho. Só aparece se precisar de você.",
+            "O launcher fica escondido e o Jogar dele é apertado sozinho. Só aparece se precisar de você.",
             icon::PLAY,
             End::Toggle(ui.pular_launcher),
         ),
         (Section::Aplicativos, 5) => (
             "Quick resume (experimental)",
-            "Ao abrir outro jogo, o anterior vai para o SSD e depois volta de onde parou. Desligar o PC fecha os guardados.",
+            "Ao abrir outro jogo, o anterior fica no SSD e volta de onde parou. Desligar o PC fecha os guardados.",
             icon::REFRESH,
             End::Toggle(ui.quick_resume),
         ),
@@ -399,7 +391,7 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
         ),
         (Section::Aplicativos, 9) => (
             "Modo jogo (experimental)",
-            "Com um jogo aberto, programas parados no fundo gastam menos processador. Fechou o jogo, voltam ao que eram.",
+            "Com um jogo aberto, os programas parados gastam menos processador. Ao fechar, voltam ao que eram.",
             icon::SPEED,
             End::Toggle(ui.modo_jogo),
         ),
@@ -429,13 +421,13 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
         ),
         (Section::Xbox, 4) => (
             "Adicionar conta Xbox",
-            "Vale para o perfil (saves, conquistas, amigos) e para a loja: os jogos de PC e o Game Pass de todas entram juntos.",
+            "Vale para o perfil e para a loja: os jogos de PC e o Game Pass de todas entram juntos.",
             icon::ACCOUNT,
             End::Arrow,
         ),
         (Section::Xbox, 5) => (
             "Baixar todos os saves",
-            "Copia o save da nuvem de todos os jogos da conta para a pasta Saves da nuvem Xbox, em Documentos.",
+            "Copia os saves de todos os jogos para a pasta Saves da nuvem Xbox, em Documentos.",
             icon::DOWNLOAD,
             End::Arrow,
         ),
@@ -503,8 +495,8 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
             End::Arrow,
         ),
         (Section::Sistema, 1) => (
-            "Configurações do console",
-            "Tela, áudio, rede, armazenamento e atualizações.",
+            "Tela, rede, disco e atualizações",
+            "Resolução, saída de áudio, Wi-Fi, armazenamento e a versão do Matrix.",
             icon::MONITOR,
             End::Arrow,
         ),
@@ -522,7 +514,7 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
         ),
         (Section::Sistema, 5) => (
             "Arquivos na busca do menu Iniciar",
-            "Acha pelo nome qualquer arquivo ou pasta dos discos deste PC. A lista fica só aqui, e desligar a apaga.",
+            "Acha pelo nome qualquer arquivo dos discos deste PC. A lista fica só aqui, e desligar a apaga.",
             icon::SEARCH,
             End::Toggle(ui.achar_arquivos),
         ),
@@ -594,7 +586,7 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
         ),
         (Section::Tela, i) if i == screen_choices(ui).len() => (
             "Jogos sempre nesta tela",
-            "Ela vira a tela principal do Windows, e janelas de jogo abertas em outra tela vêm para cá.",
+            "Ela vira a principal do Windows, e o jogo que abrir em outra tela vem para cá.",
             icon::GAME,
             End::Toggle(ui.games_follow),
         ),
@@ -671,79 +663,79 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
         }
         (Section::Tela, i) if i > screen_choices(ui).len() + 18 => (
             "B na tela inicial abre a área de trabalho",
-            "No começo da tela inicial e sem jogo aberto, o B esconde o Matrix, em qualquer tema. O botão Xbox ou PS traz de volta.",
+            "No começo da tela inicial e sem jogo aberto, o B esconde o Matrix. O botão Xbox/PS traz de volta.",
             icon::MONITOR,
             End::Toggle(ui.b_area),
         ),
         (Section::Tela, i) if i > screen_choices(ui).len() + 17 => (
             "Tela cheia sem borda no lugar da exclusiva",
-            "Nos jogos Unreal e Unity abertos pelo Matrix. A imagem é a mesma, e o menu, os avisos e o Alt+Tab do Matrix aparecem por cima do jogo.",
+            "Nos jogos Unreal e Unity. A imagem é a mesma, e o menu do Matrix aparece por cima do jogo.",
             icon::MONITOR,
             End::Toggle(ui.sem_exclusiva),
         ),
         (Section::Tela, i) if i > screen_choices(ui).len() + 16 => (
             "Atalhos do Matrix em jogo com anti-cheat",
-            "O Matrix só ouve o teclado e não toca no jogo, mas quem decide é o anti-cheat: o risco é seu. Desligado, nesses jogos os atalhos são do Windows.",
+            "O Matrix só ouve o teclado e não toca no jogo, mas quem decide é o anti-cheat: o risco é seu.",
             icon::APPS,
             End::Toggle(ui.atalhos_sempre),
         ),
         (Section::Tela, i) if i > screen_choices(ui).len() + 15 => (
-            "Win+setas e os atalhos de janela do Matrix",
-            "Com a tecla Windows: arrastar de qualquer ponto move, o botão direito estica, Enter é tela cheia, e mais D, M, Home, Z, setas e números.",
+            "Win+setas e os atalhos de janela",
+            "Com a tecla Windows: arrastar move, o botão direito estica, Enter é tela cheia, a seta encaixa.",
             icon::APPS,
             End::Toggle(ui.win_setas),
         ),
         (Section::Tela, i) if i > screen_choices(ui).len() + 14 => (
             "Avisos dos outros programas",
-            "O que eles avisam aparece em vidro acima da barra e fica na lista, no clique da hora (o calendário vai para o botão direito). Com jogo aberto, só na lista.",
+            "Aparecem acima da barra e ficam na lista, no clique da hora. Com jogo aberto, só na lista.",
             icon::MONITOR,
             End::Toggle(ui.avisos_de_fora),
         ),
         (Section::Tela, i) if i > screen_choices(ui).len() + 13 => (
-            "Ícones perto do relógio na barra do console",
-            "Discord, Steam, antivírus: os mesmos do canto da barra do Windows, com o clique, o menu e os avisos deles. Os do Windows continuam lá.",
+            "Ícones perto do relógio",
+            "Discord, Steam, antivírus: os mesmos do canto da barra do Windows, com o clique e o menu deles.",
             icon::APPS,
             End::Toggle(ui.icones_relogio),
         ),
         (Section::Tela, i) if i > screen_choices(ui).len() + 12 => (
-            "Win+R abre o Executar do Matrix",
-            "Programas, pastas e endereços, com histórico e sugestões. Abre sem administrador; Ctrl+Shift+Enter pede ao Windows.",
+            "Win+R: Executar",
+            "Programas, pastas e endereços, com histórico. Ctrl+Shift+Enter abre como administrador.",
             icon::APPS,
             End::Toggle(ui.executar),
         ),
         (Section::Tela, i) if i > screen_choices(ui).len() + 11 => (
-            "Win+V mostra o que foi copiado",
-            "Os últimos textos e imagens, para colar de novo. Fica só na memória, até o Matrix fechar, e as senhas dos gerenciadores não entram.",
+            "Win+V: o que foi copiado",
+            "Os últimos textos e imagens, para colar de novo. Somem ao fechar o Matrix e não vão para o disco.",
             icon::APPS,
             End::Toggle(ui.copiados),
         ),
         (Section::Tela, i) if i > screen_choices(ui).len() + 10 => (
-            "Alt+Tab e Win+Tab do Matrix",
-            "A troca de janela do teclado em vidro, com a imagem ao vivo de cada uma. Em jogo com tela exclusiva ou anti-cheat, responde a do Windows.",
+            "Alt+Tab e Win+Tab: trocar de janela",
+            "Com a imagem ao vivo de cada janela. Em jogo com tela exclusiva, responde a do Windows.",
             icon::APPS,
             End::Toggle(ui.alt_tab),
         ),
         (Section::Tela, i) if i > screen_choices(ui).len() + 9 => (
-            "Win+Shift+S recorta pelo Matrix",
-            "A tela congela na hora e você escolhe um pedaço, uma janela ou a tela, com mouse, teclado ou controle. Na barra, é o clique do analógico direito.",
+            "Win+Shift+S: recortar a tela",
+            "Um pedaço, uma janela ou a tela toda. Pelo controle, na barra, é o clique do analógico direito.",
             icon::CAMERA,
             End::Toggle(ui.recorte),
         ),
         (Section::Tela, i) if i > screen_choices(ui).len() + 8 => (
             "Área de trabalho do Matrix",
-            "O papel de parede e os ícones no fundo de cada tela, com a posição guardada aqui. A do Windows continua embaixo, e volta se o Matrix fechar.",
+            "O papel de parede e os ícones no fundo de cada tela. A do Windows volta se o Matrix fechar.",
             icon::MONITOR,
             End::Toggle(ui.area_de_trabalho),
         ),
         (Section::Tela, i) if i > screen_choices(ui).len() + 7 => (
-            "Win+A abre o painel rápido do Matrix",
-            "Volume, brilho, Wi-Fi, Bluetooth e energia, no lugar das configurações rápidas do Windows, enquanto a barra do console estiver à vista.",
+            "Win+A: painel rápido",
+            "Volume, brilho, Wi-Fi, Bluetooth e energia. Vale enquanto a barra do Matrix estiver à vista.",
             icon::SPEED,
             End::Toggle(ui.painel_win_a),
         ),
         (Section::Tela, i) if i > screen_choices(ui).len() + 6 => (
-            "Win+E abre os arquivos do Matrix",
-            "No lugar do Explorador do Windows, enquanto a barra do console estiver à vista. Se a janela do Matrix não abrir, o Explorador abre.",
+            "Win+E: arquivos",
+            "No lugar do Explorador do Windows. Vale enquanto a barra do Matrix estiver à vista.",
             icon::FOLDER,
             End::Toggle(ui.arquivos_win_e),
         ),
@@ -755,7 +747,7 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
         ),
         (Section::Tela, i) if i > screen_choices(ui).len() + 4 => (
             "Arranjos ao arrastar janelas",
-            "Leve a janela para o alto da tela e solte num dos pedaços: metades, terços, quartos. Esticar uma acerta as vizinhas.",
+            "Leve a janela para o alto da tela e solte num dos pedaços: metades, terços ou quartos.",
             icon::MONITOR,
             End::Toggle(ui.arranjos),
         ),
@@ -766,20 +758,20 @@ fn action(section: Section, index: usize, ui: &UiState) -> Action<'_> {
             End::Toggle(ui.controle_total),
         ),
         (Section::Tela, i) if i > screen_choices(ui).len() + 2 => (
-            "Barra do console em todas as telas",
+            "Barra em todas as telas",
             "Cada monitor com a barra das janelas dele. Na barra, Y arruma a janela e LB/RB trocam de tela.",
             icon::MONITOR,
             End::Toggle(ui.barras_todas),
         ),
         (Section::Tela, i) if i > screen_choices(ui).len() + 1 => (
-            "Barra do console",
-            "No lugar da barra do Windows nesta tela: apps abertos e fixados, pelo controle. Fora dos jogos, o Xbox/PS entra nela e sai.",
+            "Barra do Matrix",
+            "No lugar da barra do Windows: apps abertos e fixados. Fora dos jogos, o botão Xbox/PS entra nela.",
             icon::MONITOR,
             End::Toggle(ui.esconder_barra),
         ),
         (Section::Tela, _) => (
             "Jogos sempre em tela cheia",
-            "Na resolução da tela e sem cortes da escala do Windows; jogo aberto em janela ocupa o monitor inteiro.",
+            "Na resolução da tela. O jogo que abre em janela passa a ocupar o monitor inteiro.",
             icon::MONITOR,
             End::Toggle(ui.fullscreen_always),
         ),
@@ -805,10 +797,16 @@ pub fn switch_state(ui: &UiState, section: usize, index: usize) -> f32 {
     }
 }
 
-/// O passo entre as categorias do trilho. 64 cabia nove; com a décima (Tela)
-/// a última saía do painel de 604 px.
-// 17 categorias cabem no painel de 630: 17 × 37 = 629.
-const RAIL_PITCH: f32 = 37.0;
+/// O trilho: onde começa, o passo das páginas e o do título de um grupo. 17 páginas e 4 grupos cabem até a legenda.
+const TRILHO_Y: f32 = 150.0;
+const RAIL_PITCH: f32 = 33.0;
+const RAIL_GRUPO: f32 = 23.0;
+
+/// Onde a página `i` fica no trilho.
+fn trilho_y(i: usize) -> f32 {
+    let grupos = arrumada::PAGINAS.iter().take(i + 1).filter(|p| !p.grupo.is_empty()).count();
+    TRILHO_Y + 8.0 + i as f32 * RAIL_PITCH + grupos as f32 * RAIL_GRUPO
+}
 
 /// Quantas linhas de opção cabem sem rolar.
 pub const VISIBLE_ROWS: usize = 5;
@@ -986,6 +984,9 @@ pub fn rolagem(section: Section, action: usize, count: usize) -> usize {
 fn theme_aviso() -> Color {
     crate::theme::rgb(0xf2c84b)
 }
+
+/// Quanto o texto de uma opção pode ocupar antes do alternador.
+const LARGURA: f32 = 890.0;
 
 /// Onde a lista de opções começa (na régua de 1600×900).
 const LINHAS_Y: f32 = 330.0;
@@ -1479,8 +1480,10 @@ pub fn draw(
     let heading = atlas.font(fonts.brand);
     let title = atlas.font(fonts.settings_title);
     let icons = atlas.font(fonts.system_icons);
-    let index = ui.settings_section.min(Section::ALL.len() - 1);
-    let section = Section::ALL[index];
+    let (index, linha) = arrumada::lugar(ui);
+    let pagina = &arrumada::PAGINAS[index];
+    let section = Section::ALL[ui.settings_section.min(Section::ALL.len() - 1)];
+    let mapa = arrumada::mapa(index, ui);
     let in_actions = ui.settings_focus == Focus::Actions;
     let m = &ui.motion;
     let column = m.column.get(if in_actions { 1.0 } else { 0.0 });
@@ -1512,34 +1515,45 @@ pub fn draw(
     }
 
     /* ---------------- trilho de categorias ---------------- */
-    crate::matrix::chapa(list, x(50.0), s(166.0), s(344.0), s(RAIL_PITCH * Section::ALL.len() as f32 + 20.0), scale);
+    let fim = trilho_y(arrumada::PAGINAS.len() - 1) + RAIL_PITCH + 10.0;
+    crate::matrix::chapa(list, x(50.0), s(TRILHO_Y), s(344.0), s(fim - TRILHO_Y), scale);
     // A chapa desliza: acesa com o foco no trilho, morna quando ele passa às opções.
-    glass::lens(list, x(60.0), s(176.0 + rail_at * RAIL_PITCH), s(324.0), s(RAIL_PITCH), s(RAIL_PITCH * 0.5), motion::mix(1.0, 0.5, column));
-    for (i, item) in Section::ALL.iter().enumerate() {
-        let y = s(176.0 + i as f32 * RAIL_PITCH);
+    let ultima = arrumada::PAGINAS.len() - 1;
+    let em = rail_at.clamp(0.0, ultima as f32);
+    let lens_y = motion::mix(trilho_y(em as usize), trilho_y((em.ceil() as usize).min(ultima)), em.fract());
+    glass::lens(list, x(60.0), s(lens_y), s(324.0), s(RAIL_PITCH), s(RAIL_PITCH * 0.5), motion::mix(1.0, 0.5, column));
+    for (i, item) in arrumada::PAGINAS.iter().enumerate() {
+        let y = s(trilho_y(i));
+        if !item.grupo.is_empty() {
+            list.text_centered_y(label, x(82.0), y - s(RAIL_GRUPO), s(RAIL_GRUPO), item.grupo, glass::FAINT);
+        }
         // Para o mouse: a categoria recebe o foco, e o clique entra nas opções dela.
         list.alvo_foco(x(60.0), y, s(324.0), s(RAIL_PITCH), i == index && !in_actions,
-            |ui, i| { if ui.settings_section != i { ui.settings_action = 0; } ui.settings_section = i; ui.settings_focus = Focus::Categories; }, i);
+            |ui, i| { if arrumada::lugar(ui).0 != i { arrumada::ir(ui, i, 0); } ui.settings_focus = Focus::Categories; }, i);
         let e = m.rail[i].get(if i == index { 1.0 } else { 0.0 });
         let ink = glass::letra(mix_color(glass::SOFT, glass::TEXT, e), e * (1.0 - column * 0.5));
-        symbol(list, icons, section_icon(*item), x(82.0), y + s((RAIL_PITCH - 28.0) * 0.5), s(28.0), ink);
-        list.text_centered_y(body, x(126.0), y, s(RAIL_PITCH), item.title(), ink);
+        symbol(list, icons, item.glifo, x(82.0), y + s((RAIL_PITCH - 24.0) * 0.5), s(24.0), ink);
+        list.text_centered_y(body, x(120.0), y, s(RAIL_PITCH), item.titulo, ink);
     }
 
     /* ---------------- bloco 0: título da categoria ---------------- */
     let at = list.mark();
-    list.text(heading, x(462.0), s(168.0), section.title(), glass::TEXT);
+    list.text(heading, x(462.0), s(168.0), pagina.titulo, glass::TEXT);
     let p = enter(0);
     list.shift_fade(at, 0.0, lift(p), p);
 
     /* ---------------- bloco 1: o estado agora, e o que ele quer dizer ---------------- */
     let (mut value, mut meta) = (Label::new(), Label::new());
-    let (status, detail) = estado_da_secao(section, ui, in_actions, &mut value, &mut meta);
+    let (status, detail) = match arrumada::estado(ui, index) {
+        Ok(frases) => frases,
+        Err(secao) => estado_da_secao(secao, ui, in_actions, &mut value, &mut meta),
+    };
+    let botoes = pagina.qual == arrumada::Qual::Controle;
     let at = list.mark();
-    let (tx, largura) = (x(462.0), if section == Section::Controle { s(820.0) } else { s(1060.0) });
+    let (tx, largura) = (x(462.0), if botoes { s(820.0) } else { s(1060.0) });
     line(list, body, tx, s(216.0), status, largura, glass::TEXT);
     line(list, label, tx, s(216.0) + body.line_height + s(2.0), detail, largura, glass::SOFT);
-    if section == Section::Controle {
+    if botoes {
         // Como os botões ficam com os símbolos escolhidos.
         list.prompt(body, ui, x(1330.0), s(222.0), "[A]  [B]  [X]  [Y]", glass::TEXT);
     }
@@ -1547,20 +1561,22 @@ pub fn draw(
     list.shift_fade(at, 0.0, lift(p), p);
 
     /* ---------------- blocos 2..: opções ---------------- */
-    /* Em Fontes, depois das três ações vêm as fontes salvas, uma por linha,
-     * como a lista do Hydra. Passando de quatro linhas, a janela rola de
-     * verdade: começo fracionário durante o deslize, recortado na faixa. */
-    let count = action_count(section, ui);
-    let scroll = m.action_scroll.get(rolagem(section, ui.settings_action, count) as f32);
-    if section == Section::Notificacoes {
+    /* Em blocos com título (`ajustes_matrix`). A janela rola de verdade: começo fracionário
+     * durante o deslize, recortado na faixa. */
+    let count = mapa.linhas.len();
+    let vitrine = pagina.qual == arrumada::Qual::Notificacoes;
+    let scroll = m.action_scroll.get(if vitrine { crate::galeria_avisos::rolagem(linha) as f32 } else { mapa.rolagem(linha) / arrumada::PASSO });
+    if vitrine {
         let p = enter(2);
         crate::galeria_avisos::desenhar(list, atlas, fonts, ui, width, height, scroll, lift(p), p, column);
     } else {
-    let row_y = |i: f32| s(LINHAS_Y + (i - scroll) * 92.0);
-    let first = (scroll.floor() as usize).saturating_sub(1);
-    let last = (scroll.ceil() as usize + VISIBLE_ROWS + 1).min(count);
+    let topo = scroll * arrumada::PASSO;
+    let row_y = |i: f32| s(LINHAS_Y + mapa.em(i) - topo);
+    // As que aparecem, e uma de folga de cada lado para o deslize.
+    let first = mapa.y.iter().take_while(|y| **y + arrumada::PASSO < topo).count().saturating_sub(1);
+    let last = (mapa.y.iter().take_while(|y| **y < topo + arrumada::VISTA).count() + 1).min(count);
     let enter_row = |i: usize| enter(2 + i.saturating_sub(first));
-    let action_at = m.action.get(ui.settings_action as f32);
+    let action_at = m.action.get(linha as f32);
     let press = if in_actions {
         motion::bump(m.press.linear(0.0, motion::PRESS))
     } else {
@@ -1568,8 +1584,14 @@ pub fn draw(
     };
     // No Matrix a linha acesa joga luz em volta: a faixa abre um pouco para não cortá-la.
     let folga = if list.no_matrix() { 18.0 } else { 0.0 };
-    list.set_clip_band(s(LINHAS_Y - 6.0 - folga), s(LINHAS_Y + VISIBLE_ROWS as f32 * 92.0 - 6.0 + folga * 0.5));
+    list.set_clip_band(s(LINHAS_Y - 6.0 - folga), s(LINHAS_Y + arrumada::VISTA - 6.0 + folga * 0.5));
     list.clipped(|list| {
+        for (y, titulo) in mapa.titulos.iter().filter(|(y, _)| *y + arrumada::TITULO > topo && *y < topo + arrumada::VISTA) {
+            let at = list.mark();
+            list.text_centered_y(label, x(434.0), s(LINHAS_Y + y - topo), s(arrumada::TITULO - 8.0), titulo, glass::SOFT);
+            let p = enter_row(mapa.y.iter().take_while(|l| **l < *y).count());
+            list.shift_fade(at, 0.0, lift(p), p);
+        }
         for i in first..last {
             let at = list.mark();
             if !crate::matrix::chapa(list, x(428.0), row_y(i as f32), s(1108.0), s(80.0), scale) {
@@ -1588,18 +1610,19 @@ pub fn draw(
         for i in first..last {
             let y = row_y(i as f32);
             // A lista rola: só o clique leva o foco para a opção.
-            list.alvo_clique(x(428.0), y, s(1108.0), s(80.0), in_actions && i == ui.settings_action,
-                |ui, i| { ui.settings_focus = Focus::Actions; ui.settings_action = i; }, i);
+            list.alvo_clique(x(428.0), y, s(1108.0), s(80.0), in_actions && i == linha,
+                |ui, i| { ui.settings_focus = Focus::Actions; let p = arrumada::lugar(ui).0; arrumada::ir(ui, p, i); }, i);
+            let (section, acao) = mapa.linhas[i];
             let e = if in_actions { (1.0 - (i as f32 - action_at).abs()).clamp(0.0, 1.0) } else { 0.0 };
             let at = list.mark();
-            if section == Section::Fontes && i >= FONTES_ACTIONS {
-                source_row(list, atlas, fonts, ui, i - FONTES_ACTIONS, x(462.0), y, e, scale);
+            if section == Section::Fontes && acao >= FONTES_ACTIONS {
+                source_row(list, atlas, fonts, ui, acao - FONTES_ACTIONS, x(462.0), y, e, scale);
             } else {
-                let row = action(section, i, ui);
+                let row = action(section, acao, ui);
                 // Monitores: o nome e o modo são de agora, não texto fixo.
                 let mut screen_detail = Label::new();
                 let mut aparelho_titulo = Label::new();
-                let (title, detail) = textos_da_linha(section, i, ui, &row, &mut aparelho_titulo, &mut screen_detail);
+                let (title, detail) = textos_da_linha(section, acao, ui, &row, &mut aparelho_titulo, &mut screen_detail);
                 let exit = matches!(row.end, End::Exit);
                 let ink = glass::letra(if exit { glass::DANGER } else { glass::TEXT }, e);
                 // Uma lista de estilos não ganha nada com o mesmo ícone em toda linha.
@@ -1608,8 +1631,8 @@ pub fn draw(
                     x(518.0)
                 };
                 // Com a barrinha à direita, o texto para antes dela.
-                let barra = barra_da_linha(section, i, ui);
-                let largura = if barra.is_some() { s(620.0) } else { s(800.0) };
+                let barra = barra_da_linha(section, acao, ui);
+                let largura = if barra.is_some() { s(620.0) } else { s(LARGURA) };
                 line(list, bold, tx, y + s(10.0), title, largura, ink);
                 line(list, label, tx, y + s(45.0), detail, largura, glass::letra(glass::SOFT, e));
                 // A barrinha do "baixar todos": quanto já foi, à direita da linha.
@@ -1639,16 +1662,16 @@ pub fn draw(
             list.shift_fade(at, 0.0, lift(p), p);
         }
     });
-    if count > VISIBLE_ROWS {
-        let track = s(VISIBLE_ROWS as f32 * 92.0 - 12.0);
-        let thumb = (track * VISIBLE_ROWS as f32 / count as f32).max(s(24.0));
-        let offset = (track - thumb) * (scroll / (count - VISIBLE_ROWS) as f32).clamp(0.0, 1.0);
+    if mapa.alto > arrumada::VISTA {
+        let track = s(arrumada::VISTA - 12.0);
+        let thumb = (track * arrumada::VISTA / mapa.alto).max(s(24.0));
+        let offset = (track - thumb) * (topo / (mapa.alto - arrumada::VISTA)).clamp(0.0, 1.0);
         list.rect(x(1550.0), s(LINHAS_Y), s(4.0), track, alpha(glass::WHITE, 0.10), s(2.0));
         list.rect(x(1550.0), s(LINHAS_Y) + offset, s(4.0), thumb, alpha(glass::WHITE, 0.45), s(2.0));
     }
     }
 
-    let status = recado(section, ui);
+    let status = arrumada::recado(ui, index);
     if !status.is_empty() {
         // No cabeçalho, ao lado do título: a lista de Fontes rola até o pé da tela.
         line(list, label, x(462.0), s(68.0), status, s(560.0), theme_aviso());
@@ -1668,8 +1691,8 @@ pub fn draw(
             "[A] Atualizar fonte     [X] Remover     [B] Categorias     [DPAD] Navegar"
         } else if let Some(estado) = estado_da_tela(ui, ui.settings_action).filter(|_| column > 0.5 && section == Section::Tela) {
             legenda_da_tela(estado)
-        } else if column > 0.5 && section == Section::Notificacoes {
-            if ui.settings_action + 1 == count { "[A] Ver na tela     [B] Categorias     [DPAD] Navegar" } else { "[A] Usar e ver na tela     [B] Categorias     [DPAD] Navegar" }
+        } else if column > 0.5 && vitrine {
+            if linha + 1 == count { "[A] Ver na tela     [B] Categorias     [DPAD] Navegar" } else { "[A] Usar e ver na tela     [B] Categorias     [DPAD] Navegar" }
         } else if column > 0.5 {
             "[A] Selecionar     [B] Categorias     [DPAD] Navegar"
         } else {
@@ -1883,7 +1906,7 @@ mod tests {
     }
     #[test]
     fn categories_do_not_execute_and_actions_follow_vertical_layout() {
-        let mut ui = UiState::default();
+        let mut ui = UiState { tema: crate::temas::Tema::Ps5ish, ..Default::default() };
         assert_eq!(
             navigate(&mut ui, 0, 1, 0, 0, true, false, false, false),
             None
@@ -1905,7 +1928,7 @@ mod tests {
     }
     #[test]
     fn all_actions_are_reachable_and_focus_survives_category_changes() {
-        let mut ui = UiState::default();
+        let mut ui = UiState { tema: crate::temas::Tema::Ps5ish, ..Default::default() };
         for index in 0..Section::ALL.len() {
             assert_eq!(ui.settings_section, index);
             navigate(&mut ui, 0, 0, 0, 1, false, false, false, false);
@@ -2012,6 +2035,30 @@ mod tests {
         assert_eq!(ui.settings_action, 0);
     }
 
+    /// "Se a janela do Matrix não abr…": a explicação cortada não explica. A mais comprida cabe na linha.
+    #[test]
+    fn a_explicacao_de_cada_opcao_cabe_na_linha() {
+        let (atlas, fonts) = crate::build_atlas(1920.0).unwrap();
+        let (bold, micro) = (atlas.font(fonts.chip_bold), atlas.font(fonts.micro));
+        let ui = UiState { cartuchos_frases: Default::default(), ..Default::default() };
+        let mut cortadas = Vec::new();
+        for s in Section::ALL {
+            for i in (0..action_count(s, &ui)).filter(|_| s != Section::Notificacoes) {
+                let l = linha(s, i, &ui);
+                for (fonte, texto) in [(bold, &l.titulo), (micro, &l.detalhe)] {
+                    let largura = fonte.measure(texto) / 1.2;
+                    if largura > LARGURA { cortadas.push(format!("{s:?} {i} ({largura:.0}): {texto}")); }
+                }
+            }
+        }
+        for p in &arrumada::PAGINAS {
+            let largura = atlas.font(fonts.chip).measure(p.titulo) / 1.2;
+            if largura > 255.0 { cortadas.push(format!("trilho ({largura:.0}): {}", p.titulo)); }
+        }
+        assert!(cortadas.is_empty(), "\n{}", cortadas.join("\n"));
+        assert!(trilho_y(arrumada::PAGINAS.len() - 1) + RAIL_PITCH <= 812.0, "o trilho não encosta na legenda");
+    }
+
     #[test]
     fn native_atlas_icons_and_long_settings_content_fit_hd_through_4k() {
         use crate::layout::Quad;
@@ -2057,9 +2104,9 @@ mod tests {
                 ..Default::default()
             };
             let mut slots = vec![Quad::default(); 4096];
-            for index in 0..Section::ALL.len() {
-                ui.settings_section = index;
-                ui.settings_action = action_count(Section::ALL[index], &ui) - 1;
+            for index in 0..arrumada::PAGINAS.len() {
+                let fim = arrumada::linhas(index, &ui).len() - 1;
+                arrumada::ir(&mut ui, index, fim);
                 let mut list = QuadList::new(&mut slots);
                 draw(&mut list, &atlas, &fonts, &ui, width, height);
                 assert_eq!(list.dropped(), 0);
