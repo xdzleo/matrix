@@ -350,12 +350,30 @@ mod tests {
     }
 }
 
+/// PARAR É UM RECADO, como o do jogo aberto: este processo costuma ser elevado, e quem o abriu pode
+/// não ter como encerrá-lo. Os filhos caem junto, pelo job.
+fn stop_when_told(file: String) {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn TerminateProcess(process: *mut core::ffi::c_void, code: u32) -> i32;
+    }
+    std::thread::spawn(move || loop {
+        if std::path::Path::new(&file).exists() {
+            // Sem passar pelo fim normal: ele espera as DLLs, e uma delas pode estar no meio do trabalho.
+            unsafe { TerminateProcess(GetCurrentProcess(), 1) };
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    });
+}
+
 fn main() {
     let args = parse_args();
     // Os descompactadores que as pontes lançam morrem junto com este processo.
     let job = cls_shim::kill_children_on_exit();
     cls_shim::use_lane(args.number);
     if let Some(file) = args.yield_file.clone() {
+        stop_when_told(format!("{file}.parar"));
         cls_shim::yield_to_game(job, file);
     }
     if let Some(caminho) = &args.progresso {

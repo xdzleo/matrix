@@ -29,6 +29,32 @@ pub fn por_terminar(destino: &Path) -> bool {
     destino.join(MARCA).is_file()
 }
 
+/// Apaga o jogo pela metade, e a marca por último: uma queda no meio disto ainda deixa dito que a pasta
+/// é nossa, e a próxima vez acaba de limpar.
+pub fn apagar_pela_metade(destino: &Path) {
+    for _ in 0..40 {
+        let mut resta = false;
+        for e in std::fs::read_dir(destino).into_iter().flatten().flatten().filter(|e| e.file_name() != MARCA) {
+            let pasta = e.file_type().is_ok_and(|t| t.is_dir());
+            resta |= if pasta { std::fs::remove_dir_all(e.path()) } else { std::fs::remove_file(e.path()) }.is_err();
+        }
+        if !resta {
+            let _ = std::fs::remove_dir_all(destino);
+            return;
+        }
+        // Um processo que acabou de cair ainda segura arquivos por um instante.
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
+/// Fica no lugar da outra enquanto o repack sai: o jogo já está inteiro e conferido, e uma queda aqui
+/// não pode mandar instalar de novo a partir de metade das partes.
+pub const CONFERIDO: &str = "vitrine.conferido";
+
+pub fn conferido(destino: &Path) -> bool {
+    destino.join(CONFERIDO).is_file()
+}
+
 /// O que há por fazer, tirado só dos índices das partes.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Plano {
@@ -205,6 +231,8 @@ struct Mesa {
     vivos: usize,
     memoria: u64,
     feitos: u64,
+    /// O que está sendo feito agora: desde quando, e o tamanho.
+    andando: Vec<(std::time::Instant, u64)>,
     conferidos: HashSet<String>,
     acabou: bool,
     erro: Option<String>,
@@ -221,6 +249,20 @@ struct Oficina {
     mudou: Condvar,
     parar: AtomicBool,
     preso: Preso,
+}
+
+impl Mesa {
+    /// Os bytes prontos, com uma ESTIMATIVA dos que estão em curso: as ferramentas não contam o andamento, e
+    /// a correção de um pacote grande deixava a barra parada em 99% por vários segundos. A estimativa anda
+    /// cada vez mais devagar e nunca chega ao tamanho do arquivo: a barra não passa do que vai estar pronto.
+    fn ate_agora(&self) -> f64 {
+        const RITMO: f64 = 80e6;
+        let em_curso = |(desde, tamanho): &(std::time::Instant, u64)| {
+            let tamanho = *tamanho as f64;
+            0.95 * tamanho * (1.0 - (-desde.elapsed().as_secs_f64() * RITMO / tamanho.max(1.0)).exp())
+        };
+        self.feitos as f64 + self.andando.iter().map(em_curso).sum::<f64>()
+    }
 }
 
 /// A etapa andando, ao lado do desempacotador.
@@ -285,7 +327,7 @@ impl Obra {
 
     /// Quanto desta etapa já foi, de 0 a 1.
     pub fn fracao(&self) -> f64 {
-        self.oficina.mesa().feitos as f64 / self.total.max(1) as f64
+        (self.oficina.mesa().ate_agora() / self.total.max(1) as f64).min(1.0)
     }
 
     pub fn erro(&self) -> Option<String> {
@@ -356,9 +398,9 @@ impl Obra {
             if mesa.fila.is_empty() && mesa.vivos == 0 {
                 return Some(self.oficina.somas.completas(&mesa.conferidos));
             }
-            let feitos = mesa.feitos;
+            let feitos = mesa.ate_agora();
             let _ = self.oficina.mudou.wait_timeout(mesa, std::time::Duration::from_millis(250));
-            andou(feitos as f64 / self.total.max(1) as f64);
+            andou((feitos / self.total.max(1) as f64).min(1.0));
         }
     }
 }
@@ -380,7 +422,7 @@ impl Somas {
         for (obrigatoria, nomes) in &self.grupos {
             let tem = nomes.iter().filter(|n| conferidos.contains(*n)).count();
             if tem != nomes.len() && (*obrigatoria || tem > 0) {
-                return Err(format!("faltam {} arquivos do jogo", nomes.len() - tem));
+                return Err(format!("o repack não trouxe {} dos arquivos do jogo", nomes.len() - tem));
             }
         }
         Ok(())
@@ -394,8 +436,13 @@ impl Oficina {
 
     fn trabalhar(&self, n: usize) {
         while let Some(tarefa) = self.pegar(n) {
+            let agora = (std::time::Instant::now(), tarefa.tamanho);
+            self.mesa().andando.push(agora);
             let feito = self.fazer(&tarefa);
             let mut mesa = self.mesa();
+            if let Some(i) = mesa.andando.iter().position(|a| *a == agora) {
+                mesa.andando.swap_remove(i);
+            }
             mesa.vivos -= 1;
             mesa.memoria -= tarefa.memoria();
             mesa.feitos += tarefa.tamanho;
@@ -610,6 +657,33 @@ mod testes {
     }
 
     const LINHA: &str = r#"cmd /c ""fitgirl2-path\work\fgpack.exe" c10 som som_&&del som&&"fitgirl2-path\x5.exe" som_ som.x5 som&&del som_&&del som.x5""#;
+
+    /// A estimativa do que está em curso faz a barra andar, sem passar do que vai estar pronto.
+    #[test]
+    fn a_barra_anda_sem_se_adiantar() {
+        let ha = |s: f64| std::time::Instant::now() - std::time::Duration::from_secs_f64(s);
+        let mesa = |s: f64| Mesa { feitos: 1_000, andando: vec![(ha(s), 600_000_000)], ..Default::default() }.ate_agora();
+        let pontos = [0.0, 1.0, 5.0, 30.0, 600.0].map(mesa);
+        assert!(pontos.windows(2).all(|p| p[1] > p[0]), "{pontos:?}");
+        assert!(pontos[4] < 600_001_000.0, "{pontos:?}");
+    }
+
+    /// Um arquivo preso não deixa a marca sair antes dele; solto, a pasta sai inteira.
+    #[test]
+    fn a_marca_e_a_ultima_a_sair() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let pasta = pasta_de_teste("marca");
+        for n in [MARCA, "zz.dat"] { std::fs::write(pasta.join(n), b"1").unwrap(); }
+        std::fs::create_dir_all(pasta.join("Dados")).unwrap();
+        let preso = std::fs::OpenOptions::new().read(true).share_mode(1).open(pasta.join("zz.dat")).unwrap();
+        let p = pasta.clone();
+        let apagando = std::thread::spawn(move || apagar_pela_metade(&p));
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert!(por_terminar(&pasta) && !pasta.join("Dados").exists());
+        drop(preso);
+        apagando.join().unwrap();
+        assert!(!pasta.exists());
+    }
 
     #[test]
     fn so_a_linha_conhecida_vale() {
