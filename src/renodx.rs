@@ -531,8 +531,11 @@ fn pontos_do_nome(arquivo: &Path, jogo: &str) -> i32 {
 fn exes(pasta: &Path, fundo: u32, out: &mut Vec<PathBuf>) {
     if fundo == 0 { return; }
     for e in std::fs::read_dir(pasta).into_iter().flatten().flatten() {
+        // O tipo vem na própria listagem: perguntar ao disco por arquivo custava segundos num jogo de muitos
+        // arquivos, a cada ficha aberta. Só um atalho de pasta precisa da pergunta.
+        let Ok(tipo) = e.file_type() else { continue };
         let p = e.path();
-        if p.is_dir() {
+        if tipo.is_dir() || tipo.is_symlink() && p.is_dir() {
             let rel = p.to_string_lossy().to_lowercase();
             if PASTAS_DE_TERCEIROS.iter().any(|t| rel.ends_with(t) || rel.contains(&format!("\\{t}\\"))) { continue; }
             let nome = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
@@ -1300,6 +1303,75 @@ mod tests {
         assert_eq!(executavel_do_jogo(&d, "Outro Nome", None), Some(d.join("g.exe")));
         assert!(crate::instalador::nao_e_o_jogo(crate::dlss5::AJUDANTE));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Como era, perguntando ao disco por arquivo: a régua de `exes`.
+    fn exes_perguntando(pasta: &Path, fundo: u32, out: &mut Vec<PathBuf>) {
+        if fundo == 0 { return; }
+        for e in std::fs::read_dir(pasta).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                let rel = p.to_string_lossy().to_lowercase();
+                if PASTAS_DE_TERCEIROS.iter().any(|t| rel.ends_with(t) || rel.contains(&format!("\\{t}\\"))) { continue; }
+                let nome = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+                if PASTAS_DE_CONTEUDO.contains(&nome.as_str()) { continue; }
+                exes_perguntando(&p, fundo - 1, out);
+            } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe")) {
+                out.push(p);
+            }
+        }
+    }
+
+    #[test]
+    fn o_tipo_da_listagem_acha_os_mesmos_executaveis() {
+        let raiz = std::env::temp_dir().join(format!("matrix-renodx-tipo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&raiz);
+        let (d, fora) = (raiz.join("jogo"), raiz.join("outro disco"));
+        for p in ["bin/x64", "a/b/c/d/e", "redist", "Content", "pasta.exe/dentro"] { std::fs::create_dir_all(d.join(p)).unwrap(); }
+        std::fs::create_dir_all(fora.join("bin")).unwrap();
+        for p in ["jogo.exe", "leia.txt", "bin/x64/JOGO.EXE", "a/b/c/no-fim.exe", "a/b/c/d/no-limite.exe", "a/b/c/d/e/fundo.exe", "redist/vc.exe", "Content/c.exe", "pasta.exe/dentro/p.exe"] {
+            std::fs::write(d.join(p), b"x").unwrap();
+        }
+        std::fs::write(fora.join("bin/ligado.exe"), b"x").unwrap();
+        // Uma junção para outra pasta, que se segue, e uma para o que já não existe.
+        let juncao = |de: &str, para: &Path| assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(d.join(de)).arg(para).output().unwrap().status.success());
+        juncao("ligada", &fora);
+        juncao("morta", &raiz.join("sumiu"));
+        juncao("morta.exe", &raiz.join("sumiu"));
+        let (mut antes, mut agora) = (Vec::new(), Vec::new());
+        exes_perguntando(&d, 5, &mut antes);
+        exes(&d, 5, &mut agora);
+        assert_eq!(antes, agora);
+        assert!(agora.contains(&d.join("ligada").join("bin").join("ligado.exe")), "{agora:?}");
+        assert!(agora.iter().any(|p| p.ends_with("no-limite.exe")) && !agora.iter().any(|p| p.ends_with("fundo.exe")));
+        let _ = std::fs::remove_dir(d.join("ligada"));
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    /// Só lê, e não diz o nome de jogo nenhum. `EXES_RAIZ`: uma pasta só, em vez das da Steam.
+    #[test]
+    #[ignore = "mede as pastas dos jogos instalados"]
+    fn medir_procura_do_executavel() {
+        let ms = |f: &mut dyn FnMut()| { let t = std::time::Instant::now(); f(); t.elapsed().as_secs_f64() * 1e3 };
+        let comeco = std::time::Instant::now();
+        let mut soma = [0f64; 2];
+        let pastas: Vec<PathBuf> = std::env::var_os("EXES_RAIZ").map_or_else(|| crate::installed::steam_games().into_iter().map(|j| j.install_dir).collect(), |p| vec![p.into()]);
+        for (n, pasta) in pastas.iter().enumerate() {
+            if comeco.elapsed().as_secs() > 70 { println!("EXES\tparou no jogo {n}"); break; }
+            let (mut a, mut b, mut c) = (Vec::new(), Vec::new(), Vec::new());
+            exes(pasta, 5, &mut c); // aquece
+            let (mut va, mut vb) = (Vec::new(), Vec::new());
+            for _ in 0..3 {
+                a.clear(); b.clear();
+                va.push(ms(&mut || exes_perguntando(pasta, 5, &mut a)));
+                vb.push(ms(&mut || exes(pasta, 5, &mut b)));
+            }
+            assert_eq!(a, b);
+            va.sort_by(f64::total_cmp); vb.sort_by(f64::total_cmp);
+            soma[0] += va[1]; soma[1] += vb[1];
+            println!("EXES\tjogo {n}\t{} exe\tantes {:.1} ms (pior {:.1})\tagora {:.1} ms (pior {:.1})\t{:.0}x", a.len(), va[1], va[2], vb[1], vb[2], va[1] / vb[1]);
+        }
+        println!("EXES\tSOMA\tantes {:.0} ms\tagora {:.0} ms", soma[0], soma[1]);
     }
 
     /// Um `.exe` de DOS com lixo no 0x3C (até 4 GB) não vira um pedido de memória desse tamanho.

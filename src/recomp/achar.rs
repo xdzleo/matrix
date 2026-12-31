@@ -153,10 +153,12 @@ pub fn find_setup(dir: &Path, game: Option<&Path>) -> Option<PathBuf> {
         entries.sort_by_key(|e| e.file_name());
         for e in entries {
             let p = e.path();
-            if e.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
+            // O tipo vem na própria listagem; perguntar ao disco por arquivo pesava num jogo de muitos.
+            let Ok(tipo) = e.file_type() else { continue };
+            if tipo.is_symlink() {
                 continue;
             }
-            if p.is_dir() {
+            if tipo.is_dir() {
                 if depth < 1 {
                     stack.push((p, depth + 1));
                 }
@@ -214,10 +216,12 @@ pub fn find_exe(dir: &Path, names: &[&str]) -> Option<PathBuf> {
         entries.sort_by_key(|e| e.file_name());
         for e in entries {
             let p = e.path();
-            if e.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
+            // O tipo vem na própria listagem; perguntar ao disco por arquivo pesava num jogo de muitos.
+            let Ok(tipo) = e.file_type() else { continue };
+            if tipo.is_symlink() {
                 continue;
             }
-            if p.is_dir() {
+            if tipo.is_dir() {
                 if depth < 4 {
                     stack.push((p, depth + 1));
                 }
