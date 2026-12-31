@@ -240,6 +240,8 @@ struct Args {
     number: u32,
     /// Enquanto este arquivo existir há um jogo aberto: tudo cede a vez a ele.
     yield_file: Option<String>,
+    /// Por qual parte começar, com mais de uma faixa: os números delas, em ordem.
+    order: Option<String>,
     archives: Vec<String>,
 }
 
@@ -251,6 +253,7 @@ fn parse_args() -> Args {
     let mut lanes = Vec::new();
     let mut number = 0;
     let mut yield_file = None;
+    let mut order = None;
     let mut archives = Vec::new();
 
     let mut it = env::args().skip(1);
@@ -267,6 +270,7 @@ fn parse_args() -> Args {
             }
             "--number" => number = it.next().and_then(|n| n.parse().ok()).unwrap_or(0),
             "--yield" => yield_file = it.next(),
+            "--order" => order = it.next(),
             other => archives.push(other.to_string()),
         }
     }
@@ -280,6 +284,7 @@ fn parse_args() -> Args {
             lanes,
             number,
             yield_file,
+            order,
             archives,
         },
         _ => {
@@ -378,7 +383,7 @@ fn main() {
         let mut all = vec![lanes::Lane { dll: args.dll.clone(), temp: temp.clone() }];
         all.extend(args.lanes.iter().cloned());
         let game = || args.yield_file.as_deref().is_some_and(|f| std::path::Path::new(f).exists());
-        if !lanes::run(&args.dest, &all, &args.archives, game) {
+        if !lanes::run(&args.dest, &all, &args.archives, args.order.as_deref(), game) {
             fail("perdi o contato com os desempacotadores");
         }
         emit(r#"{"event":"done","code":0}"#);

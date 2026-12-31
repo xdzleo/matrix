@@ -666,6 +666,10 @@ fn pede_o_setup(setup: &Path) -> Option<String> {
  * do áudio leva 70 s em um núcleo, a maior 29 s em três, e a memória não passa de 2,2 GB. Três
  * faixas cabem; antes de começar cada parte, o desempacotador ainda confere a memória livre. */
 const FAIXAS: usize = 3;
+/// Com oito núcleos ou mais, uma quarta: num repack com dois idiomas, três faixas ficavam só com áudio
+/// (um núcleo cada), e a parte principal esperava uma delas acabar.
+const FAIXAS_LARGO: usize = 4;
+const NUCLEOS_LARGO: usize = 8;
 /// Memória livre para abrir mais de uma faixa.
 const MEMORIA_LIVRE: u64 = 8 << 30;
 /// Instalações pelo caminho direto agora: com outra andando, cada uma fica com uma faixa só.
@@ -686,7 +690,7 @@ impl Drop for Direta {
 /// índice que não abriu, duas partes que escrevem o mesmo arquivo (vale a última, e a ordem
 /// importa), disco sem lugar para o jogo com o repack inteiro ao lado, pouca memória, outra
 /// instalação andando.
-fn faixas(indices: &[Option<crate::freearc::Indice>], livre: u64, memoria: u64, sozinha: bool) -> usize {
+fn faixas(indices: &[Option<crate::freearc::Indice>], livre: u64, memoria: u64, sozinha: bool, nucleos: usize) -> usize {
     if indices.len() < 2 || !sozinha || memoria < MEMORIA_LIVRE {
         return 1;
     }
@@ -699,7 +703,13 @@ fn faixas(indices: &[Option<crate::freearc::Indice>], livre: u64, memoria: u64, 
             return 1;
         }
     }
-    if livre < aberto.saturating_add(APERTADO) { 1 } else { FAIXAS.min(indices.len()) }
+    if livre < aberto.saturating_add(APERTADO) { 1 } else {
+        (if nucleos >= NUCLEOS_LARGO { FAIXAS_LARGO } else { FAIXAS }).min(indices.len())
+    }
+}
+
+fn nucleos() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
 }
 
 /// Uma segunda pasta com as mesmas ferramentas. Só os `.ini` são copiados (cada faixa escreve a
@@ -716,6 +726,19 @@ fn repetir_ferramentas(de: &Path, para: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Por qual parte começar: a mais demorada. O TAMANHO NÃO DIZ A DEMORA: o áudio (`mpzz`) sai a 13 MB/s
+/// num núcleo só, e o resto a centenas; a parte dele, menor que as outras, começava por último e as
+/// faixas esperavam por ela.
+fn ordem_das_partes(indices: &[Option<crate::freearc::Indice>], tamanhos: &[u64]) -> String {
+    let demora = |i: usize| match &indices[i] {
+        Some(indice) => indice.blocos.iter().map(|b| b.aberto / if b.metodo.contains("mpzz") { 13 } else { 400 }).sum(),
+        None => tamanhos[i] / 100,
+    };
+    let mut ordem: Vec<usize> = (0..indices.len()).collect();
+    ordem.sort_by_key(|&i| std::cmp::Reverse(demora(i)));
+    ordem.iter().map(usize::to_string).collect::<Vec<_>>().join(",")
 }
 const POR_FAZER: &str = "este repack tem uma última etapa que só o instalador dele faz";
 
@@ -812,7 +835,7 @@ pub fn instalar_direto(setup: &Path, destino: &Path, apagar_partes: bool, progre
         let direta = Direta::comecar();
         let indices: Vec<_> = arquivos.iter().map(|a| crate::freearc::ler(a)).collect();
         let (usada, memoria) = crate::processos::memoria_total();
-        let quantas = faixas(&indices, crate::download::livre_no_volume(destino).unwrap_or(0), memoria - usada, direta.0 == 0);
+        let quantas = faixas(&indices, crate::download::livre_no_volume(destino).unwrap_or(0), memoria.saturating_sub(usada), direta.0 == 0, nucleos());
         // As pastas das outras faixas, antes de os `.ini` ganharem a pasta de trabalho da primeira.
         let mut outras = Vec::new();
         for n in 2..=quantas {
@@ -860,6 +883,7 @@ pub fn instalar_direto(setup: &Path, destino: &Path, apagar_partes: bool, progre
         };
         avisar_do_jogo();
         parametros.push_str(&format!(" --yield {}", aspas(&ceder)));
+        parametros.push_str(&format!(" --order {}", ordem_das_partes(&indices, &tamanhos)));
         for arquivo in &arquivos {
             parametros.push(' ');
             parametros.push_str(&aspas(arquivo));
@@ -2939,6 +2963,18 @@ mod tests {
         assert_eq!(etapa_no_indice(&indice(&[("inner.fgpack", 1)]), false), Some("inner.fgpack"));
     }
 
+    #[test]
+    fn a_mais_demorada_comeca_primeiro() {
+        let parte = |metodo: &str, aberto: u64| {
+            let bloco = crate::freearc::Bloco { metodo: metodo.into(), guardado: 0, aberto };
+            Some(crate::freearc::Indice { blocos: vec![bloco], ..Default::default() })
+        };
+        // O vídeo, o jogo, o áudio (a menor das três no disco) e uma pequena.
+        let indices = [parte("srep+4x4:tor", 2_100_000_000), parte("srep+magic2", 12_500_000_000), parte("mpzz+srep", 900_000_000), parte("lollypop", 600_000)];
+        assert_eq!(ordem_das_partes(&indices, &[2_095_000_000, 1_838_000_000, 838_000_000, 115_000]), "2,1,0,3");
+        assert_eq!(ordem_das_partes(&[None, None], &[5_000, 9_000]), "1,0", "sem índice, vale o tamanho");
+    }
+
     /// O que o índice decide num repack de verdade, sem desempacotar nada: `VITRINE_DIRETO_SETUP`.
     #[test]
     #[ignore = "VITRINE_DIRETO_SETUP aponta para o setup de um repack"]
@@ -2948,7 +2984,7 @@ mod tests {
         let etapa = pede_o_setup(&setup);
         println!("só o setup termina: {etapa:?}, em {:?}", comeco.elapsed());
         let indices: Vec<_> = arquivos_diretos(&setup).iter().map(|a| crate::freearc::ler(a)).collect();
-        println!("faixas: {}", faixas(&indices, u64::MAX, u64::MAX, true));
+        println!("faixas: {}", faixas(&indices, u64::MAX, u64::MAX, true, nucleos()));
         assert!(indices.iter().all(Option::is_some), "todo índice abriu");
     }
 
@@ -2956,16 +2992,17 @@ mod tests {
     fn partes_lado_a_lado_so_na_certeza() {
         let (a, b) = (Some(indice(&[("a.pak", 10 << 30)])), Some(indice(&[("b.pak", 5 << 30)])));
         let (disco, memoria) = (100 << 30, 20 << 30);
-        assert_eq!(faixas(&[a.clone(), b.clone()], disco, memoria, true), 2, "nunca mais faixas que partes");
+        assert_eq!(faixas(&[a.clone(), b.clone()], disco, memoria, true, 16), 2, "nunca mais faixas que partes");
         let muitas: Vec<_> = (0..5).map(|n| Some(indice(&[(format!("{n}.pak").as_str(), 1)]))).collect();
-        assert_eq!(faixas(&muitas, disco, memoria, true), FAIXAS);
-        assert_eq!(faixas(&[a.clone()], disco, memoria, true), 1, "uma parte só");
-        assert_eq!(faixas(&[a.clone(), None], disco, memoria, true), 1, "índice que não abriu");
-        assert_eq!(faixas(&[a.clone(), b.clone()], disco, memoria, false), 1, "outra instalação andando");
-        assert_eq!(faixas(&[a.clone(), b.clone()], disco, 4 << 30, true), 1, "pouca memória");
-        assert_eq!(faixas(&[a.clone(), b.clone()], 16 << 30, memoria, true), 1, "disco apertado");
+        assert_eq!(faixas(&muitas, disco, memoria, true, 4), 3);
+        assert_eq!(faixas(&muitas, disco, memoria, true, 8), 4, "com núcleos de sobra, uma a mais");
+        assert_eq!(faixas(&[a.clone()], disco, memoria, true, 16), 1, "uma parte só");
+        assert_eq!(faixas(&[a.clone(), None], disco, memoria, true, 16), 1, "índice que não abriu");
+        assert_eq!(faixas(&[a.clone(), b.clone()], disco, memoria, false, 16), 1, "outra instalação andando");
+        assert_eq!(faixas(&[a.clone(), b.clone()], disco, 4 << 30, true, 16), 1, "pouca memória");
+        assert_eq!(faixas(&[a.clone(), b.clone()], 16 << 30, memoria, true, 16), 1, "disco apertado");
         let mesmo = Some(indice(&[("A.PAK", 1)]));
-        assert_eq!(faixas(&[a, b, mesmo], disco, memoria, true), 1, "o mesmo arquivo em duas partes: a ordem importa");
+        assert_eq!(faixas(&[a, b, mesmo], disco, memoria, true, 16), 1, "o mesmo arquivo em duas partes: a ordem importa");
     }
 
     #[test]

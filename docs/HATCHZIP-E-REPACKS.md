@@ -176,6 +176,10 @@ Os 4.332 arquivos saem idênticos (SHA-256). O que sobra é o algoritmo do repac
 `work`) é vista no índice das partes, em milissegundos (`src/freearc.rs`). Antes, o caminho
 direto desempacotava o repack inteiro, descobria a sobra e começava tudo de novo pelo setup.
 
+**A ordem das partes** vai do Matrix para o desempacotador (`--order`): a mais demorada primeiro. O tamanho
+engana: o áudio (`mpzz`) é um fluxo só, de ponta a ponta, num núcleo só, a uns 13 MB/s. Com oito núcleos ou
+mais, uma quarta faixa: dois idiomas ocupavam três com áudio, e a parte principal esperava.
+
 **Com um jogo à vista**, os descompactadores ficam na prioridade mais baixa do Windows e uma
 parte começa por vez; sem jogo, voltam ao normal na hora.
 
