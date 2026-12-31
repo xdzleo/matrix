@@ -616,7 +616,7 @@ fn traz_etapa_final(ferramentas: &Path) -> bool {
     std::fs::read_dir(ferramentas).into_iter().flatten().flatten().map(|e| e.path())
         .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() < 64 << 20))
         .filter_map(|p| std::fs::read(p).ok())
-        .any(|t| CORRECAO.iter().any(|c| t.windows(c.len()).any(|j| j == *c)))
+        .any(|t| CORRECAO.iter().any(|c| memchr::memmem::find(&t, c).is_some()))
 }
 
 /// O que ficou por aplicar no jogo desempacotado: a correção, pelo começo dela, ou o pacote, pelo nome.
