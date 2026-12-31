@@ -141,6 +141,7 @@ pub fn blocos(pagina: usize, ui: &UiState) -> Vec<(&'static str, Vec<Linha>)> {
         Qual::Seguranca => vec![("Proteções", de(Seguranca, &[0, 1, 2])), ("Cracks de hypervisor", de(Seguranca, &[3, 4]))],
         Qual::Sistema => vec![
             ("Console", de(Sistema, &[1, 5])),
+            ("Voltar ao recomendado", de(Sistema, &[lista::SISTEMA_REDEFINIR])),
             ("Problemas", de(Sistema, &[0])),
             ("Sair", de(Sistema, &[2])),
         ],
