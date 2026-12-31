@@ -5766,6 +5766,14 @@ unsafe fn run() -> windows::core::Result<()> {
         // frente e nada mudando, uma vez por segundo basta.
         let frente_das_barras = GetForegroundWindow();
         if std::mem::replace(&mut barras_frente, frente_das_barras) != frente_das_barras { barras_mudou = true; }
+        /* A TECLA WINDOWS SEM A BARRA À VISTA: o menu abre por cima do que está na frente, sem mudar de modo,
+         * e ao fechar devolve a frente a quem estava. Aberto, o segundo toque o fecha. */
+        if tecla_windows::pediu() {
+            let frente = console_guard::foreground_root();
+            let jogos = if iniciar::aberto() { Vec::new() } else { jogos_do_iniciar(&lib) };
+            let abriu = barra_console::ancora_sem_barra(monitors::of_window(frente).0 as isize, frente.0 as usize).is_some_and(|a| iniciar::abrir(a, jogos, false));
+            if !abriu { mouse_controle::abrir_iniciar(false); }
+        }
         // Quem saiu pelo teclado ou mouse voltou (Alt+Tab, um clique, o aplicativo fechado): com um
         // jogo aberto, a dashboard fica, como no botão Xbox.
         if frente_das_barras == hwnd && saida_da_pessoa::voltar() {
@@ -5846,6 +5854,8 @@ unsafe fn run() -> windows::core::Result<()> {
             teclas::SEMPRE.store(ui.atalhos_sempre, std::sync::atomic::Ordering::Release);
             teclas::acertar(if background_test || console_test { 0 } else { teclas::opcoes(&ui) }, hwnd, &game_roots);
             tecla_windows::armar(!background_test && !console_test && (teclas::quer_gancho() || !barra_console::telas_a_vista().is_empty()));
+            // Sem nada do Windows à vista, o Iniciar também é sempre o nosso: na dashboard, no jogo e no vídeo.
+            tecla_windows::sempre_nosso(if ui.area_de_trabalho && ui.esconder_barra && !background_test && !console_test { hwnd.0 as usize } else { 0 });
             arrasto::acertar(ui.arranjos && !background_test && !console_test, ui.nascer_aqui && !background_test && !console_test);
             if let Some(desde) = apps_na_area {
                 let tela = tela_console.0 as isize;
@@ -6945,7 +6955,7 @@ unsafe fn run() -> windows::core::Result<()> {
         /* NO MODO LIVRE A GUARDA DORME: a pessoa escolheu o aplicativo (ou a área de
          * trabalho), e a janela da frente não é "estranha". Antes, escolher o Firefox na
          * troca de aplicativo trazia a Tungsten de volta na hora. */
-        let mut frente_mudou=PENDING.with(|p|std::mem::take(&mut p.borrow_mut().foreground_changed)) && !background_test && !mouse_controle::LIVRE.load(std::sync::atomic::Ordering::Acquire) && !barra_console::focada();
+        let mut frente_mudou=PENDING.with(|p|std::mem::take(&mut p.borrow_mut().foreground_changed)) && !background_test && !mouse_controle::LIVRE.load(std::sync::atomic::Ordering::Acquire) && !barra_console::focada() && !iniciar::aberto();
         /* E DORME QUANDO A PESSOA SAIU PELO TECLADO OU PELO MOUSE (ver `saida_da_pessoa`). Com o
          * Alt+Tab ainda aberto, ninguém mexe na frente. Não vale para o que a Tungsten abriu e
          * apresenta, nem com outra pessoa no monitor e o jogo na TV: o controle é de quem joga. */
