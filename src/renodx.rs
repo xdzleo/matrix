@@ -532,8 +532,11 @@ fn pontos_do_nome(arquivo: &Path, jogo: &str) -> i32 {
     }
 }
 
-fn exes(pasta: &Path, fundo: u32, out: &mut Vec<PathBuf>) {
-    if fundo == 0 { return; }
+enum Achado { Exe(PathBuf), Pasta(PathBuf) }
+
+/// O que interessa numa pasta, na ordem da listagem.
+fn olhar(pasta: &Path) -> Vec<Achado> {
+    let mut v = Vec::new();
     for e in std::fs::read_dir(pasta).into_iter().flatten().flatten() {
         // O tipo vem na própria listagem: perguntar ao disco por arquivo custava segundos num jogo de muitos
         // arquivos, a cada ficha aberta. Só um atalho de pasta precisa da pergunta.
@@ -544,31 +547,80 @@ fn exes(pasta: &Path, fundo: u32, out: &mut Vec<PathBuf>) {
             if PASTAS_DE_TERCEIROS.iter().any(|t| rel.ends_with(t) || rel.contains(&format!("\\{t}\\"))) { continue; }
             let nome = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
             if PASTAS_DE_CONTEUDO.contains(&nome.as_str()) { continue; }
-            exes(&p, fundo - 1, out);
+            v.push(Achado::Pasta(p));
         } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe")) {
-            out.push(p);
+            v.push(Achado::Exe(p));
         }
+    }
+    v
+}
+
+fn exes(pasta: &Path, fundo: u32, out: &mut Vec<PathBuf>) {
+    if fundo == 0 { return; }
+    for a in olhar(pasta) {
+        match a { Achado::Exe(p) => out.push(p), Achado::Pasta(p) => exes(&p, fundo - 1, out) }
     }
 }
 
+/// O mesmo que `exes`, na mesma ordem, com as pastas de cada andar pedidas juntas: em outro PC da rede,
+/// quase todo o tempo é espera pela resposta de uma pasta de cada vez.
+fn exes_da_rede(pasta: &Path, fundo: u32, juntas: usize) -> Vec<PathBuf> {
+    let mut v = vec![Achado::Pasta(pasta.into())];
+    for _ in 0..fundo {
+        let pastas: Vec<&PathBuf> = v.iter().filter_map(|a| match a { Achado::Pasta(p) => Some(p), Achado::Exe(_) => None }).collect();
+        if pastas.is_empty() { break; }
+        let mut dentro = juntos(&pastas, juntas, |p| olhar(p)).into_iter();
+        // Cada pasta dá lugar ao que tem dentro: a ordem fica a de quem desce uma por uma.
+        v = v.into_iter().flat_map(|a| match a { Achado::Pasta(_) => dentro.next().unwrap_or_default(), exe => vec![exe] }).collect();
+    }
+    v.into_iter().filter_map(|a| match a { Achado::Exe(p) => Some(p), Achado::Pasta(_) => None }).collect()
+}
+
+/// `f` em cada um, vários ao mesmo tempo; as respostas saem na ordem dos pedidos.
+fn juntos<T: Sync, R: Send>(itens: &[T], quantos: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    if itens.len() < 2 { return itens.iter().map(f).collect(); }
+    let proximo = std::sync::atomic::AtomicUsize::new(0);
+    let mut v: Vec<(usize, R)> = std::thread::scope(|s| {
+        let maos: Vec<_> = (0..quantos.min(itens.len())).map(|_| s.spawn(|| {
+            let mut feitos = Vec::new();
+            loop {
+                let i = proximo.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(x) = itens.get(i) else { return feitos };
+                feitos.push((i, f(x)));
+            }
+        })).collect();
+        maos.into_iter().flat_map(|m| m.join().unwrap()).collect()
+    });
+    v.sort_by_key(|(i, _)| *i);
+    v.into_iter().map(|(_, r)| r).collect()
+}
+
+/// Pedidos ao mesmo tempo a outro PC. Esperam a rede, e não o processador.
+const JUNTAS_NA_REDE: usize = 16;
+
 /// O executável que renderiza (onde o ReShade e o addon vão), pelo ranking do ExeLocator.
 pub fn executavel_do_jogo(pasta: &Path, jogo: &str, dica: Option<&Path>) -> Option<PathBuf> {
+    let juntas = if crate::jogos_no_disco::em_outro_pc(pasta) { JUNTAS_NA_REDE } else { 1 };
+    executavel_com(pasta, jogo, dica, juntas)
+}
+
+fn executavel_com(pasta: &Path, jogo: &str, dica: Option<&Path>, juntas: usize) -> Option<PathBuf> {
     let mut todos = Vec::new();
-    exes(pasta, 5, &mut todos);
+    if juntas > 1 { todos = exes_da_rede(pasta, 5, juntas) } else { exes(pasta, 5, &mut todos) }
+    todos.retain(|f| !eh_stub(f, jogo));
+    let ver = |f: &PathBuf| (ler_pe(f), std::fs::metadata(f).map_or(0, |m| m.len()));
+    let vistos = if juntas > 1 { juntos(&todos, juntas, ver) } else { todos.iter().map(ver).collect() };
     let mut melhor: Option<(i32, u64, PathBuf)> = None;
-    for f in todos {
-        if eh_stub(&f, jogo) { continue; }
+    for (f, (pe, tam)) in todos.into_iter().zip(vistos) {
         let nome = f.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
         let mut pontos = 0;
         if nome.ends_with("-win64-shipping.exe") || nome.ends_with("-wingdk-shipping.exe") { pontos += 1000; }
         pontos += pontos_do_nome(&f, jogo) * 3;
-        let pe = ler_pe(&f);
         let gpu = pe.as_ref().is_some_and(|p| p.imports.iter().any(|i| i == "dxgi.dll" || i.starts_with("d3d") || i == "opengl32.dll" || i == "vulkan-1.dll"));
         if gpu { pontos += 400; }
         if eh_utilitario(&f) { pontos -= 600; }
         if pe.as_ref().is_some_and(|p| p.x64) { pontos += 120; }
         if dica.is_some_and(|d| d == f) { pontos += 80; }
-        let tam = std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0);
         if melhor.as_ref().map_or(true, |(p, t, _)| (pontos, tam) > (*p, *t)) {
             melhor = Some((pontos, tam, f));
         }
@@ -1419,10 +1471,66 @@ mod tests {
         exes_perguntando(&d, 5, &mut antes);
         exes(&d, 5, &mut agora);
         assert_eq!(antes, agora);
+        for n in [2, 8, 64] { assert_eq!(exes_da_rede(&d, 5, n), antes, "{n} juntas"); }
+        for f in 0..5 { let mut v = Vec::new(); exes(&d, f, &mut v); assert_eq!(exes_da_rede(&d, f, 8), v, "fundo {f}"); }
         assert!(agora.contains(&d.join("ligada").join("bin").join("ligado.exe")), "{agora:?}");
         assert!(agora.iter().any(|p| p.ends_with("no-limite.exe")) && !agora.iter().any(|p| p.ends_with("fundo.exe")));
         let _ = std::fs::remove_dir(d.join("ligada"));
         let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    /// Árvores sorteadas: pedir junto acha os mesmos, na mesma ordem, e escolhe o mesmo.
+    #[test]
+    fn pedir_as_pastas_juntas_nao_muda_a_resposta() {
+        let raiz = std::env::temp_dir().join(format!("matrix-renodx-juntas-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&raiz);
+        let mut s = 5u64;
+        let mut dado = move |n: usize| { s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (s >> 33) as usize % n };
+        for volta in 0..12 {
+            let d = raiz.join(volta.to_string());
+            std::fs::create_dir_all(&d).unwrap();
+            let mut pastas = vec![d.clone()];
+            for n in 0..40 {
+                let em = pastas[dado(pastas.len())].clone();
+                if dado(2) == 0 {
+                    let p = em.join([format!("p{n}"), "Data".into(), "redist".into(), format!("bin{n}")][dado(4)].clone());
+                    std::fs::create_dir_all(&p).unwrap();
+                    pastas.push(p);
+                } else { std::fs::write(em.join([format!("jogo{n}.exe"), format!("setup{n}.exe"), format!("x{n}.dll"), "Jogo.exe".into()][dado(4)].clone()), vec![b'M'; dado(5)]).unwrap(); }
+            }
+            let mut uma = Vec::new();
+            exes(&d, 5, &mut uma);
+            for n in [2, 8] {
+                assert_eq!(exes_da_rede(&d, 5, n), uma, "volta {volta}");
+                assert_eq!(executavel_com(&d, "Jogo", None, n), executavel_com(&d, "Jogo", None, 1), "volta {volta}");
+            }
+        }
+        // Uma pasta que não existe (o outro PC desligado).
+        assert!(exes_da_rede(&raiz.join("nada"), 5, 8).is_empty() && executavel_com(&raiz.join("nada"), "Jogo", None, 8).is_none());
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    /// Só lê, e não diz o nome de jogo nenhum.
+    #[test]
+    #[ignore = "mede os jogos da Steam que estão em outro PC da rede"]
+    fn medir_pastas_juntas_na_rede() {
+        let comeco = std::time::Instant::now();
+        let mut somas = [0f64; 4];
+        for (n, j) in crate::installed::steam_games().into_iter().filter(|j| crate::jogos_no_disco::em_outro_pc(&j.install_dir)).enumerate() {
+            if comeco.elapsed().as_secs() > 70 { println!("JUN\tparou no {n}"); break; }
+            // Em rodízio, para a memória do Windows não favorecer sempre o mesmo.
+            let (mut v, mut r) = ([0f64; 4], [None, None, None, None]);
+            for volta in 0..2 { for k in 0..4 {
+                let k = (k + n + volta) % 4;
+                let t = std::time::Instant::now();
+                r[k] = executavel_com(&j.install_dir, &j.name, None, [1, 4, 8, 16][k]);
+                v[k] += t.elapsed().as_secs_f64() * 500.;
+            } }
+            assert!(r.iter().all(|x| *x == r[0]), "jogo {n}");
+            for (s, x) in somas.iter_mut().zip(v) { *s += x; }
+            println!("JUN\t{n}\tuma {:.0}\t4 {:.0}\t8 {:.0}\t16 {:.0} ms", v[0], v[1], v[2], v[3]);
+        }
+        println!("JUN\tSOMA uma, 4, 8, 16: {somas:.0?} ms");
     }
 
     /// Só lê, e não diz o nome de jogo nenhum. `EXES_RAIZ`: uma pasta só, em vez das da Steam.
