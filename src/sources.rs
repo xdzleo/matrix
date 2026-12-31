@@ -1824,6 +1824,7 @@ async fn procurar_na_loja(
     };
     let total = pendentes.len();
     let mut achados = 0;
+    let mut buscas = BuscasAGravar::novas(catalogue.root(), buscas);
     for (feitos, titulo) in pendentes.into_iter().enumerate() {
         // Cada aviso faz a tela reler a pasta de capas: de 25 em 25 basta.
         if feitos % 25 == 0 {
@@ -1844,15 +1845,12 @@ async fn procurar_na_loja(
         match crate::steam::achado_na_busca(&corpo, &titulo) {
             Some((id, nome)) => {
                 index.aprender(&titulo, id, &nome);
-                buscas.insert(titulo, serde_json::json!([id, nome]));
+                buscas.anotar(titulo, serde_json::json!([id, nome]));
                 achados += 1;
             }
             None => {
-                buscas.insert(titulo, serde_json::json!([0, "", BUSCA_VERSAO]));
+                buscas.anotar(titulo, serde_json::json!([0, "", BUSCA_VERSAO]));
             }
-        }
-        if feitos % 10 == 9 {
-            gravar_buscas(catalogue.root(), &buscas);
         }
         // Um lote achado já vira capa, em vez de esperar a lista inteira.
         if achados == 25 {
@@ -1860,9 +1858,70 @@ async fn procurar_na_loja(
         }
         tokio::time::sleep(INTERVALO_BUSCA).await;
     }
-    gravar_buscas(catalogue.root(), &buscas);
+    buscas.gravar();
     shared.publish(|s| s.status.clear());
     achados
+}
+
+/* A PROCURA GRAVAVA O ARQUIVO INTEIRO A CADA DEZ BUSCAS. Num catálogo grande são mais de cinquenta mil
+ * buscas e um arquivo de 3,6 MB: uns 10 GB escritos no SSD para guardar isso. Agora grava de tempos em
+ * tempos, ao acabar e ao ser interrompida: a pessoa que mexe nas fontes ou abre uma ficha corta a procura
+ * no meio, e o que ela já perguntou não se perde. */
+struct BuscasAGravar { raiz: PathBuf, buscas: serde_json::Map<String, serde_json::Value>, novas: usize, desde: std::time::Instant }
+
+impl BuscasAGravar {
+    /// O programa fechado de repente perde no máximo isto de busca, que é refeita.
+    const DE_QUANTO: std::time::Duration = std::time::Duration::from_secs(300);
+
+    fn novas(raiz: &std::path::Path, buscas: serde_json::Map<String, serde_json::Value>) -> Self {
+        Self { raiz: raiz.to_path_buf(), buscas, novas: 0, desde: std::time::Instant::now() }
+    }
+    fn anotar(&mut self, titulo: String, resposta: serde_json::Value) {
+        self.buscas.insert(titulo, resposta);
+        self.novas += 1;
+        if self.desde.elapsed() >= Self::DE_QUANTO { self.gravar(); }
+    }
+    fn gravar(&mut self) {
+        if std::mem::take(&mut self.novas) > 0 { gravar_buscas(&self.raiz, &self.buscas); }
+        self.desde = std::time::Instant::now();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_procura_grava_de_tempos_em_tempos_e_ao_ser_interrompida() {
+    let raiz = std::env::temp_dir().join(format!("vitrine-buscas-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&raiz);
+    std::fs::create_dir_all(&raiz).unwrap();
+    let no_disco = || ler_buscas(&raiz).len();
+    let nova = || BuscasAGravar::novas(&raiz, ler_buscas(&raiz));
+    let anotar = |b: &mut BuscasAGravar, de: usize, quantas: usize| for i in de..de + quantas { b.anotar(format!("Jogo {i}"), serde_json::json!([0, "", BUSCA_VERSAO])); };
+    // Interrompida logo no começo: como antes, menos de dez se refazem.
+    { let mut b = nova(); anotar(&mut b, 0, 9); }
+    assert_eq!(no_disco(), 0);
+    // Interrompida depois: nada se perde, e só se grava uma vez.
+    { let mut b = nova(); anotar(&mut b, 0, 40); assert_eq!(no_disco(), 0); }
+    assert_eq!(no_disco(), 40);
+    // Correndo sem parar: passou o tempo, gravou.
+    let mut b = nova();
+    anotar(&mut b, 40, 5);
+    b.desde -= BuscasAGravar::DE_QUANTO;
+    anotar(&mut b, 45, 1);
+    assert_eq!((no_disco(), b.novas), (46, 0));
+    // Acabou: grava o que faltava, e nada quando não há nada novo.
+    anotar(&mut b, 46, 1);
+    b.gravar();
+    assert_eq!(no_disco(), 47);
+    std::fs::remove_file(caminho_das_buscas(&raiz)).unwrap();
+    b.gravar();
+    drop(b);
+    assert_eq!(no_disco(), 0, "sem novidade não regrava");
+    let _ = std::fs::remove_dir_all(raiz);
+}
+
+impl Drop for BuscasAGravar {
+    // Interrompida com menos de dez, como antes: não vale regravar tudo por elas.
+    fn drop(&mut self) { if self.novas >= 10 { self.gravar(); } }
 }
 
 /// O número na Steam de um jogo de PC cujo nome na loja leva um apelido ("Attack on Titan 2

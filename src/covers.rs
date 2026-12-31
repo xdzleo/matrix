@@ -448,6 +448,24 @@ fn achatada(cache: &Cache, url: &str, desde: std::time::SystemTime) -> bool {
         && std::fs::metadata(cache.path_for(url)).and_then(|m| m.modified()).is_ok_and(|feita| feita < desde)
 }
 
+/// Acima disto, listar a pasta sai mais barato do que perguntar por arquivo.
+const LISTAR: usize = 2000;
+
+/// Os endereços sem arte pronta neste cache, na ordem e uma vez cada (duas fontes com a mesma capa).
+///
+/// O CATÁLOGO INTEIRO É CONFERIDO A CADA ABERTURA e a cada 25 capas que a busca na loja acha. Eram duas
+/// perguntas ao disco por capa: com 87 mil, mais de um segundo de processador. A pasta listada de uma vez
+/// diz o mesmo, com o tamanho junto. Só confirma o que ESTÁ lá: quem não aparece, ou aparece com outro
+/// tamanho, ainda é perguntado um a um.
+fn faltam<'a>(cache: &Cache, urls: &'a [String], conserto: Option<std::time::SystemTime>) -> Vec<&'a String> {
+    let prontas = if urls.len() > LISTAR { cache.prontas() } else { Default::default() };
+    let mut vistos = std::collections::HashSet::new();
+    urls.iter()
+        .filter(|url| !url.is_empty() && vistos.insert(url.as_str()))
+        .filter(|url| !(prontas.contains(&Cache::conta(url)) || cache.has(url)) || conserto.is_some_and(|desde| achatada(cache, url, desde)))
+        .collect()
+}
+
 pub async fn fetch_and_store<F>(
     urls: &[String],
     cache_root: std::path::PathBuf,
@@ -460,14 +478,7 @@ where
 {
     let cache = Cache::sized(cache_root.clone(), (width * height) as usize);
     let conserto = ((width, height) == (COVER_WIDTH, COVER_HEIGHT)).then(|| conserto_das_quadradas(&cache_root)).flatten();
-    // Pelo tamanho no disco, sem ler a arte (ver `Cache::has`). O mesmo endereço repetido na
-    // lista (duas fontes com a mesma capa) é baixado uma vez só.
-    let mut vistos = std::collections::HashSet::new();
-    let pending: Vec<&String> = urls
-        .iter()
-        .filter(|url| !url.is_empty() && vistos.insert(url.as_str()))
-        .filter(|url| !cache.has(url) || conserto.is_some_and(|desde| achatada(&cache, url, desde)))
-        .collect();
+    let pending = faltam(&cache, urls, conserto);
 
     if pending.is_empty() {
         return 0;
@@ -741,12 +752,34 @@ impl Cache {
     /// montado percorrendo os arquivos do disco, e para saber qual fatia é a de
     /// um jogo é preciso chegar ao mesmo nome a partir do endereço dele.
     pub fn file_name(key: &str) -> String {
+        format!("{:016x}", Self::conta(key))
+    }
+
+    /// O número de que o nome é feito.
+    fn conta(key: &str) -> u64 {
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         for byte in key.bytes() {
             hash ^= byte as u64;
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
-        format!("{hash:016x}")
+        hash
+    }
+
+    /// Todas as artes prontas da pasta, pela regra de `has`, numa listagem só. A que não der para ler
+    /// fica de fora.
+    fn prontas(&self) -> std::collections::HashSet<u64> {
+        let Ok(pasta) = std::fs::read_dir(&self.root) else { return Default::default() };
+        pasta
+            .flatten()
+            .filter_map(|e| {
+                let nome = e.file_name();
+                let (nome, tipo) = nome.to_str()?.split_once('.')?;
+                let conta = u64::from_str_radix(nome, 16).ok().filter(|_| nome.len() == 16)?;
+                // No Windows vem da própria listagem, sem outra ida ao disco.
+                let m = e.metadata().ok()?;
+                (m.is_file() && (tipo == "bc7g" || tipo == "bc7" && m.len() == self.item_bytes as u64)).then_some(conta)
+            })
+            .collect()
     }
 
     fn path_for(&self, key: &str) -> PathBuf {
@@ -1010,6 +1043,59 @@ mod tests {
     fn baixar_capas(urls: &[String], raiz: &Path) -> usize {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(fetch_and_store(urls, raiz.to_path_buf(), COVER_WIDTH, COVER_HEIGHT, |_, _| {}))
+    }
+
+    /// Uma por uma, como era: a régua de `faltam`.
+    fn faltam_uma_a_uma<'a>(cache: &Cache, urls: &'a [String]) -> Vec<&'a String> {
+        let mut vistos = std::collections::HashSet::new();
+        urls.iter().filter(|u| !u.is_empty() && vistos.insert(u.as_str())).filter(|u| !cache.has(u)).collect()
+    }
+
+    #[test]
+    fn conferir_pela_listagem_diz_o_mesmo_que_uma_a_uma() {
+        let dir = pasta_de_teste("capas-faltam");
+        let cache = Cache::sized(dir.clone(), 64);
+        let mut urls: Vec<String> = (0..LISTAR + 500).map(|i| format!("https://exemplo/{i}.jpg")).collect();
+        for (i, u) in urls.iter().enumerate() {
+            match i % 7 {
+                0 => std::fs::write(cache.path_for_packed(u), b"x").unwrap(),
+                1 => {}
+                2 => std::fs::write(cache.path_for(u), [0; 63]).unwrap(),
+                3 => { std::fs::write(cache.path_for(u), [0; 63]).unwrap(); std::fs::write(cache.path_for_packed(u), b"x").unwrap(); }
+                4 if i % 2 == 0 => std::fs::create_dir(cache.path_for(u)).unwrap(),
+                5 => std::fs::write(cache.path_for(u).with_extension("parcial"), [0; 64]).unwrap(),
+                _ => std::fs::write(cache.path_for(u), [0; 64]).unwrap(),
+            }
+        }
+        for lixo in ["libretro-X.txt", "0.bc7", "zzzzzzzzzzzzzzzz.bc7", "sem-ponto", "xbox-quadradas-1.ok"] { std::fs::write(dir.join(lixo), [0; 64]).unwrap(); }
+        // Repetidos e vazios no meio, como vêm das fontes.
+        urls.push(String::new());
+        urls.extend(urls.clone().into_iter().step_by(3));
+        let (certo, novo) = (faltam_uma_a_uma(&cache, &urls), faltam(&cache, &urls, None));
+        assert!(certo.len() > 500 && certo.len() < LISTAR);
+        assert_eq!(novo, certo);
+        // Poucos endereços: nem lista a pasta, e a resposta é a mesma.
+        assert_eq!(faltam(&cache, &urls[..100], None), faltam_uma_a_uma(&cache, &urls[..100]));
+        // A pasta que sumiu: faltam todas, sem erro.
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(faltam(&cache, &urls, None).len(), LISTAR + 500);
+    }
+
+    /// Só lê: `CAPAS_RAIZ` é a pasta do Matrix, com o catálogo e as capas.
+    #[test]
+    #[ignore = "mede"]
+    fn medir_conferir_o_catalogo() {
+        let raiz = PathBuf::from(std::env::var_os("CAPAS_RAIZ").unwrap());
+        let urls: Vec<String> = crate::sources::do_disco(&raiz).into_iter().map(|e| e.cover_url).filter(|u| !u.is_empty()).collect();
+        let cache = Cache { root: raiz.join("capas"), item_bytes: COVER_BYTES };
+        let mede = |nome: &str, f: &dyn Fn() -> usize| {
+            let mut v: Vec<f64> = (0..5).map(|_| { let t = std::time::Instant::now(); std::hint::black_box(f()); t.elapsed().as_secs_f64() * 1e3 }).collect();
+            v.sort_by(f64::total_cmp);
+            println!("CONFERIR\t{} endereços\t{nome}\tmediana {:.0} ms\tpior {:.0}\tfaltam {}", urls.len(), v[2], v[4], f());
+        };
+        mede("uma a uma", &|| faltam_uma_a_uma(&cache, &urls).len());
+        mede("pela listagem", &|| faltam(&cache, &urls, None).len());
+        assert_eq!(faltam(&cache, &urls, None), faltam_uma_a_uma(&cache, &urls));
     }
 
     #[test]
