@@ -245,6 +245,7 @@ pub fn abrir(ancora: Ancora, jogos: Vec<Jogo>, tudo: bool) -> bool {
             m.painel = None;
             m.largar_arquivos();
             m.volta = ancora.volta;
+            VOLTA_INTEIRA.store(m.volta != 0 && !IsIconic(HWND(m.volta as *mut _)).as_bool(), Ordering::Release);
             m.ancora = ancora;
             m.jogos = jogos;
             m.busca.clear();
@@ -293,6 +294,9 @@ pub fn abrir(ancora: Ancora, jogos: Vec<Jogo>, tudo: bool) -> bool {
     true
 }
 
+/// Quem estava na frente quando o menu abriu não estava minimizado.
+static VOLTA_INTEIRA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Fecha e devolve a frente a quem estava com ela.
 pub fn fechar() {
     let Some((h, volta)) = sumir() else { return };
@@ -301,6 +305,10 @@ pub fn fechar() {
             let v = HWND(volta as *mut _);
             // Nunca para uma janela encoberta, nem para a barra: a área de trabalho serve.
             let serve = volta != 0 && IsWindow(v).as_bool() && IsWindowVisible(v).as_bool() && !crate::monitors::encoberta(v) && !crate::barra_console::e_barra(volta);
+            // O jogo que se minimizou ao perder a frente para o menu volta inteiro.
+            if serve && VOLTA_INTEIRA.load(Ordering::Acquire) && IsIconic(v).as_bool() {
+                let _ = ShowWindowAsync(v, SW_RESTORE);
+            }
             let _ = SetForegroundWindow(if serve { v } else { GetShellWindow() });
         }
     }

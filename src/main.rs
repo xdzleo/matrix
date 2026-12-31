@@ -5504,6 +5504,8 @@ unsafe fn run() -> windows::core::Result<()> {
             unsafe { let _ = PostMessageW(HWND(janela as *mut _), WM_NULL, WPARAM(0), LPARAM(0)); }
         });
     }
+    // A tecla Windows tirou a dashboard de trás do jogo: ela volta para lá com ele.
+    let mut fora_pelo_jogo = false;
     let mut medir_ajustes = background_test.then(medida_ajustes::Medida::dos_argumentos).flatten();
     // O ícone do Matrix na barra ou no menu Iniciar: a tela inicial dele, como o botão Xbox/PS.
     macro_rules! volta_ao_painel {
@@ -5792,6 +5794,21 @@ unsafe fn run() -> windows::core::Result<()> {
         if tecla_windows::pediu() {
             let frente = console_guard::foreground_root();
             let jogos = if iniciar::aberto() { Vec::new() } else { jogos_do_iniciar(&lib) };
+            /* COM O JOGO NA FRENTE É COMO NO WINDOWS: a barra vem junto, por cima dele, e atrás fica a área de
+             * trabalho. A dashboard mora logo atrás do jogo, e quando ele se minimizava ao perder a frente era
+             * ela que aparecia. O que é avisado antes (tela cheia exclusiva) nem se minimiza. */
+            if active_game.is_some() && !iniciar::aberto() && frente != hwnd && launcher_stage.is_none() && is_game_window(frente, game_window.as_ref(), &game_roots) {
+                jogo_sem_foco::menu(true);
+                resume_auto = false; resume_de_novo = None;
+                DASHBOARD_REQUESTED.with(|v| v.set(false)); FOCUS_RETURN.with(|v| v.set(None));
+                saida_da_pessoa::sair();
+                if !ESCONDIDA.with(|v| v.replace(true)) {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                    VISIVEL.with(|v| v.set(false));
+                    fora_pelo_jogo = true;
+                }
+                barras_mudou = true;
+            }
             let abriu = barra_console::ancora_sem_barra(monitors::of_window(frente).0 as isize, frente.0 as usize).is_some_and(|a| iniciar::abrir(a, jogos, false));
             if !abriu { mouse_controle::abrir_iniciar(false); }
         }
@@ -5812,7 +5829,13 @@ unsafe fn run() -> windows::core::Result<()> {
         if barras_em.elapsed() >= barras_a_cada {
             barras_mudou = false;
             barras_em = Instant::now();
-            if saida_da_pessoa::pelo_pc() && is_game_window(console_guard::foreground_root(), game_window.as_ref(), &game_roots) { saida_da_pessoa::voltar(); }
+            let na_frente = console_guard::foreground_root();
+            // Com o Iniciar abrindo a frente ainda pode ser do jogo, e minimizado ele não voltou.
+            if saida_da_pessoa::pelo_pc() && !iniciar::aberto() && !IsIconic(na_frente).as_bool() && is_game_window(na_frente, game_window.as_ref(), &game_roots) {
+                saida_da_pessoa::voltar();
+                // A dashboard volta para trás dele, de onde a tecla Windows a tirou.
+                if std::mem::take(&mut fora_pelo_jogo) && ESCONDIDA.with(|v| v.replace(false)) { park_dashboard_behind(hwnd, na_frente); }
+            }
             // Quem saiu pelo teclado ou mouse fica com a barra do Windows, e não com a do console. Com a área
             // de trabalho do Matrix ligada não: ali não sobra nada do Windows, e a barra é sempre a nossa.
             let livre = mouse_controle::LIVRE.load(std::sync::atomic::Ordering::Relaxed) && (ui.area_de_trabalho || !saida_da_pessoa::pelo_pc());
@@ -6143,7 +6166,9 @@ unsafe fn run() -> windows::core::Result<()> {
         // O jogo voltou para a frente (ou fechou): ele volta a ver o foco e o controle de verdade.
         // Com a outra tela em uso o jogo nunca "volta para a frente": o menu fechado já basta.
         let outra_em_uso=fingindo && outra_tela_em_uso(hwnd);
-        if fingindo && (active_game.is_none() || jogo.is_none() || (!pedida && (outra_em_uso || jogo.is_some_and(|j|console_guard::foreground_root()==j)))) { jogo_sem_foco::menu(false); }
+        // Da tecla Windows a pessoa foi para outro programa: o jogo larga a tela para ele.
+        let foi_embora=!pedida && saida_da_pessoa::pelo_pc() && !iniciar::aberto() && jogo!=Some(frente_agora);
+        if fingindo && (foi_embora || active_game.is_none() || jogo.is_none() || (!pedida && (outra_em_uso || jogo.is_some_and(|j|console_guard::foreground_root()==j)))) { jogo_sem_foco::menu(false); }
         // Fingindo, o menu vale também no instante em que o foco ainda não passou do jogo para ele.
         let menu_na_frente = !background_test && active_game.is_some() && launcher_stage.is_none() && pedida && !IsIconic(hwnd).as_bool()
             && (frente_agora==hwnd || (fingindo && (outra_em_uso || frente_agora.0.is_null() || jogo.is_some_and(|j|j==frente_agora))));
