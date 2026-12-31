@@ -341,6 +341,7 @@ mod tela_abrindo;
 mod temas;
 mod matrix;
 mod catalogo_guardado;
+mod fichas_conferidas;
 mod catalogo_pronto;
 mod medida_ajustes;
 mod bancada;

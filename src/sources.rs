@@ -3525,6 +3525,7 @@ fn aquecer(
          * copiar o catálogo e perguntar ao disco por milhares de arquivos: só vale de
          * novo quando entrou jogo (fonte nova). Antes, isso rodava a cada volta. */
         let mut conferido = usize::MAX;
+        let mut conferidas = crate::fichas_conferidas::Conferidas::abrir(Catalogue::open().root());
         loop {
             crate::prioridade::ceder_async().await;
             /* PRIMEIRO, TODO JOGO DO CATÁLOGO GANHA FICHA, EM LOTE: 150 por pedido, o
@@ -3541,11 +3542,12 @@ fn aquecer(
                     (total, Vec::new(), Vec::new())
                 }
             };
+            if total > 0 && total != conferido { conferidas.olhar(&pasta); }
             let faltam: Vec<u32> = titulos
                 .into_iter()
                 .chain(do_xbox)
                 .filter(|id| *id > 0 && !no_lote.contains(id) && !sem_ficha.contains(id))
-                .filter(|id| !pasta.join(format!("{id}.json")).exists())
+                .filter(|id| !conferidas.existe(*id))
                 .collect();
             if !faltam.is_empty() {
                 if tags.is_empty() {
@@ -3582,8 +3584,9 @@ fn aquecer(
                 /* SEM OS QUE A LOJA NÃO TEM: eles nunca viram "feitos" pelo caminho normal,
                  * e voltar com eles para a fila era girar sem pausa (um núcleo inteiro, o
                  * tempo todo, enquanto a Vitrine estava aberta). */
-                fila.extend(titulos.iter().map(|e| e.appid).filter(|id| *id > 0 && !feitos.contains(id) && !sem_ficha.contains(id)).map(|id| (id, false)));
+                fila.extend(titulos.iter().map(|e| e.appid).filter(|id| *id > 0 && !feitos.contains(id) && !sem_ficha.contains(id) && !conferidas.inteira(*id)).map(|id| (id, false)));
                 if fila.is_empty() {
+                    conferidas.guardar();
                     /* NADA A FAZER: dorme até a tela pedir uma ficha ou o catálogo mudar. Antes acordava a
                      * cada 3 s para percorrer o catálogo inteiro, e a ficha pedida esperava por isso. */
                     let vistos = std::sync::Arc::downgrade(&titulos);
@@ -3616,6 +3619,7 @@ fn aquecer(
             };
             let info = match guardada {
                 Some(info) => {
+                    conferidas.conferi(id);
                     // A tela pediu porque não tem: a do disco também vai para ela.
                     if urgente {
                         if let Some(com_arte) = ficha_guardada(id) { let _ = prontas.send(com_arte); }
