@@ -262,7 +262,29 @@ pub struct Tamanho {
 /// de tudo. Um atalho de pasta (junção) não é seguido; um arquivo com dois nomes conta em cada um.
 /// `None`: não é uma pasta, ou não se deixa ler.
 #[allow(dead_code)]
-pub fn tamanho_da_pasta(caminho: &Path) -> Option<Tamanho> {
+pub fn tamanho_da_pasta(caminho: &Path) -> Option<Tamanho> { somar(caminho, false) }
+
+/// Quanto a pasta ocupa de verdade, com a conta de `download::ocupado_em`: um arquivo comum vale o tamanho
+/// dele, que já vem na listagem, e só do esparso, do comprimido e do que está na nuvem se pergunta quanto toma.
+/// A listagem pode atrasar num arquivo que outro programa está gravando: para um download, use a outra.
+pub fn ocupado_na_pasta(caminho: &Path) -> Option<u64> { somar(caminho, true).map(|t| t.no_disco) }
+
+/// Um dos que a listagem não conta direito. `None`: é um atalho.
+fn quanto_toma(pasta: &[u16], e: &Item) -> Option<u64> {
+    use std::os::windows::ffi::OsStringExt;
+    let mut v = [pasta, &[b'\\' as u16], e.nome].concat();
+    if e.atalho {
+        let tipo = std::fs::symlink_metadata(std::ffi::OsString::from_wide(&v)).ok()?.file_type();
+        if !tipo.is_dir() && !tipo.is_file() { return None; }
+        if tipo.is_dir() { return Some(0); }
+    }
+    v.push(0);
+    let mut alto = 0u32;
+    let baixo = unsafe { GetCompressedFileSizeW(PCWSTR(v.as_ptr()), Some(&mut alto)) };
+    Some(if baixo == u32::MAX { e.bytes } else { u64::from(alto) << 32 | u64::from(baixo) })
+}
+
+fn somar(caminho: &Path, ocupado: bool) -> Option<Tamanho> {
     let raiz: Vec<u16> = longo(caminho);
     let fila = Mutex::new((vec![raiz.clone()], 0usize));
     let chegou = Condvar::new();
@@ -283,10 +305,14 @@ pub fn tamanho_da_pasta(caminho: &Path) -> Option<Tamanho> {
             let mut filhas = Vec::new();
             let leu = listar(&p, &mut buf, |e| {
                 if !e.pasta {
-                    (t.bytes, t.no_disco, t.arquivos) = (t.bytes + e.bytes, t.no_disco + e.no_disco, t.arquivos + 1);
+                    let toma = if !ocupado { e.no_disco }
+                        // O arquivo que cabe no registro dele não toma espaço, e vale o tamanho como os outros.
+                        else if e.atalho || e.menor || e.bytes >= 4096 && e.no_disco < e.bytes { quanto_toma(&p, &e).unwrap_or(0) }
+                        else { e.bytes };
+                    (t.bytes, t.no_disco, t.arquivos) = (t.bytes + e.bytes, t.no_disco + toma, t.arquivos + 1);
                 } else {
                     t.pastas += 1;
-                    if !e.atalho {
+                    if !e.atalho || ocupado && quanto_toma(&p, &e).is_some() {
                         filhas.push([&p[..], &[b'\\' as u16], e.nome].concat());
                     }
                 }
@@ -312,6 +338,8 @@ struct Item<'a> {
     nome: &'a [u16],
     pasta: bool,
     atalho: bool,
+    /// Esparso ou comprimido.
+    menor: bool,
     bytes: u64,
     no_disco: u64,
 }
@@ -345,7 +373,7 @@ fn listar(pasta: &[u16], buf: &mut [u64], mut f: impl FnMut(Item)) -> bool {
                 let nome = std::slice::from_raw_parts(e.FileName.as_ptr(), n);
                 if nome != [b'.' as u16] && nome != [b'.' as u16; 2] {
                     let tem = |a: FILE_FLAGS_AND_ATTRIBUTES| e.FileAttributes & a.0 != 0;
-                    f(Item { nome, pasta: tem(FILE_ATTRIBUTE_DIRECTORY), atalho: tem(FILE_ATTRIBUTE_REPARSE_POINT), bytes: e.EndOfFile as u64, no_disco: e.AllocationSize as u64 });
+                    f(Item { nome, pasta: tem(FILE_ATTRIBUTE_DIRECTORY), atalho: tem(FILE_ATTRIBUTE_REPARSE_POINT), menor: tem(FILE_ATTRIBUTE_SPARSE_FILE) || tem(FILE_ATTRIBUTE_COMPRESSED), bytes: e.EndOfFile as u64, no_disco: e.AllocationSize as u64 });
                 }
                 if e.NextEntryOffset == 0 {
                     break;

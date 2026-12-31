@@ -371,8 +371,11 @@ pub fn lembrar_tamanhos(v: &mut [Jogo]) {
     medidos(|m| for j in v.iter_mut().filter(|j| j.tamanho.is_none()) { j.tamanho = m.get(&j.chave()).copied(); });
 }
 
+/// Uma pasta que a listagem rápida não abre vai pela conta de sempre.
+fn ocupado(p: &Path) -> u64 { crate::indice_arquivos::ocupado_na_pasta(p).unwrap_or_else(|| crate::download::ocupado_em(p)) }
+
 fn medir(j: &Jogo) -> u64 {
-    let peso = |p: &PathBuf| if p.is_dir() { crate::download::ocupado_em(p) } else { std::fs::metadata(p).map_or(0, |m| m.len()) };
+    let peso = |p: &PathBuf| if p.is_dir() { ocupado(p) } else { std::fs::metadata(p).map_or(0, |m| m.len()) };
     match &j.como { Como::Arquivos(v) => v.iter().map(peso).sum(), _ => peso(&j.onde) }
 }
 
@@ -787,6 +790,59 @@ pub fn de_exemplo() -> Vec<Jogo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn o_tamanho_pela_listagem_e_o_mesmo() {
+        let raiz = std::env::temp_dir().join(format!("matrix-ocupado-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&raiz);
+        let (d, fora) = (raiz.join("jogo"), raiz.join("fora"));
+        for p in ["a/b/c/d/e/f", "vazia", "comprimida"] { std::fs::create_dir_all(d.join(p)).unwrap(); }
+        std::fs::create_dir_all(&fora).unwrap();
+        std::fs::write(fora.join("nao conta.bin"), vec![1u8; 70_000]).unwrap();
+        for (n, t) in [0usize, 1, 500, 700, 4095, 4096, 4097, 70_000, 3 << 20].into_iter().enumerate() {
+            for p in ["", "a/b", "a/b/c/d/e/f"] { std::fs::write(d.join(p).join(format!("{n} é.bin")), (0..t).map(|i| (i * 7 + i / 251) as u8).collect::<Vec<_>>()).unwrap(); }
+        }
+        std::fs::write(d.join("comprimida/zeros.bin"), vec![0u8; 2 << 20]).unwrap();
+        std::fs::write(d.join("a/programa.bin"), vec![3u8; 2 << 20]).unwrap();
+        std::fs::File::create(d.join("esparso.bin")).unwrap();
+        let roda = |exe: &str, args: &[&std::ffi::OsStr]| assert!(std::process::Command::new(exe).args(args).output().unwrap().status.success(), "{exe}");
+        let o = std::ffi::OsStr::new;
+        roda("fsutil", &[o("sparse"), o("setflag"), d.join("esparso.bin").as_os_str()]);
+        std::fs::File::options().write(true).open(d.join("esparso.bin")).unwrap().set_len(50 << 20).unwrap();
+        roda("compact", &[o("/c"), d.join("comprimida/zeros.bin").as_os_str()]);
+        // A compressão do Windows para programas, que não aparece nos atributos.
+        roda("compact", &[o("/c"), o("/exe:xpress16k"), d.join("a/programa.bin").as_os_str()]);
+        roda("cmd", &[o("/c"), o("mklink"), o("/J"), d.join("ligada").as_os_str(), fora.as_os_str()]);
+        let certo = crate::download::ocupado_em(&d);
+        let aparente = crate::indice_arquivos::tamanho_da_pasta(&d).unwrap().bytes;
+        assert!(certo + (52 << 20) < aparente, "o esparso e os comprimidos ocupam menos: {certo} {aparente}");
+        assert_eq!(crate::indice_arquivos::ocupado_na_pasta(&d), Some(certo));
+        assert_eq!((ocupado(&d), ocupado(&d.join("vazia")), ocupado(&raiz.join("nada"))), (certo, 0, 0));
+        let _ = std::fs::remove_dir(d.join("ligada"));
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    /// Só lê, e não diz o nome de jogo nenhum. `EXES_RAIZ`: mais uma pasta.
+    #[test]
+    #[ignore = "mede as pastas dos jogos deste PC"]
+    fn medir_o_tamanho_pela_listagem() {
+        let ms = |f: &mut dyn FnMut()| { let t = std::time::Instant::now(); f(); t.elapsed().as_secs_f64() * 1e3 };
+        let comeco = std::time::Instant::now();
+        let mut somas = [0f64; 2];
+        let pastas = std::env::var_os("EXES_RAIZ").map(PathBuf::from).into_iter()
+            .chain(crate::installed::steam_games().into_iter().chain(crate::lojas_pc::jogos()).map(|j| j.install_dir).filter(|p| !em_outro_pc(p)));
+        for (n, p) in pastas.enumerate() {
+            if comeco.elapsed().as_secs() > 70 { println!("TAM\tparou no {n}"); break; }
+            let (mut a, mut b, mut va, mut vb) = (0, 0, Vec::new(), Vec::new());
+            ocupado(&p); // aquece
+            for _ in 0..if n == 0 { 2 } else { 3 } { va.push(ms(&mut || a = crate::download::ocupado_em(&p))); vb.push(ms(&mut || b = ocupado(&p))); }
+            va.sort_by(f64::total_cmp); vb.sort_by(f64::total_cmp);
+            let (x, y) = (va[va.len() / 2], vb[vb.len() / 2]);
+            somas[0] += x; somas[1] += y;
+            println!("TAM\t{n}\t{} arquivos\tantes {x:.1}\tagora {y:.1} ms\t{:.0}x\t{}", crate::indice_arquivos::tamanho_da_pasta(&p).map_or(0, |t| t.arquivos), x / y, if a == b { "igual".into() } else { format!("DIFERENTE {}", a as i64 - b as i64) });
+        }
+        println!("TAM\tSOMA {somas:.0?} ms");
+    }
     use crate::installed::Store;
 
     struct Casa(PathBuf);
