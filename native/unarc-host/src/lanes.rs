@@ -13,9 +13,9 @@
 //! gravam temporários de nome fixo na pasta em que estão. E tem a sua faixa de números nas pontes
 //! (ver `cls_shim::use_lane`).
 //!
-//! A MAIOR PRIMEIRO: com a maior por último, as outras faixas ficariam vazias esperando por ela. O
-//! tamanho não diz a demora (o áudio leva mais que partes maiores), mas ordenar pelo compressor não
-//! mudou nada na medida: 79,4 s contra 78,9 s no AI: The Somnium Files.
+//! A MAIS DEMORADA PRIMEIRO: com ela por último, as outras faixas ficariam vazias esperando. Quem
+//! sabe a demora é quem leu o índice das partes, e manda a ordem em `--order`; sem ela, vale o
+//! tamanho, que erra com o áudio (uma parte de 0,8 GB leva mais que uma de 2 GB).
 
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
@@ -38,6 +38,14 @@ pub fn largest_first(sizes: &[u64]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..sizes.len()).collect();
     order.sort_by_key(|&i| std::cmp::Reverse(sizes[i]));
     order
+}
+
+/// A ordem de `--order 2,0,1`; `None` se não é cada parte uma vez.
+pub fn asked_order(text: &str, archives: usize) -> Option<Vec<usize>> {
+    let order: Vec<usize> = text.split(',').map(|n| n.parse().ok()).collect::<Option<_>>()?;
+    let mut sorted = order.clone();
+    sorted.sort_unstable();
+    sorted.into_iter().eq(0..archives).then_some(order)
 }
 
 /// O número depois de `"campo":` numa linha escrita por este mesmo programa.
@@ -81,11 +89,12 @@ const SETTLE: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Desempacota tudo; `one_at_a_time` diz, a cada parte por começar, se há um jogo aberto (aí só uma
 /// faixa trabalha). O erro já foi contado pelo filho que falhou.
-pub fn run(dest: &str, lanes: &[Lane], archives: &[String], one_at_a_time: impl Fn() -> bool) -> bool {
+pub fn run(dest: &str, lanes: &[Lane], archives: &[String], order: Option<&str>, one_at_a_time: impl Fn() -> bool) -> bool {
     let Ok(me) = std::env::current_exe() else { crate::fail("não achei o próprio programa") };
     let sizes: Vec<u64> = archives.iter().map(|a| std::fs::metadata(a).map_or(0, |m| m.len())).collect();
     let grand: u64 = sizes.iter().sum();
-    let mut waiting: std::collections::VecDeque<usize> = largest_first(&sizes).into();
+    let mut waiting: std::collections::VecDeque<usize> =
+        order.and_then(|o| asked_order(o, archives.len())).unwrap_or_else(|| largest_first(&sizes)).into();
     let mut free: Vec<usize> = (0..lanes.len()).rev().collect();
     let mut read = vec![0u64; archives.len()];
     let mut running = 0usize;
@@ -171,6 +180,14 @@ mod tests {
     #[test]
     fn a_maior_comeca_primeiro() {
         assert_eq!(largest_first(&[20, 5, 90, 20]), [2, 0, 3, 1]);
+    }
+
+    #[test]
+    fn a_ordem_pedida_so_vale_inteira() {
+        assert_eq!(asked_order("2,0,1", 3), Some(vec![2, 0, 1]));
+        for errada in ["", "0,1", "0,1,1", "0,1,3", "0,1,2,3", "a,b,c"] {
+            assert_eq!(asked_order(errada, 3), None, "{errada}");
+        }
     }
 
     #[test]
