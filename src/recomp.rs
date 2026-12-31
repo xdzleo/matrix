@@ -879,9 +879,16 @@ fn palavras(titulo: &str) -> Vec<String> {
 
 /// O nome do arquivo parece ser deste jogo (para ROMs e ISOs soltas, de nome livre).
 pub fn parece(arquivo: &str, titulo: &str) -> bool {
-    let a = sem_apostrofo(arquivo).to_lowercase();
-    let ps = palavras(&sem_apostrofo(titulo));
-    !ps.is_empty() && ps.iter().filter(|p| a.contains(p.as_str())).count() * 2 >= ps.len().max(1)
+    tem_as_palavras(&comparavel(arquivo), &palavras(&sem_apostrofo(titulo)))
+}
+
+fn comparavel(nome: &str) -> String {
+    sem_apostrofo(nome).to_lowercase()
+}
+
+/// `parece`, com os dois lados já prontos.
+fn tem_as_palavras(comparavel: &str, palavras: &[String]) -> bool {
+    !palavras.is_empty() && palavras.iter().filter(|p| comparavel.contains(p.as_str())).count() * 2 >= palavras.len()
 }
 
 /// Os arquivos soltos que a build aceita (curingas: `*.z64`, `*.iso`...).
@@ -961,8 +968,43 @@ fn registro(chave: &str) -> Option<PathBuf> {
     Some(if p.is_file() { p.parent()?.to_path_buf() } else { p })
 }
 
+/// O que se procura para todos os ports da aba, lido uma vez por montagem. Antes cada port varria de novo as
+/// pastas de sempre inteiras e perguntava ao disco por jogo da biblioteca: segundos a cada mudança na aba.
+struct Lugares<'a> {
+    candidatos: &'a [(String, PathBuf)],
+    /// O nome e o caminho de cada candidato, como `parece` os compara.
+    nomes: Vec<(String, String)>,
+    comuns: &'a [PathBuf],
+    fora: &'a Path,
+    soltos: std::cell::OnceCell<Vec<Solta>>,
+}
+
+/// Uma pasta de sempre, ou uma de dentro dela, com o que há nela.
+struct Solta {
+    raiz: usize,
+    dir: PathBuf,
+    /// Cada nome, e ele como `parece` o compara.
+    nomes: Vec<(String, String)>,
+}
+
+impl<'a> Lugares<'a> {
+    /// `fora`: a pasta dos ports, que não é procurada (a cópia dentro dela é a de um port).
+    fn novo(candidatos: &'a [(String, PathBuf)], comuns: &'a [PathBuf], fora: &'a Path) -> Self {
+        let nomes = candidatos.iter().map(|(n, c)| (comparavel(n), comparavel(&c.to_string_lossy()))).collect();
+        Self { candidatos, nomes, comuns, fora, soltos: Default::default() }
+    }
+    fn soltos(&self) -> &[Solta] {
+        self.soltos.get_or_init(|| {
+            self.comuns.iter().enumerate().flat_map(|(raiz, r)| subpastas_sem(r, 2, 400, Some(self.fora)).into_iter().map(move |dir| (raiz, dir))).map(|(raiz, dir)| {
+                let nomes = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| { let n = e.file_name().to_string_lossy().into_owned(); let c = comparavel(&n); (n, c) }).collect();
+                Solta { raiz, dir, nomes }
+            }).collect()
+        })
+    }
+}
+
 /// Onde está a cópia: (pasta, de onde veio).
-fn achar(m: &Manifesto, titulo: &str, candidatos: &[(String, PathBuf)], steam: &[PathBuf], comuns: &[PathBuf], fora: &Path) -> Option<(PathBuf, String)> {
+fn achar(m: &Manifesto, titulo: &str, lugares: &Lugares, steam: &[PathBuf]) -> Option<(PathBuf, String)> {
     let files = &m.game.files;
     // Steam: a pasta do jogo em qualquer biblioteca.
     if !m.game.steam.is_empty() {
@@ -979,13 +1021,14 @@ fn achar(m: &Manifesto, titulo: &str, candidatos: &[(String, PathBuf)], steam: &
         }
     }
     // A biblioteca da Vitrine: jogos instalados (a pasta e as de cima) e ROMs dos Clássicos.
-    for (nome, caminho) in candidatos {
-        let dir = if caminho.is_file() { caminho.parent().map(Path::to_path_buf) } else { Some(caminho.clone()) };
-        let Some(dir) = dir else { continue };
-        let mesmo = parece(nome, titulo) || parece(&caminho.to_string_lossy(), titulo);
-        if !mesmo {
+    // Primeiro o nome, que não custa nada; o disco só para quem parece ser o jogo.
+    let quer = palavras(&sem_apostrofo(titulo));
+    for ((_, caminho), (nome, texto)) in lugares.candidatos.iter().zip(&lugares.nomes) {
+        if !tem_as_palavras(nome, &quer) && !tem_as_palavras(texto, &quer) {
             continue;
         }
+        let dir = if caminho.is_file() { caminho.parent().map(Path::to_path_buf) } else { Some(caminho.clone()) };
+        let Some(dir) = dir else { continue };
         for d in std::iter::successors(Some(dir.as_path()), |d| d.parent()).take(3) {
             if confere(d, files) {
                 return Some((d.to_path_buf(), "Biblioteca do Matrix".into()));
@@ -1001,17 +1044,11 @@ fn achar(m: &Manifesto, titulo: &str, candidatos: &[(String, PathBuf)], steam: &
     // só com o nome parecido com o do jogo, para não pegar a ROM de outro.
     let soltos = curingas(files);
     if !soltos.is_empty() {
-        for raiz in comuns {
-            for d in subpastas_sem(raiz, 2, 400, Some(fora)) {
-                let Ok(it) = std::fs::read_dir(&d) else { continue };
-                let achou = it.flatten().any(|e| {
-                    let n = e.file_name().to_string_lossy().to_string();
-                    soltos.iter().any(|p| casa(p, &n)) && parece(&n, titulo)
-                });
-                if achou && confere(&d, files) {
-                    let origem = raiz.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                    return Some((d, origem));
-                }
+        for s in lugares.soltos() {
+            let achou = s.nomes.iter().any(|(n, limpo)| tem_as_palavras(limpo, &quer) && soltos.iter().any(|p| casa(p, n)));
+            if achou && confere(&s.dir, files) {
+                let origem = lugares.comuns[s.raiz].file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                return Some((s.dir.clone(), origem));
             }
         }
     }
@@ -1088,10 +1125,11 @@ fn inocente(t: &str) -> bool {
 /// Quanto sobra num nome além do jogo; `None`: não é este jogo. "Sonic the Hedgehog 2" tem todas as
 /// palavras de "Sonic the Hedgehog" e não é ele.
 fn sobra(nome: &std::collections::HashSet<String>, quer: &[String], do_jogo: &std::collections::HashSet<String>) -> Option<usize> {
-    let tem: std::collections::HashSet<&str> = nome.iter().map(|t| canonica(t)).collect();
-    if quer.is_empty() || !quer.iter().all(|q| tem.contains(canonica(q))) {
+    // Quase todo nome é de outro jogo, e para aqui sem montar conjunto nenhum.
+    if quer.is_empty() || !quer.iter().all(|q| { let q = canonica(q); nome.iter().any(|t| canonica(t) == q) }) {
         return None;
     }
+    let tem: std::collections::HashSet<&str> = nome.iter().map(|t| canonica(t)).collect();
     let jogo: std::collections::HashSet<&str> = do_jogo.iter().map(|t| canonica(t)).collect();
     let extra: Vec<&&str> = tem.iter().filter(|t| !jogo.contains(**t) && !inocente(t)).collect();
     let outro_da_serie = extra.iter().any(|t| t.parse::<u32>().is_ok_and(|n| (2..=20).contains(&n)));
@@ -1182,10 +1220,9 @@ impl Indice {
         }
     }
 
-    /// `fora`: a pasta dos ports, que não é procurada (a cópia dentro dela é a de um port).
-    fn novo(candidatos: &[(String, PathBuf)], comuns: &[PathBuf], fora: &Path) -> Self {
+    fn novo(lugares: &Lugares) -> Self {
         let mut i = Indice::default();
-        for (nome, caminho) in candidatos.iter().filter(|(_, c)| !dentro(c, fora)) {
+        for (nome, caminho) in lugares.candidatos.iter().filter(|(_, c)| !dentro(c, lugares.fora)) {
             if caminho.is_file() {
                 i.por(caminho.clone(), nome, None);
                 if let Some(d) = caminho.parent() { i.pastas.push((d.to_path_buf(), fichas_limpas(nome), "Biblioteca do Matrix")) }
@@ -1193,14 +1230,12 @@ impl Indice {
                 i.pastas.push((caminho.clone(), fichas_limpas(nome), "Biblioteca do Matrix"));
             }
         }
-        for raiz in comuns {
-            for d in subpastas_sem(raiz, 2, 400, Some(fora)) {
-                let nome = d.file_name().map(|n| n.to_string_lossy().into_owned()).filter(|_| d != *raiz);
-                for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
-                    i.por(e.path(), "", nome.as_deref());
-                }
-                if let Some(n) = nome { i.pastas.push((d, fichas_limpas(&n), "Achada no seu PC")) }
+        for s in lugares.soltos() {
+            let nome = s.dir.file_name().map(|n| n.to_string_lossy().into_owned()).filter(|_| s.dir != lugares.comuns[s.raiz]);
+            for (arquivo, _) in &s.nomes {
+                i.por(s.dir.join(arquivo), "", nome.as_deref());
             }
+            if let Some(n) = nome { i.pastas.push((s.dir.clone(), fichas_limpas(&n), "Achada no seu PC")) }
         }
         i
     }
@@ -1714,6 +1749,8 @@ impl Mundo {
             v
         };
         let comuns = pastas_comuns(&[self.raiz.parent().map(Path::to_path_buf).unwrap_or_default()]);
+        let raiz = self.raiz.clone();
+        let lugares = Lugares::novo(candidatos, &comuns, &raiz);
         let antes = std::mem::take(&mut self.r.jogos);
         let em_curso: HashMap<&str, &Linha> = antes.iter().filter(|l| l.construindo).map(|l| (l.chave.as_str(), l)).collect();
         // O motivo de uma falha fica na linha até a próxima tentativa: a chegada do catálogo, segundos
@@ -1754,7 +1791,7 @@ impl Mundo {
                 if !e.jogo.is_empty() && Path::new(&e.jogo).exists() {
                     l.copia = e.jogo.clone();
                     l.origem = "Você escolheu".into();
-                } else if let Some((d, origem)) = achar(m, m.nome_busca(&l.titulo), candidatos, &steam, &comuns, &self.raiz) {
+                } else if let Some((d, origem)) = achar(m, m.nome_busca(&l.titulo), &lugares, &steam) {
                     l.copia = d.to_string_lossy().into_owned();
                     l.origem = origem;
                 }
@@ -1784,7 +1821,7 @@ impl Mundo {
             let nossos: std::collections::HashSet<String> = self.itens.iter().map(|i| i.entrada.repo.to_lowercase()).collect();
             let instalados: std::collections::HashSet<String> = std::fs::read_dir(pasta().join("estado")).into_iter().flatten().flatten()
                 .filter_map(|e| e.file_name().to_string_lossy().strip_suffix(".json").map(str::to_lowercase)).collect();
-            let indice = Indice::novo(candidatos, &comuns, &self.raiz);
+            let indice = Indice::novo(&lugares);
             let mut vistos = std::collections::HashSet::new();
             // O mesmo projeto pode entrar na lista da própria aba depois de instalado por aqui: a
             // linha instalada continua.
@@ -2770,7 +2807,7 @@ mod tests {
         std::fs::create_dir_all(base.join("Bloodborne")).unwrap();
         std::fs::write(base.join("Bloodborne/eboot.bin"), b"x").unwrap();
         let candidatos = vec![("Bloodborne".to_string(), base.join("Bloodborne")), ("Outro Jogo".to_string(), base.join("roms"))];
-        let i = Indice::novo(&candidatos, &[base.clone()], &base.join("Recomp"));
+        let i = Indice::novo(&Lugares::novo(&candidatos, &[base.clone()], &base.join("Recomp")));
         assert_eq!(i.arquivos.len(), 5, "só o que tem cara de ROM ou disco (o eboot.bin conta, o leia.txt não)");
         let port = |jogo: &str, plataforma: &str, aceita: &str, contem: &[&str]| rl::Port {
             jogo: jogo.into(), plataforma: plataforma.into(), aceita: aceita.into(), contem: contem.iter().map(|c| c.to_string()).collect(), ..Default::default() };
@@ -2927,5 +2964,157 @@ mod tests {
         let j = r#"{"title":"X","repo":"a/b","game":{"name":"ROM","files":["*.z64"]},"setup":{"windows":[]},"play":"x"}"#;
         let m: Manifesto = serde_json::from_str(j).unwrap();
         assert!(m.comando().is_none());
+    }
+}
+
+/// A procura de antes, para comparar.
+#[cfg(test)]
+mod procura_de_antes {
+    use super::*;
+    use std::time::Instant;
+    fn achar_antes(m: &Manifesto, titulo: &str, candidatos: &[(String, PathBuf)], steam: &[PathBuf], comuns: &[PathBuf], fora: &Path) -> Option<(PathBuf, String)> {
+        let files = &m.game.files;
+        // Steam: a pasta do jogo em qualquer biblioteca.
+        if !m.game.steam.is_empty() {
+            for raiz in steam {
+                let d = raiz.join(&m.game.steam);
+                if confere(&d, files) {
+                    return Some((d, "Steam".into()));
+                }
+            }
+        }
+        for chave in &m.game.registry {
+            if let Some(d) = registro(chave).filter(|d| confere(d, files)) {
+                return Some((d, "Instalação do Windows".into()));
+            }
+        }
+        // A biblioteca da Vitrine: jogos instalados (a pasta e as de cima) e ROMs dos Clássicos.
+        for (nome, caminho) in candidatos {
+            let dir = if caminho.is_file() { caminho.parent().map(Path::to_path_buf) } else { Some(caminho.clone()) };
+            let Some(dir) = dir else { continue };
+            let mesmo = parece(nome, titulo) || parece(&caminho.to_string_lossy(), titulo);
+            if !mesmo {
+                continue;
+            }
+            for d in std::iter::successors(Some(dir.as_path()), |d| d.parent()).take(3) {
+                if confere(d, files) {
+                    return Some((d.to_path_buf(), "Biblioteca do Matrix".into()));
+                }
+            }
+            for d in subpastas(&dir, 2, 60) {
+                if confere(&d, files) {
+                    return Some((d, "Biblioteca do Matrix".into()));
+                }
+            }
+        }
+        // ROMs e ISOs soltas em Downloads, Área de Trabalho, Documentos e na pasta de jogos:
+        // só com o nome parecido com o do jogo, para não pegar a ROM de outro.
+        let soltos = curingas(files);
+        if !soltos.is_empty() {
+            for raiz in comuns {
+                for d in subpastas_sem(raiz, 2, 400, Some(fora)) {
+                    let Ok(it) = std::fs::read_dir(&d) else { continue };
+                    let achou = it.flatten().any(|e| {
+                        let n = e.file_name().to_string_lossy().to_string();
+                        soltos.iter().any(|p| casa(p, &n)) && parece(&n, titulo)
+                    });
+                    if achou && confere(&d, files) {
+                        let origem = raiz.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                        return Some((d, origem));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn sobra_antes(nome: &std::collections::HashSet<String>, quer: &[String], do_jogo: &std::collections::HashSet<String>) -> Option<usize> {
+        let tem: std::collections::HashSet<&str> = nome.iter().map(|t| canonica(t)).collect();
+        if quer.is_empty() || !quer.iter().all(|q| tem.contains(canonica(q))) {
+            return None;
+        }
+        let jogo: std::collections::HashSet<&str> = do_jogo.iter().map(|t| canonica(t)).collect();
+        let extra: Vec<&&str> = tem.iter().filter(|t| !jogo.contains(**t) && !inocente(t)).collect();
+        let outro_da_serie = extra.iter().any(|t| t.parse::<u32>().is_ok_and(|n| (2..=20).contains(&n)));
+        // Um nome de uma palavra só ("Budokai") não distingue nada: qualquer sobra é outro jogo.
+        (!outro_da_serie && (quer.len() > 1 || extra.is_empty())).then_some(extra.len())
+    }
+
+    /// Os nomes que faltam, sobram ou se repetem dão a mesma nota de antes.
+    #[test]
+    fn a_nota_do_nome_e_a_de_antes() {
+        let nomes = ["Sonic the Hedgehog 2 (USA)", "Sonic the Hedgehog", "Zelda - Ocarina of Time", "Legend of Zelda, The - Ocarina of Time (Europe) (Rev 1)", "Dragon Ball Z Budokai", "", "2", "Pokémon Red", "Star Fox 64 III"];
+        for a in nomes {
+            for b in nomes {
+                let (f, q, j) = (fichas_limpas(a), distintivas(b), fichas_do_nome(b));
+                assert_eq!(sobra(&f, &q, &j), sobra_antes(&f, &q, &j), "{a} | {b}");
+            }
+        }
+    }
+
+    /// A cópia solta e a da biblioteca são as mesmas de antes, e a pasta dos ports continua fora.
+    #[test]
+    fn a_copia_achada_e_a_de_antes() {
+        let base = std::env::temp_dir().join(format!("vitrine-lugares-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (comum, outra, fora) = (base.join("Downloads"), base.join("ROMs"), base.join("Downloads").join("Recomp"));
+        for (d, a) in [(comum.join("n64"), "Star Fox 64 (USA).z64"), (outra.clone(), "Perfect Dark.z64"), (fora.join("x"), "Banjo-Kazooie.z64"), (base.join("lib").join("Doom Eternal"), "doom.wad"), (base.join("lib").join("Outro"), "leia.txt")] {
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join(a), b"x").unwrap();
+        }
+        let candidatos = vec![("Doom Eternal".to_string(), base.join("lib").join("Doom Eternal").join("doom.wad")), ("Outro".into(), base.join("lib").join("Outro")), ("Sumiu".into(), base.join("nada"))];
+        let comuns = [comum, outra];
+        let l = Lugares::novo(&candidatos, &comuns, &fora);
+        let mut achadas = 0;
+        for (titulo, files) in [("Star Fox 64", "*.z64"), ("Perfect Dark", "*.z64|*.n64"), ("Banjo-Kazooie", "*.z64"), ("Doom Eternal", "doom.wad"), ("Outro", "doom.wad"), ("Sumiu", "x"), ("Nada Disso", "*.z64")] {
+            let m = Manifesto { game: serde_json::from_value(serde_json::json!({ "files": [files] })).unwrap(), ..Default::default() };
+            let agora = achar(&m, titulo, &l, &[]);
+            assert_eq!(agora, achar_antes(&m, titulo, &candidatos, &[], &comuns, &fora), "{titulo}");
+            achadas += agora.is_some() as u32;
+        }
+        assert_eq!(achadas, 3);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Com o catálogo e as pastas deste PC, só lendo: `RECOMP_DADOS=<cópia da pasta recomp> RECOMP_RAIZ=<pasta dos ports>`.
+    #[test]
+    #[ignore]
+    fn medir_a_aba_de_verdade() {
+        let dados = PathBuf::from(std::env::var_os("RECOMP_DADOS").unwrap());
+        let raiz = PathBuf::from(std::env::var_os("RECOMP_RAIZ").unwrap());
+        let g: Guardado = serde_json::from_slice(&std::fs::read(dados.join("catalogo.json")).unwrap()).unwrap();
+        let ports: GuardadoPorts = serde_json::from_slice(&std::fs::read(dados.join("recomplauncher.json")).unwrap()).unwrap();
+        let jogos = crate::installed::steam_games();
+        let candidatos: Vec<(String, PathBuf)> = jogos.iter().map(|g| (g.name.clone(), g.install_dir.clone())).collect();
+        let mut steam: Vec<PathBuf> = jogos.iter().filter_map(|g| g.install_dir.parent().map(Path::to_path_buf)).collect();
+        steam.sort();
+        steam.dedup();
+        let comuns = pastas_comuns(&[raiz.parent().unwrap().to_path_buf()]);
+        println!("{} itens, {} ports, {} jogos, {} pastas de sempre", g.itens.len(), ports.ports.len(), candidatos.len(), comuns.len());
+        let itens: Vec<_> = g.itens.iter().filter_map(|i| i.manifesto.as_ref().map(|m| (m, m.nome_busca(&i.entrada.title)))).collect();
+        for volta in 0..5 {
+            let t = Instant::now();
+            let antes: Vec<_> = itens.iter().map(|(m, n)| achar_antes(m, n, &candidatos, &steam, &comuns, &raiz)).collect();
+            let a = t.elapsed();
+            let t = Instant::now();
+            let l = Lugares::novo(&candidatos, &comuns, &raiz);
+            let agora: Vec<_> = itens.iter().map(|(m, n)| achar(m, n, &l, &steam)).collect();
+            let b = t.elapsed();
+            assert_eq!(antes, agora);
+            let t = Instant::now();
+            let i = Indice::novo(&l);
+            let c = t.elapsed();
+            let t = Instant::now();
+            let n = ports.ports.iter().filter(|p| i.achar(p).is_some()).count();
+            println!("{volta}: itens {a:?} -> {b:?} | indice {c:?} ({} pastas, {} arquivos) | ports {:?} ({n} achados)", i.pastas.len(), i.arquivos.len(), t.elapsed());
+            let (quer, nomes): (Vec<_>, Vec<_>) = (ports.ports.iter().map(|p| (distintivas(&p.jogo), fichas_do_nome(&p.jogo))).collect(), i.pastas.iter().map(|p| &p.1).collect());
+            let t = Instant::now();
+            let x: Vec<_> = quer.iter().flat_map(|(q, j)| nomes.iter().map(move |n| sobra_antes(n, q, j))).collect();
+            let a = t.elapsed();
+            let t = Instant::now();
+            let y: Vec<_> = quer.iter().flat_map(|(q, j)| nomes.iter().map(move |n| sobra(n, q, j))).collect();
+            println!("   notas dos nomes {a:?} -> {:?}", t.elapsed());
+            assert_eq!(x, y);
+        }
     }
 }
