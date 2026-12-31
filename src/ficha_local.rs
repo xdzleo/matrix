@@ -4,7 +4,8 @@
 //! saem numa thread própria e chegam à ficha em dois tempos: a API primeiro, que é rápida,
 //! e o tamanho depois.
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 /// A resposta para a ficha. `alvo` é a chave: a ficha pode ter trocado no caminho.
@@ -27,6 +28,7 @@ impl Servico {
         let (tx, pedidos) = mpsc::channel::<crate::renodx::Jogo>();
         let (respostas, rx) = mpsc::channel::<Local>();
         let _ = std::thread::Builder::new().name("vitrine-ficha-local".into()).spawn(move || {
+            let mut guardadas = Guardadas::abrir(crate::celular_base::raiz_vitrine().join("api-graficas-1.json"));
             while let Ok(mut jogo) = pedidos.recv() {
                 // Só a última ficha pedida interessa.
                 while let Ok(depois) = pedidos.try_recv() {
@@ -36,7 +38,7 @@ impl Servico {
                 let Some(pasta) = jogo.pasta.clone().filter(|p| p.is_dir()) else { continue };
                 let exe = jogo.exe.clone().filter(|e| e.is_file())
                     .or_else(|| crate::renodx::executavel_do_jogo(&pasta, &jogo.nome, None));
-                let api = exe.as_deref().map(api_grafica).unwrap_or("");
+                let api = exe.as_deref().map(|e| guardadas.api(e)).unwrap_or("");
                 let mut local = Local { alvo: jogo.alvo.clone(), api, bytes: None };
                 let _ = respostas.send(local.clone());
                 crate::wake::notify();
@@ -70,7 +72,61 @@ pub fn tamanho_da_pasta(pasta: &Path) -> u64 {
 /// importação responde na maioria; o resto carrega a API por `LoadLibrary` e só a
 /// menciona por nome, então o arquivo é varrido atrás dela. Um jogo que traz as duas
 /// (Direct3D 11 e 12) sai como "DX11/DX12": qual das duas roda é opção dele.
-pub fn api_grafica(exe: &Path) -> &'static str {
+pub fn api_grafica(exe: &Path) -> &'static str { api_e_certeza(exe).0 }
+
+/// As respostas que custaram ler o executável inteiro. Num jogo em outro PC da rede eram segundos a cada
+/// ficha aberta. Vale enquanto o arquivo tiver o mesmo tamanho e a mesma data.
+struct Guardadas {
+    arquivo: PathBuf,
+    /// Pelo caminho: (tamanho, data, Agility SDK ao lado, resposta).
+    mapa: HashMap<String, (u64, u64, bool, String)>,
+}
+
+impl Guardadas {
+    /// Um arquivo cortado ou estragado é o mesmo que nenhum.
+    fn abrir(arquivo: PathBuf) -> Self {
+        let mapa = std::fs::read(&arquivo).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        Self { arquivo, mapa }
+    }
+
+    fn api(&mut self, exe: &Path) -> &'static str {
+        let chave = exe.to_string_lossy().to_lowercase();
+        let marca = || {
+            let m = std::fs::metadata(exe).ok()?;
+            Some((m.len(), m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos() as u64, tem_agility(exe.parent()?)))
+        };
+        let antes = marca();
+        if let (Some(a), Some((tam, data, sdk, api))) = (antes, self.mapa.get(&chave)) {
+            // Uma resposta que esta versão não conhece é procurada de novo.
+            if a == (*tam, *data, *sdk) { if let Some(r) = RESPOSTAS.iter().find(|r| *r == api) { return r; } }
+        }
+        let (api, certeza) = api_e_certeza(exe);
+        // O arquivo trocado durante a leitura não diz nada do que ficou.
+        if let Some((tam, data, sdk)) = antes.filter(|a| certeza && marca() == Some(*a)) {
+            if self.mapa.len() >= 4000 { self.mapa.clear(); }
+            self.mapa.insert(chave, (tam, data, sdk, api.into()));
+            if let Ok(b) = serde_json::to_vec(&self.mapa) { let _ = crate::session_store::atomic_write(&self.arquivo, &b); }
+        }
+        api
+    }
+}
+
+/// Tudo o que `decidir` responde.
+const RESPOSTAS: [&str; 10] = ["DX11/DX12", "DX12", "DX11", "Vulkan", "DX10", "DX9", "DX8", "OpenGL", "DirectDraw", ""];
+
+/// O Agility SDK (Direct3D 12 atualizado) vem ao lado do executável.
+fn tem_agility(dir: &Path) -> bool { dir.join("D3D12Core.dll").is_file() || dir.join("D3D12").join("D3D12Core.dll").is_file() }
+
+/// Diz se a leitura falhou no meio: a resposta dela serve para a tela, e não para guardar.
+struct Leitura<'a> { arquivo: std::fs::File, falhou: &'a std::cell::Cell<bool> }
+impl std::io::Read for Leitura<'_> {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        self.arquivo.read(b).inspect_err(|e| if e.kind() != std::io::ErrorKind::Interrupted { self.falhou.set(true) })
+    }
+}
+
+/// A resposta, e se ela saiu do executável lido até onde precisava (só essa se guarda).
+fn api_e_certeza(exe: &Path) -> (&'static str, bool) {
     let dir = exe.parent().unwrap_or(Path::new("."));
     /* UNITY: o executável é um lançador de poucos kilobytes, e quem desenha é a
      * `UnityPlayer.dll`. Ela menciona todas as APIs que o motor conhece, então a
@@ -84,16 +140,21 @@ pub fn api_grafica(exe: &Path) -> &'static str {
         // O padrao dele no Windows e o Direct3D 11; o 12 so conta se vier importado.
         let motor = if unity.is_file() { unity.as_path() } else { exe };
         let dx12 = crate::renodx::ler_pe(motor).is_some_and(|p| p.imports.iter().any(|i| i == "d3d12.dll"));
-        return if dx12 { "DX12" } else { "DX11" };
+        return (if dx12 { "DX12" } else { "DX11" }, false);
     }
     let (alvo, varrer) = (exe, true);
-    let importa = crate::renodx::ler_pe(alvo).map(|p| p.imports).unwrap_or_default();
-    // O Agility SDK (Direct3D 12 atualizado) vem ao lado do executável.
-    let agility = dir.join("D3D12Core.dll").is_file() || dir.join("D3D12").join("D3D12Core.dll").is_file();
+    let pe = crate::renodx::ler_pe(alvo).map(|p| p.imports);
+    let entendeu = pe.is_some();
+    let importa = pe.unwrap_or_default();
+    let agility = tem_agility(dir);
     let arquivo = (varrer && std::fs::metadata(alvo).is_ok_and(|m| m.len() <= 768 << 20)).then(|| std::fs::File::open(alvo).ok()).flatten();
     match arquivo {
-        Some(f) => decidir(&importa, agility, f),
-        None => decidir(&importa, agility, std::io::empty()),
+        Some(arquivo) => {
+            let falhou = std::cell::Cell::new(false);
+            let api = decidir(&importa, agility, Leitura { arquivo, falhou: &falhou });
+            (api, entendeu && !falhou.get())
+        }
+        None => (decidir(&importa, agility, std::io::empty()), false),
     }
 }
 
@@ -175,6 +236,103 @@ fn decidir(importa: &[String], agility: bool, binario: impl std::io::Read) -> &'
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Um executável de verdade (o deste teste) com um nome a mais no fim.
+    fn exe_com(caminho: &Path, fim: &[u8]) {
+        let b = std::fs::read(Path::new(&std::env::var_os("SystemRoot").unwrap()).join("System32").join("where.exe")).unwrap();
+        std::fs::write(caminho, [&b[..], fim].concat()).unwrap();
+    }
+
+    #[test]
+    fn a_api_guardada_so_vale_para_o_mesmo_arquivo() {
+        let d = std::env::temp_dir().join(format!("vitrine-api-guardada-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let (exe, lista) = (d.join("Jogo.exe"), d.join("api.json"));
+        let nova = || Guardadas::abrir(lista.clone());
+        exe_com(&exe, b" d3d11.dll ");
+        assert_eq!(nova().api(&exe), "DX11");
+        // Guardada mesmo: a resposta trocada à mão é a que volta, sem ler o executável.
+        let trocar = |de: &str, para: &str| { let t = std::fs::read_to_string(&lista).unwrap(); assert!(t.contains(de), "{t}"); std::fs::write(&lista, t.replace(de, para)).unwrap(); };
+        trocar("\"DX11\"", "\"DX9\"");
+        assert_eq!(nova().api(&exe), "DX9");
+        // Uma resposta desconhecida, um arquivo cortado, vazio ou de lixo: procura de novo.
+        trocar("\"DX9\"", "\"DX99\"");
+        assert_eq!(nova().api(&exe), "DX11");
+        let inteiro = std::fs::read(&lista).unwrap();
+        for n in 0..inteiro.len() { std::fs::write(&lista, &inteiro[..n]).unwrap(); assert_eq!(nova().api(&exe), "DX11", "cortado em {n}"); }
+        std::fs::write(&lista, b"[1,2]").unwrap();
+        assert_eq!(nova().api(&exe), "DX11");
+        // O jogo atualizado: outro tamanho.
+        let mut g = nova();
+        exe_com(&exe, b" vulkan-1.dll    ");
+        assert_eq!(g.api(&exe), "Vulkan");
+        // Mesmo tamanho, outra data.
+        exe_com(&exe, b" d3d10.dll       ");
+        std::fs::File::options().write(true).open(&exe).unwrap().set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!(g.api(&exe), "DX10");
+        // O Agility SDK posto ao lado depois.
+        std::fs::write(d.join("D3D12Core.dll"), b"x").unwrap();
+        assert_eq!((g.api(&exe), nova().api(&exe)), ("DX12", "DX12"));
+        // O que não se leu não se guarda: arquivo que sumiu e arquivo que não é executável.
+        std::fs::remove_file(&exe).unwrap();
+        std::fs::write(d.join("texto.exe"), b"nada").unwrap();
+        let quantas = g.mapa.len();
+        g.api(&exe); g.api(&d.join("texto.exe"));
+        assert_eq!(g.mapa.len(), quantas);
+        // Sem poder gravar, responde do mesmo jeito.
+        exe_com(&exe, b"");
+        std::fs::remove_file(d.join("D3D12Core.dll")).unwrap();
+        assert_eq!(Guardadas::abrir(d.join("nao-existe").join("x").join("api.json")).api(&exe), api_grafica(&exe));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Preso por outro programa no meio da leitura, o executável responde e não é guardado.
+    #[test]
+    fn leitura_que_falha_nao_e_guardada() {
+        use std::os::windows::io::AsRawHandle;
+        let d = std::env::temp_dir().join(format!("vitrine-api-falha-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let exe = d.join("Jogo.exe");
+        exe_com(&exe, &vec![b'x'; 3 << 20]);
+        let dono = std::fs::File::options().read(true).write(true).open(&exe).unwrap();
+        // Só o fim preso: o cabeçalho se lê, e a varredura falha no meio.
+        unsafe { windows::Win32::Storage::FileSystem::LockFile(windows::Win32::Foundation::HANDLE(dono.as_raw_handle()), 2 << 20, 0, 1 << 20, 0).unwrap(); }
+        let mut g = Guardadas::abrir(d.join("api.json"));
+        g.api(&exe);
+        assert!(g.mapa.is_empty() && !d.join("api.json").exists());
+        drop(dono);
+        g.api(&exe);
+        assert_eq!(g.mapa.len(), 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Só lê os jogos (a lista fica na pasta temporária), e não diz o nome de nenhum.
+    #[test]
+    #[ignore = "mede os jogos da Steam deste PC e dos outros da rede"]
+    fn medir_api_guardada() {
+        let ms = |f: &mut dyn FnMut()| { let t = std::time::Instant::now(); f(); t.elapsed().as_secs_f64() * 1e3 };
+        let lista = std::env::temp_dir().join(format!("vitrine-api-medida-{}.json", std::process::id()));
+        let comeco = std::time::Instant::now();
+        let mut somas = [[0f64; 3]; 2];
+        for (n, j) in crate::installed::steam_games().into_iter().enumerate() {
+            if comeco.elapsed().as_secs() > 75 { println!("GUA\tparou no {n}"); break; }
+            let fora = crate::jogos_no_disco::em_outro_pc(&j.install_dir);
+            let Some(exe) = crate::renodx::executavel_do_jogo(&j.install_dir, &j.name, None) else { continue };
+            let (mut a, mut b, mut c) = ("", "", "");
+            let antes = ms(&mut || a = api_grafica(&exe));
+            Guardadas::abrir(lista.clone()).api(&exe);
+            let mut v: Vec<f64> = (0..5).map(|_| { let mut g = Guardadas::abrir(lista.clone()); ms(&mut || b = g.api(&exe)) }).collect();
+            v.sort_by(f64::total_cmp);
+            let quente = ms(&mut || c = api_grafica(&exe));
+            assert_eq!((a, a), (b, c), "jogo {n}");
+            for (s, x) in somas[fora as usize].iter_mut().zip([antes, v[2], quente]) { *s += x; }
+            println!("GUA\t{n}\t{}\t{} MB\t{a}\tantes {antes:.1}\tagora {:.1} (pior {:.1})\tantes, ja na memoria {quente:.1}", if fora { "rede" } else { "aqui" }, std::fs::metadata(&exe).map_or(0, |m| m.len() >> 20), v[2], v[4]);
+        }
+        println!("GUA\tSOMA aqui {:.0?}\trede {:.0?}\tlista {} bytes", somas[0], somas[1], std::fs::metadata(&lista).map_or(0, |m| m.len()));
+        let _ = std::fs::remove_file(&lista);
+    }
 
     fn i(nomes: &[&str]) -> Vec<String> {
         nomes.iter().map(|n| n.to_string()).collect()
