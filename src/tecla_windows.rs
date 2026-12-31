@@ -7,6 +7,9 @@
 //! segurada. Na subida, uma tecla sem função entra no meio, e quem mais estiver ouvindo (o Windows, o
 //! Smooth) deixa de ver um toque sozinho. É o que o `guarda_tv` já faz no monitor ao lado da TV.
 //!
+//! WIN+G É O BOTÃO HOME DO CONTROLE: abre o menu rápido por cima do jogo, e outro toque o fecha. No Windows ele é o
+//! da barra de jogos do Xbox, que não abre com o Matrix no ar.
+//!
 //! O ÚLTIMO GANCHO A ENTRAR OUVE PRIMEIRO, e o Smooth também ouve esta tecla: o nosso é refeito de tempos em
 //! tempos, para um programa aberto depois não ficar na frente. Serve também se o Windows o tirar.
 use std::cell::RefCell;
@@ -25,6 +28,49 @@ static MATRIX: AtomicUsize = AtomicUsize::new(0);
 static PEDIDO: AtomicBool = AtomicBool::new(false);
 /// O Esc do Ctrl+Esc desceu para nós: a repetição e a subida dele também não passam.
 static ESC_NOSSO: AtomicBool = AtomicBool::new(false);
+
+/// A janela do Matrix, para o Win+G; 0, ele é do Windows.
+static DO_MENU: AtomicUsize = AtomicUsize::new(0);
+/// O G do Win+G desceu para nós: a repetição e a subida dele também não passam.
+static G_NOSSO: AtomicBool = AtomicBool::new(false);
+/// O Win+G foi apertado, e a tecla Windows ainda está embaixo.
+static MENU_VEM: AtomicBool = AtomicBool::new(false);
+/// O pedido do menu rápido, à espera do laço.
+static MENU: AtomicBool = AtomicBool::new(false);
+
+/// Do laço: a janela do Matrix que atende o Win+G, ou 0.
+pub fn menu_no_win_g(janela: usize) {
+    DO_MENU.store(janela, Ordering::Release);
+}
+
+/// Para o laço: pediram o menu rápido? Cada Win+G vale uma vez.
+pub fn pediu_o_menu() -> bool {
+    if !MENU.swap(false, Ordering::AcqRel) {
+        return false;
+    }
+    // O gancho avisa da subida um instante antes de o Windows a contar, e com a tecla embaixo o Matrix não toma a frente.
+    for _ in 0..20 {
+        if ![VK_LWIN, VK_RWIN].iter().any(|v| unsafe { GetAsyncKeyState(v.0 as i32) } < 0) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    true
+}
+
+/// O Matrix está de pé para abrir o menu? Se não, ou com o teclado na tela de outra pessoa, o Win+G é do Windows.
+fn abre_o_menu() -> bool {
+    let h = DO_MENU.load(Ordering::Acquire);
+    h != 0 && !crate::guarda_tv::armada() && !unsafe { IsHungAppWindow(HWND(h as *mut _)) }.as_bool()
+}
+
+/// A tecla Windows desceu ou subiu, com um Win+G feito ou não. O menu só vem na subida: com ela embaixo, o Windows
+/// não deixa trocar a janela da frente. Devolve se é a hora dele.
+fn solta_o_menu(vem: &AtomicBool, vk: u32, desce: bool) -> bool {
+    let win = vk == VK_LWIN.0 as u32 || vk == VK_RWIN.0 as u32;
+    // Outra descida: a subida anterior se perdeu, e o pedido é velho.
+    win && vem.swap(false, Ordering::AcqRel) && !desce
+}
 
 /// Do laço: a janela do Matrix, ou 0.
 pub fn sempre_nosso(janela: usize) {
@@ -100,7 +146,7 @@ enum ComE {
     Engole,
 }
 
-/// O E, ou o A, com a tecla Windows apertada. `so_win`: ela, sem Ctrl, Alt nem Shift.
+/// O E, o A ou o G, com a tecla Windows apertada. `so_win`: ela, sem Ctrl, Alt nem Shift.
 fn com_e(nosso: bool, desta: bool, desce: bool, so_win: bool) -> ComE {
     match (desta, nosso, desce) {
         (true, true, _) => ComE::Engole,
@@ -141,8 +187,16 @@ unsafe extern "system" fn teclado(codigo: i32, w: WPARAM, l: LPARAM) -> LRESULT 
                 return LRESULT(1);
             }
         }
-        let (nosso, opcao, abrir): (_, _, fn() -> bool) = if k.vkCode == VK_A.0 as u32 { (&A_NOSSO, &WIN_A, crate::barra_console::tecla_do_rapido) } else { (&E_NOSSO, &WIN_E, crate::barra_console::tecla_dos_arquivos) };
-        if !injetada && [VK_E, VK_A].iter().any(|v| v.0 as u32 == k.vkCode) && (nosso.load(Ordering::Relaxed) || opcao.load(Ordering::Relaxed)) {
+        if !injetada && solta_o_menu(&MENU_VEM, k.vkCode, matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN)) {
+            MENU.store(true, Ordering::Release);
+            crate::wake::notify();
+        }
+        let (nosso, opcao, abrir): (_, _, fn() -> bool) = match VIRTUAL_KEY(k.vkCode as u16) {
+            VK_G => (&G_NOSSO, DO_MENU.load(Ordering::Relaxed) != 0, abre_o_menu),
+            VK_A => (&A_NOSSO, WIN_A.load(Ordering::Relaxed), crate::barra_console::tecla_do_rapido),
+            _ => (&E_NOSSO, WIN_E.load(Ordering::Relaxed), crate::barra_console::tecla_dos_arquivos),
+        };
+        if !injetada && [VK_E, VK_A, VK_G].iter().any(|v| v.0 as u32 == k.vkCode) && (nosso.load(Ordering::Relaxed) || opcao) {
             let desce = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
             let baixa = |v: VIRTUAL_KEY| GetAsyncKeyState(v.0 as i32) < 0;
             let so_win = (baixa(VK_LWIN) || baixa(VK_RWIN)) && ![VK_CONTROL, VK_MENU, VK_SHIFT].into_iter().any(baixa);
@@ -151,6 +205,7 @@ unsafe extern "system" fn teclado(codigo: i32, w: WPARAM, l: LPARAM) -> LRESULT 
                 nosso.store(desce, Ordering::Relaxed);
                 SOZINHA.store(false, Ordering::Relaxed);
                 if e == ComE::Abre {
+                    MENU_VEM.store(k.vkCode == VK_G.0 as u32, Ordering::Release);
                     // Sem ver a letra, o Windows tomaria a subida da tecla Windows por um toque sozinho.
                     let tecla = |sobe: bool| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(0xE8), dwFlags: if sobe { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..Default::default() } } };
                     SendInput(&[tecla(false), tecla(true)], std::mem::size_of::<INPUT>() as i32);
@@ -264,6 +319,25 @@ mod tests {
         assert_eq!(com_e(false, e, false, true), ComE::Passa);
         assert_eq!(com_e(false, false, true, true), ComE::Passa);
         assert!(!WIN_E.load(Ordering::Relaxed) && !WIN_A.load(Ordering::Relaxed), "desligado de fábrica");
+    }
+
+    #[test]
+    fn o_menu_do_win_g_vem_quando_a_tecla_windows_sobe() {
+        let (win, direita, g) = (0x5B, 0x5C, 0x47);
+        let vem = AtomicBool::new(false);
+        assert!(!solta_o_menu(&vem, win, false), "sem Win+G, a subida não abre nada");
+        vem.store(true, Ordering::Release);
+        assert!(!solta_o_menu(&vem, g, false), "o G sobe antes: ainda não");
+        assert!(solta_o_menu(&vem, win, false));
+        assert!(!solta_o_menu(&vem, win, false), "cada Win+G vale uma vez");
+        vem.store(true, Ordering::Release);
+        assert!(solta_o_menu(&vem, direita, false), "a da direita também");
+        vem.store(true, Ordering::Release);
+        assert!(!solta_o_menu(&vem, win, true) && !solta_o_menu(&vem, win, false), "a subida se perdeu: o pedido velho não abre nada");
+        menu_no_win_g(0);
+        assert!(!abre_o_menu(), "sem o Matrix, o Win+G é do Windows");
+        MENU.store(true, Ordering::Release);
+        assert!(pediu_o_menu() && !pediu_o_menu());
     }
 
     #[test]

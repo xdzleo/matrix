@@ -5856,6 +5856,7 @@ unsafe fn run() -> windows::core::Result<()> {
             tecla_windows::armar(!background_test && !console_test && (teclas::quer_gancho() || !barra_console::telas_a_vista().is_empty()));
             // Sem nada do Windows à vista, o Iniciar também é sempre o nosso: na dashboard, no jogo e no vídeo.
             tecla_windows::sempre_nosso(if ui.area_de_trabalho && ui.esconder_barra && !background_test && !console_test { hwnd.0 as usize } else { 0 });
+            tecla_windows::menu_no_win_g(if background_test || console_test { 0 } else { hwnd.0 as usize });
             arrasto::acertar(ui.arranjos && !background_test && !console_test, ui.nascer_aqui && !background_test && !console_test);
             if let Some(desde) = apps_na_area {
                 let tela = tela_console.0 as isize;
@@ -8615,6 +8616,12 @@ unsafe fn run() -> windows::core::Result<()> {
                 // não existe; contá-lo como movimento faria a seleção correr.
                 input::Kind::Axis { .. } => {}
             }
+        }
+
+        // Win+G no teclado é o toque no botão Home.
+        if tecla_windows::pediu_o_menu() {
+            pending.guide = true;
+            pending.guide_at = Some(input::qpc());
         }
 
         /* A RODA É O DIRECIONAL PARA CIMA E PARA BAIXO, em qualquer tela: um dente, uma
