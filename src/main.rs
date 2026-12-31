@@ -5903,7 +5903,7 @@ unsafe fn run() -> windows::core::Result<()> {
             tecla_windows::sempre_nosso(if ui.area_de_trabalho && ui.esconder_barra && !background_test && !console_test { hwnd.0 as usize } else { 0 });
             tecla_windows::menu_no_win_g(if background_test || console_test { 0 } else { hwnd.0 as usize });
             arrasto::acertar(ui.arranjos && !background_test && !console_test);
-            nascer::acertar(ui.nascer_aqui && !background_test && !console_test);
+            nascer::acertar(ui.nascer_aqui && !background_test && !console_test, &game_roots);
             if let Some(desde) = apps_na_area {
                 let tela = tela_console.0 as isize;
                 if livre && barra_console::telas_a_vista().contains(&tela) {
@@ -6270,7 +6270,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     /* NA FRENTE, NA TELA DO CONSOLE. Um jogo que abriu (ou ficou)
                      * na outra tela vem para cá; em tela cheia na frente, não dá
                      * para saber se é exclusiva, e ele fica com o aviso. */
-                    if ui.games_follow&&!background_test&&monitors::of_window(game)!=monitors::of_window(hwnd){
+                    if ui.games_follow&&!background_test&&nascer::tela_do_jogo().is_none()&&monitors::of_window(game)!=monitors::of_window(hwnd){
                         levar_jogo(game_window.as_ref(),monitors::of_window(hwnd),&mut ui);
                     }
                     ui.screen=layout::Screen::Console;ui.console.open(console_model::Page::Home);paint_behind=true;dirty=true;
@@ -7239,7 +7239,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     monitors::Acerto::Depois=>{tela_por_acertar.get_or_insert_with(Instant::now);},
                 }
                 // O jogo aberto acompanha a tela do console (ela voltou, ou o arranjo mudou).
-                if active_game.is_some() && ui.games_follow {
+                if active_game.is_some() && ui.games_follow && nascer::tela_do_jogo().is_none() {
                     levar_jogo(game_window.as_ref(),monitors::monitor_of_rect(screen.rect),&mut ui);
                 }
             }

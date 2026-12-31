@@ -11,7 +11,18 @@
 //!
 //! POR EVENTOS DO WINDOWS, numa thread que dorme. `EVENT_OBJECT_CREATE`, com um pedido em vigor: a janela ainda
 //! escondida já vai para a tela certa, e aparece lá. `SHOW` e `UNCLOAKED` (o app da Loja): confere, e corrige quem se
-//! pôs em outro lugar ao abrir. `SYSTEM_FOREGROUND`: a janela que já existia. Nada é injetado em programa nenhum.
+//! pôs em outro lugar ao abrir. `SYSTEM_FOREGROUND`: a janela que já existia.
+//!
+//! NEM PISCA NA OUTRA. De fora sempre se chega uns milésimos depois. Por isso o app que o Matrix abre recebe o aviso de
+//! criação EM CONTEXTO (`native/barra/nascer.h`): a janela é posta na tela pela própria thread que a cria, antes
+//! de aparecer. Vale só para os processos desse app, só enquanto ele abre, e nunca em jogo, loja de jogos ou pasta
+//! com anti-cheat (`pode_entrar`).
+//!
+//! NO JOGO, NA LOJA DE JOGOS E NO DE 32 BITS, TUDO POR FORA, e antes de a tela ser redesenhada. A thread daqui passa à
+//! frente de tudo enquanto há pedido, e a mudança de lugar vai com `SWP_NOSENDCHANGING`: o Windows a aplica na hora, sem
+//! perguntar ao programa, que está carregando e não responde (`mover_ja`). Quem cuida da própria escala, com telas de escalas
+//! diferentes, o Windows consulta de qualquer jeito: essa janela sai da vista na hora e chega à tela certa quando ele responder. Só no instante em que a janela nasce: mover
+//! um jogo já em tela cheia exclusiva derrubou um deles (ver `monitors::levar_jogo`).
 //!
 //! CADA JANELA É LEVADA AO NASCER, e depois é da pessoa. Quem a move de fato é `encaixe`.
 use std::cell::RefCell;
@@ -28,7 +39,7 @@ use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::SystemInformation::{GetSystemTimeAsFileTime, GetTickCount};
 use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK, WINEVENTPROC};
 use windows::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -176,11 +187,36 @@ static THREAD: AtomicU32 = AtomicU32::new(0);
 pub static NA_MAO: AtomicIsize = AtomicIsize::new(0);
 static CHEGARAM: Mutex<Vec<(Pedido, Option<String>)>> = Mutex::new(Vec::new());
 static FILHOS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+/// Quem abre espera o combinado estar pronto antes de deixar o programa andar.
+static ESPERAM: Mutex<Vec<std::sync::mpsc::Sender<()>>> = Mutex::new(Vec::new());
+/// Há pedido em vigor.
+static VALENDO: AtomicBool = AtomicBool::new(false);
+/// O jogo que a pessoa abriu por uma tela: o processo, quando nasceu, e a tela.
+static JOGO: Mutex<Option<(u32, u64, isize)>> = Mutex::new(None);
+/// As mudanças de lugar pedidas por fora. Uma pode ficar presa num programa que não responde: há mais de uma mão.
+static MOVER: Mutex<Option<(std::sync::mpsc::Sender<Mudanca>, std::sync::Arc<Mutex<std::sync::mpsc::Receiver<Mudanca>>>)>> = Mutex::new(None);
+static LIVRES: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+/// Acima de toda tela, e ainda perto da de antes: a escala não muda, e o Windows não tem o que perguntar.
+const FORA_DA_VISTA: i32 = -20_000;
+
+#[derive(Clone, Copy)]
+struct Mudanca {
+    h: isize,
+    alvo: RECT,
+    /// O tamanho vai junto: é a que cobre a tela.
+    tamanho: bool,
+    /// Sai da vista antes.
+    fora: bool,
+}
+/// As pastas dos jogos da pessoa, em minúsculas.
+static JOGOS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// A tela onde o app que o controle abriu deve nascer, e até quando isso vale.
 static DO_CONTROLE: Mutex<Option<(isize, Instant)>> = Mutex::new(None);
 
 const MUDOU: u32 = WM_APP + 61;
 const PEDIU: u32 = WM_APP + 62;
+/// Não é aviso do Windows: a primeira janela de um processo.
+const PROCESSO: u32 = 0;
 const CLASSE: PCWSTR = w!("matrix-nascer");
 /// A área de trabalho é outro processo: o pedido dela vem numa mensagem com esta marca.
 const DA_AREA: usize = 0x4d4e_4153;
@@ -190,7 +226,13 @@ fn sem_veneno<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// Chamada pelo laço a cada volta: barata quando nada mudou.
-pub fn acertar(ligado: bool) {
+pub fn acertar(ligado: bool, jogos: &[std::path::PathBuf]) {
+    {
+        let mut j = sem_veneno(&JOGOS);
+        if j.len() != jogos.len() || j.iter().zip(jogos).any(|(a, b)| !b.as_os_str().eq_ignore_ascii_case(a.as_str())) {
+            *j = jogos.iter().map(|p| p.to_string_lossy().to_lowercase()).collect();
+        }
+    }
     let telas = unsafe { GetSystemMetrics(SM_CMONITORS) }.max(0) as u32;
     let mudou = LIGADO.swap(ligado, Ordering::AcqRel) != ligado;
     if TELAS.swap(telas, Ordering::AcqRel) != telas || mudou {
@@ -200,6 +242,96 @@ pub fn acertar(ligado: bool) {
             dizer(MUDOU);
         }
     }
+}
+
+/// O programa mora com os jogos? Esse tem a tela dele, escolhida nas Configurações. `exe` em minúsculas.
+fn de_jogo(exe: &str) -> bool {
+    exe.contains(r"\steamapps\common\") || exe.contains(r"\xboxgames\") || crate::jogo_sem_foco::protegido(exe) || crate::processos::anti_cheat(exe.rsplit('\\').next().unwrap_or(""))
+        || sem_veneno(&JOGOS).iter().any(|p| p.len() > 3 && exe.strip_prefix(p.trim_end_matches('\\')).is_some_and(|r| r.starts_with('\\')))
+}
+
+/// As lojas de jogos têm guardas próprios, que podem estranhar código de outro programa.
+const LOJAS: &[&str] = &["steam", "epic", "ea", "origin", "battle.net", "riot", "league", "valorant", "ubisoft", "upc", "uplay", "rockstar", "galaxy", "gog", "faceit", "esea", "bethesda", "wargaming", "xbox", "gaming"];
+
+/// Dá para pôr a janela na tela por dentro deste programa?
+fn pode_entrar(exe: &str) -> bool {
+    #[cfg(test)]
+    if testes::SO_POR_FORA.load(Ordering::Acquire) {
+        return false;
+    }
+    // Olhar a pasta custa alguns milésimos: cada programa, uma vez.
+    static VISTOS: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+    if let Some(v) = sem_veneno(&VISTOS).iter().find(|v| v.0 == exe) {
+        return v.1;
+    }
+    let nome = exe.rsplit('\\').next().unwrap_or("");
+    let pasta = Path::new(exe).parent();
+    let pode = !exe.is_empty() && !de_jogo(exe) && !LOJAS.iter().any(|l| nome.starts_with(l)) && !crate::processos::protegido(nome) && nome != "explorer.exe"
+        && crate::jogo_sem_foco::arquitetura(Path::new(exe)) == Some("x64") && crate::dlss5_ficha::anti_cheat(&[pasta]).is_none();
+    let mut v = sem_veneno(&VISTOS);
+    if v.len() > 200 {
+        v.clear();
+    }
+    v.push((exe.into(), pode));
+    pode
+}
+
+/// A tela que a pessoa escolheu para o jogo aberto, ao clicar nele: vale mais que "jogos sempre nesta tela".
+pub fn tela_do_jogo() -> Option<isize> {
+    let (pid, nasceu, tela) = (*sem_veneno(&JOGO))?;
+    let vive = unsafe { crate::bridge_win::nascido(pid) } == Some(nasceu);
+    (vive && crate::monitors::rect_of_id(tela).is_some()).then_some(tela)
+}
+
+/// Muda a janela de lugar sem esperar pelo programa dela.
+fn mover_ja(m: Mudanca) {
+    use windows::Win32::System::Threading::*;
+    unsafe fn mao(rx: std::sync::Arc<Mutex<std::sync::mpsc::Receiver<Mudanca>>>) {
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        // Sem o aviso de antes o lugar muda já; o de depois é que espera o programa atender.
+        const COMO: SET_WINDOW_POS_FLAGS = SET_WINDOW_POS_FLAGS(SWP_NOZORDER.0 | SWP_NOACTIVATE.0 | SWP_NOOWNERZORDER.0 | SWP_NOSENDCHANGING.0);
+        loop {
+            let Ok(m) = sem_veneno(&rx).recv() else { return };
+            LIVRES.fetch_sub(1, Ordering::AcqRel);
+            let (h, r) = (HWND(m.h as *mut _), m.alvo);
+            let mut a = RECT::default();
+            if m.fora && GetWindowRect(h, &mut a).is_ok() {
+                let _ = SetWindowPos(h, HWND::default(), a.left, FORA_DA_VISTA, 0, 0, COMO | SWP_NOSIZE);
+            }
+            let _ = SetWindowPos(h, HWND::default(), r.left, r.top, r.right - r.left, r.bottom - r.top, if m.tamanho { COMO } else { COMO | SWP_NOSIZE });
+            LIVRES.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+    let mut fila = sem_veneno(&MOVER);
+    let (tx, rx) = fila.get_or_insert_with(|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        (tx, std::sync::Arc::new(Mutex::new(rx)))
+    });
+    // Uma mão pode estar presa num programa que não responde: sempre há outra pronta.
+    while LIVRES.load(Ordering::Acquire) < 2 {
+        let rx = rx.clone();
+        LIVRES.fetch_add(1, Ordering::AcqRel);
+        if std::thread::Builder::new().name("matrix-mover".into()).spawn(move || unsafe { mao(rx) }).is_err() {
+            LIVRES.fetch_sub(1, Ordering::AcqRel);
+            break;
+        }
+    }
+    let _ = tx.send(m);
+}
+
+/// A janela está esperando fora da vista?
+unsafe fn fora_da_vista(h: HWND) -> bool {
+    let mut r = RECT::default();
+    GetWindowRect(h, &mut r).is_ok() && r.top <= FORA_DA_VISTA / 2 && !IsIconic(h).as_bool()
+}
+
+/// Espera a thread daqui atender o que se acabou de deixar para ela, sem prender quem abre.
+fn esperar(m: u32) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    sem_veneno(&ESPERAM).push(tx);
+    dizer(m);
+    let _ = rx.recv_timeout(Duration::from_millis(250));
 }
 
 fn dizer(m: u32) {
@@ -232,12 +364,15 @@ pub fn pedir(exe: &str, tela: isize, cursor: bool) {
     }
     comecar();
     chegou(exe.to_lowercase(), tela, cursor, None);
+    esperar(PEDIU);
 }
 
-/// O pedido de agora abriu este processo.
+/// O pedido de agora criou este processo, que ainda não andou.
 pub fn e_este(pid: u32) {
-    sem_veneno(&FILHOS).push(pid);
-    dizer(PEDIU);
+    if VALENDO.load(Ordering::Acquire) {
+        sem_veneno(&FILHOS).push(pid);
+        esperar(PEDIU);
+    }
 }
 
 /// O mesmo, de dentro do processo da área de trabalho. O Matrix pode não estar ouvindo: aí o Windows escolhe.
@@ -266,6 +401,7 @@ fn chegou(exe: String, tela: isize, cursor: bool, arquivo: Option<String>) {
             pids: Vec::new(), achou: false, antiga: None,
         };
         sem_veneno(&CHEGARAM).push((p, arquivo));
+        VALENDO.store(true, Ordering::Release);
     }
     dizer(PEDIU);
 }
@@ -298,25 +434,58 @@ struct Estado {
     passo_em: Option<Instant>,
     aparecem: Vec<HWINEVENTHOOK>,
     criadas: Vec<HWINEVENTHOOK>,
+    dentro: Vec<(u32, HWINEVENTHOOK)>,
+    dll: Option<Option<Dll>>,
+}
+
+/// O que se usa de `native/barra/nascer.h`.
+#[derive(Clone, Copy)]
+struct Dll {
+    modulo: HMODULE,
+    evento: WINEVENTPROC,
+    por: unsafe extern "system" fn(u32, i64, u32) -> BOOL,
+}
+unsafe fn carregar() -> Option<Dll> {
+    use windows::Win32::System::LibraryLoader::GetProcAddress;
+    let modulo = crate::barra_tarefas::dll()?;
+    let (evento, por) = (GetProcAddress(modulo, windows::core::s!("MatrixNascerEvento"))?, GetProcAddress(modulo, windows::core::s!("MatrixNascerPor"))?);
+    Some(Dll { modulo, evento: Some(std::mem::transmute(evento)), por: std::mem::transmute(por) })
 }
 
 /// De quanto em quanto se anota em que tela o cursor está, com duas ou mais.
 const PASSO: Duration = Duration::from_millis(400);
 
 thread_local! {
-    static AVISOS: RefCell<Vec<(u32, isize)>> = const { RefCell::new(Vec::new()) };
+    /// Os processos que já criaram alguma janela desde o pedido: o novo é olhado na primeira, mesmo que seja só uma peça.
+    static PIDS: RefCell<HashSet<u32>> = RefCell::new(HashSet::new());
+    /// O aviso, a janela, e a hora dele (`GetTickCount`).
+    static AVISOS: RefCell<Vec<(u32, isize, u32)>> = const { RefCell::new(Vec::new()) };
 }
 
-unsafe extern "system" fn evento(_: HWINEVENTHOOK, qual: u32, h: HWND, objeto: i32, filho: i32, _: u32, _: u32) {
-    if h.0.is_null() || objeto != OBJID_WINDOW.0 || filho != 0 || !matches!(qual, EVENT_OBJECT_CREATE | EVENT_OBJECT_SHOW | EVENT_OBJECT_UNCLOAKED | EVENT_SYSTEM_FOREGROUND) {
+unsafe extern "system" fn evento(_: HWINEVENTHOOK, qual: u32, h: HWND, objeto: i32, filho: i32, _: u32, quando: u32) {
+    if h.0.is_null() || objeto != OBJID_WINDOW.0 || filho != 0 || !matches!(qual, EVENT_OBJECT_CREATE | EVENT_OBJECT_SHOW | EVENT_OBJECT_UNCLOAKED | EVENT_SYSTEM_FOREGROUND | EVENT_OBJECT_LOCATIONCHANGE) {
         return;
+    }
+    if qual == EVENT_OBJECT_CREATE {
+        let mut pid = 0;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        if PIDS.with(|p| p.borrow_mut().insert(pid)) {
+            AVISOS.with(|a| a.borrow_mut().push((PROCESSO, h.0 as isize, quando)));
+        }
     }
     // Do Windows chega cada botão, menu e dica: o que não é janela de programa para aqui.
     let (estilo, ex) = (GetWindowLongW(h, GWL_STYLE) as u32, GetWindowLongW(h, GWL_EXSTYLE) as u32);
-    if estilo & WS_CHILD.0 != 0 || ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0 && ex & WS_EX_APPWINDOW.0 == 0 || qual == EVENT_OBJECT_CREATE && estilo & WS_CAPTION.0 != WS_CAPTION.0 {
+    if estilo & WS_CHILD.0 != 0 || ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0 && ex & WS_EX_APPWINDOW.0 == 0 {
         return;
     }
-    AVISOS.with(|a| a.borrow_mut().push((qual, h.0 as isize)));
+    // Sem barra de título, só a que tem tamanho de janela: o jogo sem borda e a de abertura. As outras são peças do programa.
+    if qual == EVENT_OBJECT_CREATE && estilo & WS_CAPTION.0 != WS_CAPTION.0 {
+        let mut r = RECT::default();
+        if GetWindowRect(h, &mut r).is_err() || r.right - r.left < 200 || r.bottom - r.top < 100 {
+            return;
+        }
+    }
+    AVISOS.with(|a| a.borrow_mut().push((qual, h.0 as isize, quando)));
 }
 
 unsafe extern "system" fn janela(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -367,10 +536,12 @@ unsafe fn laco(pronta: std::sync::mpsc::Sender<()>) {
         }
         // Os pedidos antes das janelas: a do programa rápido chega junto com ele.
         e.receber();
-        for (qual, h) in AVISOS.with(|a| std::mem::take(&mut *a.borrow_mut())) {
+        for (qual, h, quando) in AVISOS.with(|a| std::mem::take(&mut *a.borrow_mut())) {
             match qual {
-                EVENT_OBJECT_CREATE => e.criada(HWND(h as *mut _)),
+                PROCESSO => e.processo(HWND(h as *mut _)),
+                EVENT_OBJECT_CREATE => e.criada(HWND(h as *mut _), GetTickCount().wrapping_sub(quando)),
                 EVENT_SYSTEM_FOREGROUND => e.na_frente(h),
+                EVENT_OBJECT_LOCATIONCHANGE => e.mexeu(h),
                 _ => e.apareceu(HWND(h as *mut _)),
             }
         }
@@ -463,9 +634,46 @@ impl Estado {
         }
         // O Windows cria janelas o tempo todo: só se ouve isso enquanto há o que esperar.
         if !self.pedidos.is_empty() && self.criadas.is_empty() {
-            self.criadas = ganchos(&[(EVENT_OBJECT_CREATE, EVENT_OBJECT_CREATE), (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND)]);
+            self.criadas = ganchos(&[(EVENT_OBJECT_CREATE, EVENT_OBJECT_CREATE), (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND), (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE)]);
+            PIDS.with(|p| p.borrow_mut().clear());
+            // Entre a janela nascer e a tela ser redesenhada há poucos milésimos.
+            let _ = windows::Win32::System::Threading::SetThreadPriority(windows::Win32::System::Threading::GetCurrentThread(), windows::Win32::System::Threading::THREAD_PRIORITY_TIME_CRITICAL);
         } else if self.pedidos.is_empty() {
             soltar(&mut self.criadas);
+            let _ = windows::Win32::System::Threading::SetThreadPriority(windows::Win32::System::Threading::GetCurrentThread(), windows::Win32::System::Threading::THREAD_PRIORITY_NORMAL);
+            for (pid, g) in self.dentro.drain(..) {
+                if let Some(Some(d)) = &self.dll {
+                    (d.por)(pid, 0, 0);
+                }
+                let _ = UnhookWinEvent(g);
+            }
+            // Um pedido pode ter chegado neste instante: quem o deixou liga de novo.
+            VALENDO.store(!sem_veneno(&CHEGARAM).is_empty(), Ordering::Release);
+        }
+    }
+
+    /// As janelas deste processo nascem nesta tela, postas por ele mesmo.
+    unsafe fn entrar(&mut self, pid: u32, exe: &str, tela: isize) {
+        if pid == 0 || pid == std::process::id() || !pode_entrar(exe) {
+            return;
+        }
+        let Some(d) = *self.dll.get_or_insert_with(|| carregar()) else { return };
+        if !(d.por)(pid, tela as i64, ESPERA.as_millis() as u32 + 2000).as_bool() || self.dentro.iter().any(|x| x.0 == pid) {
+            return;
+        }
+        let g = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_CREATE, d.modulo, d.evento, pid, 0, WINEVENT_INCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        if g.is_invalid() {
+            (d.por)(pid, 0, 0);
+        } else {
+            self.dentro.push((pid, g));
+        }
+    }
+
+    /// Um processo criou a primeira janela dele: se é da família do que se abriu, as próximas já nascem no lugar.
+    unsafe fn processo(&mut self, h: HWND) {
+        if let Some(i) = self.do_pedido(h) {
+            let (pid, tela) = (crate::bridge_win::dono(h), self.pedidos[i].tela);
+            self.entrar(pid, &crate::alternar::exe_de(pid).to_lowercase(), tela);
         }
     }
 
@@ -483,6 +691,14 @@ impl Estado {
             self.ligar();
             // A que já estava na frente não avisa que está.
             for i in 0..self.pedidos.len() {
+                // O programa já aberto cria a janela nova dentro de si mesmo.
+                let (exe, tela) = (self.pedidos[i].exe.clone(), self.pedidos[i].tela);
+                let pids: HashSet<u32> = self.pedidos[i].havia.iter().map(|h| crate::bridge_win::dono(HWND(*h as *mut _))).collect();
+                for pid in pids {
+                    if !exe.is_empty() && crate::alternar::exe_de(pid).eq_ignore_ascii_case(&exe) {
+                        self.entrar(pid, &exe, tela);
+                    }
+                }
                 let f = self.pedidos[i].frente;
                 self.olhar_antiga(i, f, false);
             }
@@ -490,7 +706,12 @@ impl Estado {
         for pid in std::mem::take(&mut *sem_veneno(&FILHOS)) {
             if let Some(p) = self.pedidos.last_mut() {
                 p.pids.push(pid);
+                let tela = p.tela;
+                self.entrar(pid, &crate::alternar::exe_de(pid).to_lowercase(), tela);
             }
+        }
+        for quem in std::mem::take(&mut *sem_veneno(&ESPERAM)) {
+            let _ = quem.send(());
         }
     }
 
@@ -514,22 +735,31 @@ impl Estado {
     }
 
     /// Acabou de ser criada e ainda não apareceu: já muda de tela. Sem esperar pelo programa, que está no meio
-    /// de abrir: quem confere é `apareceu`.
-    unsafe fn criada(&mut self, h: HWND) {
-        if IsWindowVisible(h).as_bool() || !GetWindow(h, GW_OWNER).unwrap_or_default().0.is_null() {
+    /// de abrir: quem confere é `apareceu`. `ha`: há quantos ms ela nasceu; a que já apareceu há mais tempo pode ser um
+    /// jogo em tela cheia exclusiva, que não se move.
+    unsafe fn criada(&mut self, h: HWND, ha: u32) {
+        if ha > 60 && IsWindowVisible(h).as_bool() || !GetWindow(h, GW_OWNER).unwrap_or_default().0.is_null() {
             return;
         }
         let Some(tela) = self.do_pedido(h).map(|i| self.pedidos[i].tela) else { return };
+        self.por_na_tela(h, tela);
+    }
+
+    /// Põe a janela que acaba de nascer na tela, por fora e já.
+    unsafe fn por_na_tela(&self, h: HWND, tela: isize) {
+        use windows::Win32::UI::HiDpi::*;
         let telas = crate::encaixe::telas();
         let (esta, mut r) = (crate::monitors::of_window(h).0 as isize, RECT::default());
         let (Some(de), Some(para)) = (telas.iter().find(|t| t.alca == esta), telas.iter().find(|t| t.alca == tela)) else { return };
-        if esta == tela || GetWindowRect(h, &mut r).is_err() || r.right - r.left < 64 || r.bottom - r.top < 64 {
+        if esta == tela || GetWindowRect(h, &mut r).is_err() || r.right - r.left < 64 || r.bottom - r.top < 64 || r.top <= FORA_DA_VISTA / 2 {
             return;
         }
-        let k = crate::encaixe::escala(para) / crate::encaixe::escala(de);
-        let alvo = crate::encaixe::solta_em(r, de.livre, para.livre, k);
-        // Só o lugar: o tamanho, com outra escala, é o próprio programa que acerta.
-        let _ = SetWindowPos(h, HWND::default(), alvo.left, alvo.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
+        let (a, b) = (crate::encaixe::escala(de), crate::encaixe::escala(para));
+        let cobre = r.left <= de.tudo.left && r.top <= de.tudo.top && r.right >= de.tudo.right && r.bottom >= de.tudo.bottom;
+        let alvo = if cobre { crate::monitors::covering_rect(r, de.tudo, para.tudo) } else { crate::encaixe::solta_em(r, de.livre, para.livre, b / a) };
+        // Com outra escala, o tamanho da que não cobre a tela é o próprio programa que acerta.
+        let da_escala = GetAwarenessFromDpiAwarenessContext(GetWindowDpiAwarenessContext(h)) == DPI_AWARENESS_PER_MONITOR_AWARE;
+        mover_ja(Mudanca { h: h.0 as isize, alvo, tamanho: cobre, fora: cobre || da_escala && a != b });
     }
 
     /// De que pedido é esta janela.
@@ -549,6 +779,17 @@ impl Estado {
             }
         }
         i
+    }
+
+    /// A que já foi levada saiu do lugar: confere já, em vez de esperar a próxima olhada.
+    unsafe fn mexeu(&mut self, h: isize) {
+        if let Some(e) = self.esperando.iter_mut().find(|e| e.h == h) {
+            let w = HWND(h as *mut _);
+            if let Some(para) = e.levada.filter(|para| e.vezes < 3 && crate::monitors::of_window(w).0 as isize != *para && !fora_da_vista(w)) {
+                e.vezes += 1;
+                self.por_na_tela(w, para);
+            }
+        }
     }
 
     unsafe fn apareceu(&mut self, h: HWND) {
@@ -576,7 +817,7 @@ impl Estado {
         let frente = GetForegroundWindow();
         // Ela mesma já na frente não diz de onde veio: então conta como chamada de fora.
         let do_mesmo = frente != h && !frente.0.is_null() && crate::bridge_win::dono(frente) == pid;
-        self.esperando.push(Espera { h: h.0 as isize, do_mesmo, conhecida, ate: agora + Duration::from_secs(4), olhar_em: agora, levada: None, vezes: 0 });
+        self.esperando.push(Espera { h: h.0 as isize, do_mesmo, conhecida, ate: agora + if self.pedidos.is_empty() { Duration::from_secs(4) } else { ESPERA }, olhar_em: agora, levada: None, vezes: 0 });
     }
 
     /// Quando acordar sem ninguém chamar; `None`: só com aviso.
@@ -604,7 +845,7 @@ impl Estado {
                 p.achou = true;
                 p.ate = agora + Duration::from_secs(1);
                 let w = HWND(h as *mut _);
-                if IsWindow(w).as_bool() && crate::monitors::of_window(w).0 as isize != p.tela && NA_MAO.load(Ordering::Acquire) != h && !crate::game_session::pid_pode_ser_jogo(crate::bridge_win::dono(w)) {
+                if IsWindow(w).as_bool() && crate::monitors::of_window(w).0 as isize != p.tela && NA_MAO.load(Ordering::Acquire) != h && !de_jogo(&crate::alternar::exe_de(crate::bridge_win::dono(w)).to_lowercase()) {
                     crate::encaixe::levar_com(h as usize, p.tela, p.cursor);
                 }
             }
@@ -633,6 +874,12 @@ impl Estado {
             if agora > e.ate || !IsWindow(h).as_bool() || na_mao == e.h {
                 continue;
             }
+            // O programa ainda não respondeu à mudança: ela chega à tela certa quando ele atender.
+            if fora_da_vista(h) && agora + Duration::from_millis(100) < e.ate {
+                e.olhar_em = agora + Duration::from_millis(30);
+                self.esperando.push(e);
+                continue;
+            }
             let tela = crate::monitors::of_window(h).0 as isize;
             if let Some(para) = e.levada {
                 // Há programa que se põe no lugar de antes logo depois de aparecer: vai de novo, e não para sempre.
@@ -653,14 +900,19 @@ impl Estado {
                 continue;
             }
             let Some(d) = dela(h, false) else { continue };
-            // Jogo tem a tela dele, escolhida nas Configurações.
-            if crate::game_session::pid_pode_ser_jogo(d.pid) {
-                continue;
-            }
+            let jogo = de_jogo(&d.exe);
             let qual = self.do_pedido(h).or_else(|| (0..self.pedidos.len()).rev().find(|&i| self.pedidos[i].serve(e.h, &d)));
             let para = if let Some(i) = qual {
                 let p = &mut self.pedidos[i];
                 p.achei(&d, agora);
+                if jogo {
+                    // Sem tamanho lembrado e sem insistir: depois de aberto, quem cuida dele é a sessão do jogo.
+                    *sem_veneno(&JOGO) = Some((d.pid, d.nasceu, p.tela));
+                    if tela != p.tela {
+                        crate::encaixe::levar_com(e.h as usize, p.tela, p.cursor);
+                    }
+                    continue;
+                }
                 if p.exe.is_empty() {
                     p.ate = agora;
                 }
@@ -671,7 +923,8 @@ impl Estado {
                 p.tela
             } else {
                 // Quem cuida da TV de quem joga já escolheu a tela; e a opção pode estar desligada.
-                if e.conhecida || !LIGADO.load(Ordering::Acquire) || crate::guarda_tv::armada() {
+                // O jogo sem pedido tem a tela das Configurações.
+                if jogo || e.conhecida || !LIGADO.load(Ordering::Acquire) || crate::guarda_tv::armada() {
                     continue;
                 }
                 let para = destino(Nova { tela, agora: hora(), nasceu: d.nasceu, do_mesmo: e.do_mesmo }, &self.rastro);

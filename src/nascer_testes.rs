@@ -1,4 +1,7 @@
 use super::*;
+use windows::core::PWSTR;
+use windows::Win32::System::Threading::*;
+pub(super) static SO_POR_FORA: AtomicBool = AtomicBool::new(false);
 const S: u64 = SEGUNDO;
 const AQUI: isize = 1;
 const LA: isize = 2;
@@ -79,6 +82,28 @@ fn quem_ninguem_mais_abriu_logo_depois_do_pedido_e_dele_ate_achar() {
 }
 
 #[test]
+fn em_jogo_loja_e_anti_cheat_ninguem_entra() {
+    *sem_veneno(&JOGOS) = vec![r"d:\jogos\um jogo".into()];
+    assert!(de_jogo(r"d:\jogos\um jogo\bin\x.exe") && !de_jogo(r"d:\jogos\um jogo 2\x.exe"));
+    assert!(de_jogo(r"e:\steamapps\common\algo\a.exe") && de_jogo(r"c:\algo\easyanticheat_eos.exe"));
+    // Um programa qualquer não é jogo só por não ser conhecido.
+    assert!(!de_jogo(r"c:\program files (x86)\fancontrol\fancontrol.exe"));
+    // Um programa de 64 bits numa pasta só dele: a da compilação tem nomes ao acaso, e uns parecem de anti-cheat.
+    let casa = std::env::temp_dir().join(format!("nascer-pode-{}", std::process::id()));
+    std::fs::create_dir_all(&casa).unwrap();
+    let app = |nome: &str| {
+        let a = casa.join(nome);
+        std::fs::copy(r"C:\Windows\System32\cmd.exe", &a).unwrap();
+        a.to_string_lossy().to_lowercase()
+    };
+    assert!(pode_entrar(&app("um-app.exe")));
+    std::fs::write(casa.join("EasyAntiCheat_x64.dll"), b"x").unwrap();
+    assert!(!pode_entrar(&app("outro-app.exe")), "com anti-cheat na pasta, não");
+    let _ = std::fs::remove_dir_all(&casa);
+    assert!(!pode_entrar("") && !pode_entrar(r"c:\program files (x86)\steam\steam.exe") && !pode_entrar(r"c:\nao\existe.exe"));
+}
+
+#[test]
 fn sem_o_nome_do_programa_vale_so_a_primeira_que_nao_existia() {
     let mut p = pedido("");
     assert!(p.serve(20, &de(r"c:\x.exe", 5, S)) && !p.serve(10, &de(r"c:\x.exe", 5, S)));
@@ -136,6 +161,19 @@ fn ajudante() {
                 std::thread::sleep(Duration::from_millis(2));
             }
         };
+        if modo == "jogo" {
+            // Sem borda, cobrindo a tela principal, à vista de uma vez, e carregando.
+            let h = CreateWindowExW(WS_EX_LAYERED | WS_EX_APPWINDOW, w!("nascer-ajudante"), w!("nascer jogo"), WS_POPUP | WS_VISIBLE, 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), None, None, None, None).unwrap();
+            SetLayeredWindowAttributes(h, COLORREF(0), 0, LWA_ALPHA).unwrap();
+            std::thread::sleep(Duration::from_millis(1500));
+            bombear(7000);
+            return;
+        }
+        if modo == "trava" {
+            // Como um jogo: aparece e fica carregando, sem atender mensagem nenhuma.
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            std::thread::sleep(Duration::from_millis(1500));
+        }
         if modo == "lento" {
             bombear(300);
         }
@@ -152,46 +190,94 @@ fn ajudante() {
 #[test]
 #[ignore = "abre janelas transparentes de outro processo, com duas telas"]
 fn nasce_na_tela_pedida_de_verdade() {
+    provar(true, 5);
+}
+
+/// O caminho dos jogos, das lojas e dos programas de 32 bits: nada entra no programa. Conta em quantas aberturas a tela
+/// foi redesenhada com a janela no lugar errado, que é o que se veria.
+#[test]
+#[ignore = "abre janelas transparentes de outro processo, com duas telas"]
+fn por_fora_nasce_antes_de_a_tela_redesenhar() {
+    SO_POR_FORA.store(true, Ordering::Release);
+    provar(false, 8);
+}
+
+/// Os redesenhos da tela entre duas horas (`QueryPerformanceCounter`).
+unsafe fn redesenhos(de: i64, ate: i64) -> i64 {
+    use windows::Win32::Graphics::Dwm::*;
+    let mut t = DWM_TIMING_INFO { cbSize: std::mem::size_of::<DWM_TIMING_INFO>() as u32, ..Default::default() };
+    if DwmGetCompositionTimingInfo(HWND::default(), &mut t).is_err() { return -1; }
+    let (v, p) = (t.qpcVBlank as i64, t.qpcRefreshPeriod as i64);
+    if p <= 0 { return -1; }
+    (ate - v).div_euclid(p) - (de - v).div_euclid(p)
+}
+fn relogio() -> i64 {
+    let mut q = 0;
+    unsafe { let _ = windows::Win32::System::Performance::QueryPerformanceCounter(&mut q); }
+    q
+}
+
+fn provar(por_dentro: bool, vezes: usize) {
     unsafe {
         let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let telas = crate::encaixe::telas();
         assert!(telas.len() > 1, "só há uma tela");
+        assert!(!por_dentro || crate::barra_tarefas::dll().is_some(), "rode com VITRINE_BARRA_DE_VERDADE=1 e LOCALAPPDATA numa pasta de teste");
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let principal = telas.iter().find(|t| t.tudo.left == 0 && t.tudo.top == 0).unwrap().alca;
         let outra = telas.iter().find(|t| t.alca != principal).unwrap().alca;
+        let da_principal = telas.iter().find(|t| t.alca == principal).unwrap().tudo;
         let eu = std::env::current_exe().unwrap();
         let mut falhas = Vec::new();
-        for modo in ["simples", "lento", "teimoso", "maximo", "iniciador"] {
-            for vez in 0..if modo == "iniciador" { 2 } else { 5 } {
+        for modo in if por_dentro { &["simples", "lento", "trava", "teimoso", "maximo", "iniciador"][..] } else { &["simples", "lento", "trava", "jogo"][..] } {
+            let modo = *modo;
+            for vez in 0..if modo == "iniciador" { 2 } else { vezes } {
                 pedir(&eu.to_string_lossy(), outra, false);
-                let mut c = std::process::Command::new(&eu).args(["--ignored", "--exact", "nascer::testes::ajudante"]).env("NASCER_MODO", modo)
-                    .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+                std::env::set_var("NASCER_MODO", modo);
+                let mut linha: Vec<u16> = format!("\"{}\" --ignored --exact nascer::testes::ajudante\0", eu.display()).encode_utf16().collect();
+                let si = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, ..Default::default() };
+                let mut c = PROCESS_INFORMATION::default();
+                CreateProcessW(None, PWSTR(linha.as_mut_ptr()), None, None, false, CREATE_SUSPENDED | CREATE_NO_WINDOW, None, None, &si, &mut c).unwrap();
+                e_este(c.dwProcessId);
+                ResumeThread(c.hThread);
                 let inicio = Instant::now();
+                let mut pintou = 0;
+                let mut antes = relogio();
                 let (mut h, mut errada, mut vista, mut olhou) = (HWND::default(), Duration::ZERO, None, Instant::now());
-                while inicio.elapsed() < Duration::from_secs(10) && vista.is_none_or(|v: Instant| v.elapsed() < Duration::from_millis(1800)) {
+                while inicio.elapsed() < Duration::from_secs(10) && vista.is_none_or(|v: Instant| v.elapsed() < Duration::from_millis(2200)) {
                     if h.0.is_null() {
-                        h = FindWindowW(w!("nascer-ajudante"), None).unwrap_or_default();
+                        h = FindWindowW(w!("nascer-ajudante"), if modo == "jogo" { w!("nascer jogo") } else { w!("nascer ajudante") }).unwrap_or_default();
                     }
                     let agora = Instant::now();
+                    let q = relogio();
                     if !h.0.is_null() && IsWindowVisible(h).as_bool() {
                         vista.get_or_insert(agora);
-                        if crate::monitors::of_window(h).0 as isize != outra {
+                        // À vista na errada: um pedaço dela dentro da tela principal, fora a borda invisível da maximizada.
+                        let (mut r, mut x) = (RECT::default(), RECT::default());
+                        let _ = GetWindowRect(h, &mut r);
+                        if windows::Win32::Graphics::Gdi::IntersectRect(&mut x, &r, &da_principal).as_bool() && x.right - x.left > 32 {
                             errada += agora - olhou;
+                            pintou += redesenhos(antes, q).abs();
                         }
                     }
-                    olhou = agora;
-                    std::thread::sleep(Duration::from_micros(300));
+                    (olhou, antes) = (agora, q);
+                    std::hint::spin_loop();
                 }
                 let fim = crate::monitors::of_window(h).0 as isize == outra;
-                let maxima = modo != "maximo" || IsZoomed(h).as_bool();
-                println!("{modo} {vez}: apareceu {} acabou na certa {fim} maximizada como pediu {maxima}; {:.1} ms à vista na errada", vista.is_some(), errada.as_secs_f64() * 1e3);
-                if vista.is_none() || !fim || !maxima {
+                let mut r = RECT::default();
+                let _ = GetWindowRect(h, &mut r);
+                let da_outra = telas.iter().find(|t| t.alca == outra).unwrap().tudo;
+                let maxima = modo != "maximo" && modo != "jogo" || IsZoomed(h).as_bool() || modo == "jogo" && r == da_outra;
+                println!("{modo} {vez}: apareceu {} acabou na certa {fim} do tamanho que pediu {maxima}; {:.2} ms à vista na errada, {pintou} redesenho(s)", vista.is_some(), errada.as_secs_f64() * 1e3);
+                // Por dentro, nem um instante. O filho do iniciador é achado pelo caminho dele, e também nasce no lugar.
+                if vista.is_none() || !fim || !maxima || pintou > 0 || por_dentro && !errada.is_zero() {
                     falhas.push(format!("{modo} {vez}"));
                 }
                 let mut pid = 0;
                 GetWindowThreadProcessId(h, Some(&mut pid));
-                let _ = c.kill();
-                let _ = c.wait();
-                if pid != 0 && pid != c.id() {
+                let _ = TerminateProcess(c.hProcess, 0);
+                let _ = WaitForSingleObject(c.hProcess, 3000);
+                if pid != 0 && pid != c.dwProcessId {
                     let _ = std::process::Command::new("taskkill").args(["/f", "/pid", &pid.to_string()]).output();
                 }
                 std::thread::sleep(Duration::from_millis(200));

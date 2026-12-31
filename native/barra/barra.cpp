@@ -273,4 +273,6 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK TungstenBarraGancho(int codigo
     return CallNextHookEx(nullptr, codigo, w, l);
 }
 
+#include "nascer.h"
+
 BOOL WINAPI DllMain(HINSTANCE, DWORD, LPVOID) { return TRUE; }

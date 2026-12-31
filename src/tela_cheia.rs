@@ -540,6 +540,10 @@ pub fn definir_tela(tela: Option<windows::Win32::Foundation::RECT>) {
 }
 
 fn tela_do_console() -> Option<windows::Win32::Foundation::RECT> {
+    // A pessoa abriu este jogo por uma tela: é nela que ele fica.
+    if let Some(r) = crate::nascer::tela_do_jogo().and_then(crate::monitors::rect_of_id) {
+        return Some(r);
+    }
     let (left, top, right, bottom) = (*TELA.lock().ok()?)?;
     (right > left && bottom > top).then_some(windows::Win32::Foundation::RECT { left, top, right, bottom })
 }

@@ -113,7 +113,6 @@ unsafe fn lancar(r: &Receita, tela: isize) -> bool {
         Ok(p) => {
             // Ele nasceu pelo serviço do Windows, e não daqui: sem isto a janela abriria atrás.
             let _ = AllowSetForegroundWindow(p.dwProcessId);
-            crate::nascer::e_este(p.dwProcessId);
             let _ = CloseHandle(p.hThread);
             let _ = CloseHandle(p.hProcess);
             true
@@ -470,8 +469,11 @@ unsafe fn criar(r: &Receita, token: &crate::elevacao::Fecha, lugar: Option<RECT>
     }
     let ambiente = ambiente(token.0, soma_ao_path(&r.exe)).ok_or_else(|| windows::core::Error::from(E_FAIL))?;
     let mut feito = PROCESS_INFORMATION::default();
-    CreateProcessWithTokenW(token.0, CREATE_PROCESS_LOGON_FLAGS(0), &HSTRING::from(r.exe.as_os_str()), PWSTR(linha.as_mut_ptr()), CREATE_UNICODE_ENVIRONMENT | CREATE_NEW_CONSOLE | CREATE_DEFAULT_ERROR_MODE,
+    CreateProcessWithTokenW(token.0, CREATE_PROCESS_LOGON_FLAGS(0), &HSTRING::from(r.exe.as_os_str()), PWSTR(linha.as_mut_ptr()), CREATE_UNICODE_ENVIRONMENT | CREATE_NEW_CONSOLE | CREATE_DEFAULT_ERROR_MODE | CREATE_SUSPENDED,
         Some(ambiente.as_ptr().cast()), &HSTRING::from(r.pasta.as_os_str()), &i, &mut feito)?;
+    // Parado, antes da primeira linha dele: a tela em que ele nasce já está combinada quando a primeira janela vier.
+    crate::nascer::e_este(feito.dwProcessId);
+    ResumeThread(feito.hThread);
     Ok(feito)
 }
 

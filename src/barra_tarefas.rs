@@ -153,6 +153,15 @@ fn carregar() -> Option<Estado> {
     carregar_de(&copia()?)
 }
 
+/// A mesma DLL, para `nascer`; `None` numa compilação ou num perfil de teste.
+pub(crate) fn dll() -> Option<HMODULE> {
+    if !pode_entrar() {
+        return None;
+    }
+    let largo: Vec<u16> = copia()?.as_os_str().encode_wide_z();
+    unsafe { LoadLibraryW(PCWSTR(largo.as_ptr())).ok() }
+}
+
 fn carregar_de(caminho: &std::path::Path) -> Option<Estado> {
     let largo: Vec<u16> = caminho.as_os_str().encode_wide_z();
     unsafe {
