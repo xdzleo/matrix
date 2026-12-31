@@ -77,7 +77,7 @@ impl Tema {
 pub enum VideoFundo {
     #[default]
     Nenhum,
-    /// O micro trailer da Steam: alguns segundos, mudo, em laço.
+    /// Trechos curtos do trailer em alta: alguns segundos, mudo, em laço.
     Micro,
     /// O trailer inteiro, com os botões de parar e de som na página do jogo.
     Trailer,
