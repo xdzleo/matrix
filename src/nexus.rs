@@ -1290,7 +1290,7 @@ impl Obra<'_> {
                             std::thread::sleep(std::time::Duration::from_millis(250));
                         }
                     });
-                    let fim = crate::hatch::extrair(&pacote, &aqui, progresso);
+                    let fim = crate::hatch::extrair(&pacote, &aqui, progresso, None);
                     acabou.store(true, Ordering::Release);
                     fim
                 })

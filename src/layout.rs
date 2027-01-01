@@ -1878,6 +1878,9 @@ pub struct UiState {
     pub galeria: crate::galeria_avisos::Galeria,
     pub settings_focus: crate::settings_screen::Focus,
     pub folder_draft: String,
+    /// O download que pede senha e o que já foi digitado; e a confirmada, para o laço levar.
+    pub senha_do_arquivo: (u64, String),
+    pub senha_confirmada: Option<(u64, String)>,
     pub downloads_ativos: u8,
     pub downloads_falhas: u8,
     /// Ha conta do Real-Debrid utilizavel? E o que decide se o botao da ficha
@@ -2241,6 +2244,8 @@ impl Default for UiState {
             galeria: Default::default(),
             settings_focus: Default::default(),
             folder_draft: String::new(),
+            senha_do_arquivo: Default::default(),
+            senha_confirmada: None,
             downloads_ativos: 0,
             downloads_falhas: 0,
             debrid_ok: false,
@@ -4741,6 +4746,8 @@ pub enum Typing {
     NuvemCampo,
     /// Um campo da ficha do jogo na Steam (ver `cartuchos_editor`).
     FichaSteam,
+    /// A senha de um arquivo baixado (ver `senhas`).
+    SenhaDoArquivo,
 }
 
 /// O estado do teclado enquanto ele está aberto.
@@ -4847,6 +4854,7 @@ pub(crate) fn teclado_titulo(ui: &UiState, alvo: Typing) -> &str {
         Typing::RecompBusca => "Buscar ports",
         Typing::ModsBusca => "Buscar mods",
         Typing::NexusChave => "Chave da conta Nexus Mods",
+        Typing::SenhaDoArquivo => "Senha do arquivo",
         Typing::NuvemCampo => ui.nuvem_form.campo().0,
         Typing::FichaSteam => ui.ficha_steam.as_ref().map_or("", |e| e.titulo_do_teclado()),
     }
@@ -4869,6 +4877,7 @@ pub(crate) fn teclado_dica(ui: &UiState, alvo: Typing) -> &str {
         Typing::RecompBusca => "O nome do port, do jogo ou da plataforma...",
         Typing::ModsBusca => "O nome do mod...",
         Typing::NexusChave => "A chave de nexusmods.com, sua conta, aba API...",
+        Typing::SenhaDoArquivo => "A senha que o site publicou...",
         Typing::NuvemCampo => ui.nuvem_form.campo().1,
         Typing::FichaSteam => ui.ficha_steam.as_ref().map_or("", |e| e.dica_do_teclado()),
     }
@@ -5070,6 +5079,7 @@ pub fn typing_text(ui: &UiState, target: Typing) -> &str {
         Typing::RecompBusca => &ui.recomp_busca,
         Typing::ModsBusca => &ui.mods.rascunho,
         Typing::NexusChave => &ui.mods.chave,
+        Typing::SenhaDoArquivo => &ui.senha_do_arquivo.1,
         Typing::NuvemCampo => &ui.nuvem_form.texto,
         Typing::FichaSteam => ui.ficha_steam.as_ref().map_or("", |e| &e.rascunho),
     }

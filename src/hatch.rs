@@ -47,7 +47,7 @@ impl Fim {
             Fim::Ok => String::new(),
             Fim::SemEspaco => "sem espaço para descompactar; o arquivo continua inteiro".into(),
             Fim::Danificado => "o arquivo baixado está danificado; baixe de novo".into(),
-            Fim::Senha => "o arquivo tem senha; abra a pasta para descompactar".into(),
+            Fim::Senha => "o arquivo tem senha, e ela não veio junto".into(),
             Fim::Interrompida => "descompactação pausada; continua na próxima abertura".into(),
             Fim::SemExtrator => "o extrator não está instalado ou foi alterado".into(),
             Fim::Falhou(motivo) => format!("não consegui descompactar: {motivo}"),
@@ -263,20 +263,43 @@ pub fn tem_diario(pasta: &Path) -> bool {
 ///
 /// BLOQUEIA até terminar: quem chama roda numa thread própria. O progresso é
 /// lido do tamanho das partes a cada meio segundo.
-pub fn extrair(primeira: &Path, destino: &Path, progresso: &Arc<Progresso>) -> Fim {
+///
+/// COM SENHA, tenta a que a pessoa digitou e as que estão à vista (ver `senhas`). O HatchZip confere a
+/// senha num arquivo antes de cortar o pacote: a errada não estraga nada.
+pub fn extrair(primeira: &Path, destino: &Path, progresso: &Arc<Progresso>, digitada: Option<&str>) -> Fim {
+    let fim = extrair_com(primeira, destino, progresso, None);
+    if fim != Fim::Senha {
+        return fim;
+    }
+    let achadas = if digitada.is_some() { Vec::new() } else { crate::senhas::candidatas(primeira) };
+    for senha in digitada.map(str::to_string).into_iter().chain(achadas) {
+        match extrair_com(primeira, destino, progresso, Some(&senha)) {
+            // O pacote já disse que tem senha: "danificado" aqui é o que sai da conta com a errada.
+            Fim::Senha | Fim::Danificado => continue,
+            fim => {
+                // Também quando parou no meio: retomar pede a senha outra vez.
+                crate::senhas::lembrar(&senha);
+                return fim;
+            }
+        }
+    }
+    Fim::Senha
+}
+
+fn extrair_com(primeira: &Path, destino: &Path, progresso: &Arc<Progresso>, senha: Option<&str>) -> Fim {
     let Some(exe) = conferido() else {
         return Fim::SemExtrator;
     };
     let partes_antes = partes(primeira);
     let total = tamanho(&partes_antes).max(1);
-    let fim = rodar(&exe, primeira, destino, false, &partes_antes, total, progresso);
+    let fim = rodar(&exe, primeira, destino, false, &partes_antes, total, progresso, senha);
     match fim {
         // RAR sólido: o modo que corta não serve. Extração comum, e o arquivo
         // sai só depois do sucesso — mesmo resultado, pico de disco maior.
         Fim::Falhou(ref motivo) if motivo.to_ascii_lowercase().contains("solid") => {
             progresso.manter.store(true, Ordering::Relaxed);
             progresso.milesimos.store(0, Ordering::Relaxed);
-            let fim = rodar(&exe, primeira, destino, true, &partes_antes, total, progresso);
+            let fim = rodar(&exe, primeira, destino, true, &partes_antes, total, progresso, senha);
             progresso.manter.store(false, Ordering::Relaxed);
             if fim == Fim::Ok {
                 for parte in &partes_antes {
@@ -335,6 +358,7 @@ fn rodar(
     partes: &[PathBuf],
     total: u64,
     progresso: &Arc<Progresso>,
+    senha: Option<&str>,
 ) -> Fim {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
@@ -356,6 +380,10 @@ fn rodar(
         // CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS: sem console piscando,
         // e a navegação da Vitrine continua com prioridade sobre o disco.
         .creation_flags(0x0800_0000 | 0x0000_4000);
+    // Pelo ambiente, e não na linha de comando, que outros programas leem.
+    if let Some(senha) = senha {
+        comando.env("HATCHZIP_PASSWORD", senha);
+    }
     if manter {
         comando.arg("--keep-archive");
     }
@@ -558,7 +586,7 @@ mod tests {
         let rodar = |dir: &Path| -> Fim {
             let achados = conjuntos(dir);
             assert_eq!(achados.len(), 1, "um conjunto so em {dir:?}: {achados:?}");
-            extrair(&achados[0], dir, &Arc::new(Progresso::default()))
+            extrair(&achados[0], dir, &Arc::new(Progresso::default()), None)
         };
         let sobrou = |dir: &Path| -> Vec<String> {
             std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string())
@@ -606,6 +634,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Pacotes com senha de verdade: `VITRINE_SENHA_DIR` tem uma pasta por caso, com o pacote e o que veio
+    /// junto. `digitar.txt`, fora das pastas dos casos, é a senha que a pessoa digitaria.
+    #[test]
+    #[ignore = "VITRINE_SENHA_DIR aponta para pacotes com senha"]
+    fn a_senha_a_vista_abre_de_verdade() {
+        let raiz = PathBuf::from(std::env::var("VITRINE_SENHA_DIR").unwrap());
+        let digitada = std::fs::read_to_string(raiz.join("digitar.txt")).unwrap();
+        for dir in std::fs::read_dir(&raiz).unwrap().flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
+            let nome = dir.file_name().unwrap().to_string_lossy().into_owned();
+            let pacote = conjuntos(&dir).remove(0);
+            let antes = tamanho(&partes(&pacote));
+            let inicio = std::time::Instant::now();
+            let mut fim = extrair(&pacote, &dir, &Arc::new(Progresso::default()), None);
+            println!("SENHA {nome}: {fim:?} em {} ms", inicio.elapsed().as_millis());
+            if nome.contains("sem-pista") {
+                assert_eq!(fim, Fim::Senha, "{nome}");
+                assert_eq!(extrair(&pacote, &dir, &Arc::new(Progresso::default()), Some("errada")), Fim::Senha, "{nome}");
+                assert_eq!(tamanho(&partes(&pacote)), antes, "{nome}: a errada não toca no pacote");
+                fim = extrair(&pacote, &dir, &Arc::new(Progresso::default()), Some(&digitada));
+                println!("SENHA {nome}, digitada: {fim:?}");
+            }
+            assert_eq!(fim, Fim::Ok, "{nome}");
+            assert!(!pacote.exists(), "{nome}: o pacote sai");
+        }
+    }
+
     /// Extração de verdade, cortando o arquivo: ele some no fim e os arquivos
     /// ficam inteiros.
     #[test]
@@ -627,7 +681,7 @@ mod tests {
             z.finish().unwrap();
         }
         let progresso = Arc::new(Progresso::default());
-        assert_eq!(extrair(&zip, &dir, &progresso), Fim::Ok);
+        assert_eq!(extrair(&zip, &dir, &progresso, None), Fim::Ok);
         assert!(!zip.exists(), "o arquivo compactado e consumido");
         assert_eq!(std::fs::read(dir.join("Jogo/Jogo.exe")).unwrap(), b"MZ conteudo");
         assert_eq!(std::fs::metadata(dir.join("Jogo/dados3.pak")).unwrap().len(), 2 * 1024 * 1024);
