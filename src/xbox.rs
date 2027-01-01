@@ -1838,7 +1838,7 @@ pub fn merge_library(lib: &mut crate::library::Library, games: &[Entry], same_ac
         .filter(|&i|lib.source[i] == Source::Xbox).map(|i|(lib.title_id[i],i)).collect();
     let mut updated = Library::default();
     // Os da Microsoft Store (ver `xbox_loja.rs`) vêm de outro serviço e ficam.
-    for i in 0..lib.len() { if lib.source[i] != Source::Xbox || lib.target(i).starts_with(crate::xbox_loja::PREFIXO) { lib.copy_entry(i,&mut updated); } }
+    lib.copiar_os(&mut updated, |i| lib.source[i] != Source::Xbox || lib.target(i).starts_with(crate::xbox_loja::PREFIXO));
     for game in games.iter().filter(|game| !game.launch_target.is_empty()) {
         let i = updated.push(&game.name,Source::Xbox,game.minutes,game.title_id);
         updated.unlocked[i] = game.unlocked; updated.total[i] = game.total;

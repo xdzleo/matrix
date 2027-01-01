@@ -6518,7 +6518,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 Event::UpdateReady=>{restart_requested=true;running=false;},
                 Event::Classics(games,snapshot)=>{
                     let mut updated=library::Library::default();
-                    for i in 0..lib.len(){if lib.source[i]!=library::Source::Classics{lib.copy_entry(i,&mut updated);}}
+                    lib.copiar_os(&mut updated,|i|lib.source[i]!=library::Source::Classics);
                     let previous:std::collections::HashMap<_,_>=(0..lib.len()).filter(|&i|lib.source[i]==library::Source::Classics).map(|i|(lib.target(i),i)).collect();
                     let mut art=Vec::new();
                     for game in games{
@@ -7916,9 +7916,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     .filter_map(|p| xbox_loja::pela_loja(p).map(|j| j.1).or_else(|| xbox_loja::instalado(&p.titulo).then(|| xbox_loja::pasta_do_jogo(&p.titulo))).map(|pasta| (p.id.clone(), pasta))).collect();
                 if !instalados.is_empty() { loja.send(xbox_loja::Comando::Atualizacoes(instalados)); }
                 let mut nova = library::Library::default();
-                for i in 0..lib.len() {
-                    if !lib.target(i).starts_with(xbox_loja::PREFIXO) { lib.copy_entry(i, &mut nova); }
-                }
+                lib.copiar_os(&mut nova, |i| !lib.target(i).starts_with(xbox_loja::PREFIXO));
                 // Um jogo que já está instalado pelo Xbox não aparece duas vezes.
                 let instalados: std::collections::HashSet<String> = (0..nova.len())
                     .filter(|&i| nova.source[i] == library::Source::Xbox).map(|i| nova.title(i).to_lowercase()).collect();
@@ -8104,9 +8102,7 @@ unsafe fn run() -> windows::core::Result<()> {
             if r.jogos != steam_jogos {
                 steam_jogos = r.jogos.clone();
                 let mut nova = library::Library::default();
-                for i in 0..lib.len() {
-                    if !lib.target(i).starts_with(steam_loja::PREFIXO) { lib.copy_entry(i, &mut nova); }
-                }
+                lib.copiar_os(&mut nova, |i| !lib.target(i).starts_with(steam_loja::PREFIXO));
                 let instalados: std::collections::HashSet<u64> = (0..nova.len())
                     .filter(|&i| nova.source[i] == library::Source::Steam).map(|i| nova.title_id[i]).collect();
                 let mut capas = Vec::new();
@@ -18289,11 +18285,7 @@ fn recomp_na_biblioteca(lib: &mut library::Library, r: &recomp::Retrato) -> Opti
     let antigos: std::collections::HashMap<String, usize> = (0..lib.len())
         .filter(|&i| lib.source[i] == library::Source::Recomp).map(|i| (lib.target(i).to_owned(), i)).collect();
     let mut novo = library::Library::default();
-    for i in 0..lib.len() {
-        if lib.source[i] != library::Source::Recomp {
-            lib.copy_entry(i, &mut novo);
-        }
-    }
+    lib.copiar_os(&mut novo, |i| lib.source[i] != library::Source::Recomp);
     let mut capas = Vec::new();
     for (nome, alvo, capa) in quer {
         // O tempo de jogo, o favorito e a última vez vêm da entrada de antes (pelo alvo),
