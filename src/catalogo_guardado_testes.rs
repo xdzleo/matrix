@@ -135,7 +135,7 @@ fn qualquer_mudanca_recusa_o_guardado() {
     // Outro formato, outras regras de nome, outra versão, outro executável.
     let (programa, steam) = (guardado::programa().unwrap(), guardado::da_steam(&raiz).unwrap());
     let partes: Vec<&str> = programa.split(' ').collect();
-    assert_eq!(partes.len(), 5);
+    assert_eq!(partes.len(), 6);
     for n in 0..partes.len() {
         let mut outro: Vec<String> = partes.iter().map(|p| p.to_string()).collect();
         outro[n].push('1');
@@ -184,6 +184,40 @@ fn estragado_volta_ao_caminho_de_sempre() {
     let (f, t) = guardado::ler(c.root(), &marca).unwrap();
     assert_eq!(f, fontes);
     iguais(&t, &titulos);
+}
+
+/// Depois de o Matrix se atualizar, o de antes aparece na hora, e a marca manda montar o novo.
+#[test]
+fn o_de_antes_da_atualizacao_aparece_e_e_trocado() {
+    let (_p, c) = pasta("atualizou");
+    let (fontes, titulos, _) = montar(&c, Some(&indice(&c)));
+    let agora = guardado::de_agora(&c).unwrap();
+    // A mesma marca, feita por um executável de outra versão, tamanho e data.
+    let (programa, resto) = agora.split_once('\n').unwrap();
+    let p: Vec<&str> = programa.split(' ').collect();
+    assert_eq!(p.len(), 7, "{programa}");
+    let antes = format!("{} 0.0.1 123 456\n{resto}", p[..4].join(" "));
+    guardado::gravar(c.root(), &antes, &fontes, &titulos).unwrap();
+    assert!(guardado::ler(c.root(), &agora).is_none());
+    let na_tela = tela();
+    assert_eq!(publicar_guardado(&na_tela, &c).as_ref(), Some(&antes), "a marca devolvida não é a de agora: o novo é montado");
+    iguais(&na_tela.snapshot.lock().unwrap().titles, &titulos);
+    // O novo toma o lugar dele.
+    guardado::gravar(c.root(), &agora, &fontes, &titulos).unwrap();
+    assert_eq!(publicar_guardado(&tela(), &c).as_ref(), Some(&agora));
+    // Outro formato, outras regras, outra escrita, ou outra coisa no disco: não aparece.
+    let trocada = |i: usize| { let mut q = p.clone(); q[i] = "9999"; format!("{}\n{resto}", q.join(" ")) };
+    for (marca, o_que) in [(trocada(1), "formato"), (trocada(2), "regras"), (trocada(3), "escrita"), (format!("{programa}\n{resto}x"), "fontes"), (String::new(), "vazia"), (format!("{} 1\n{resto}", p[..4].join(" ")), "torta")] {
+        guardado::gravar(c.root(), &marca, &fontes, &titulos).unwrap();
+        assert!(publicar_guardado(&tela(), &c).is_none(), "{o_que}");
+    }
+    // Estragado no meio, também não.
+    guardado::gravar(c.root(), &antes, &fontes, &titulos).unwrap();
+    let mut b = std::fs::read(guardado::caminho(c.root())).unwrap();
+    let meio = b.len() * 2 / 3;
+    b[meio] ^= 1;
+    std::fs::write(guardado::caminho(c.root()), b).unwrap();
+    assert!(publicar_guardado(&tela(), &c).is_none());
 }
 
 /// Disco cheio: a escrita para no meio, o de antes continua valendo e nada fica pelo caminho.
@@ -260,6 +294,21 @@ fn com_os_dados_de_verdade_volta_igual() {
     iguais(&t, &titulos);
     iguais(&t, &do_disco(c.root()));
     // Os dois caminhos da abertura, um depois do outro, com o disco já lido nos dois.
+    // Logo depois de uma atualização: até os jogos estarem na tela, sem e com o de antes.
+    let (programa, resto) = marca.split_once('\n').unwrap();
+    let antes = format!("{} 0.0.1 1 1\n{resto}", programa.split(' ').take(4).collect::<Vec<_>>().join(" "));
+    for _ in 0..3 {
+        guardado::gravar(c.root(), &antes, &fontes, &titulos).unwrap();
+        let t = std::time::Instant::now();
+        publicar_guardado(&tela(), &c).unwrap();
+        let agora = t.elapsed().as_secs_f64() * 1e3;
+        let (t, x) = (std::time::Instant::now(), tela());
+        let (f, t2, _) = montar(&c, Some(&indice(&c)));
+        entregar(&x, &c, f, std::sync::Arc::new(t2));
+        let era = t.elapsed().as_secs_f64() * 1e3;
+        println!("MEDIDA depois de atualizar, até os jogos na tela: antes {era:.0} ms, agora {agora:.0} ms, {:.0}x", era / agora);
+    }
+    guardado::gravar(c.root(), &marca, &fontes, &titulos).unwrap();
     let (mut montando, mut lendo, mut pronto) = (Vec::new(), Vec::new(), Vec::new());
     for _ in 0..5 {
         let t = std::time::Instant::now();

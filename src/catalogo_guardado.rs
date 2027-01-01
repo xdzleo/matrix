@@ -16,9 +16,20 @@ use std::sync::Arc;
 
 /// Mudou o jeito de escrever o arquivo: some um.
 const FORMATO: u32 = 1;
-/// Mudou uma regra de nome, de agrupar ou de capa: some um. Esquecer não estraga nada, porque a marca
-/// também leva a data e o tamanho do próprio programa.
+/// Mudou uma regra de nome, de agrupar ou de capa de um jeito que o catálogo de antes não pode nem aparecer
+/// por uns segundos: some um. Esquecer não estraga nada, porque a marca também leva a data e o tamanho do
+/// próprio programa, e o de antes é trocado pelo novo assim que este fica pronto (ver `ler_de_antes`).
 const REGRAS: u32 = 1;
+/// A conta do código que escreve e lê o arquivo. Mudou uma letra dele, e o que outra versão escreveu não é lido.
+const ESCRITA: u64 = espalhar(include_bytes!("mapa_junto.rs"), espalhar(include_bytes!("opcoes.rs"), espalhar(include_bytes!("catalogo_guardado.rs"), 0xcbf2_9ce4_8422_2325)));
+const fn espalhar(b: &[u8], mut h: u64) -> u64 {
+    let mut i = 0;
+    while i < b.len() {
+        h = (h ^ b[i] as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        i += 1;
+    }
+    h
+}
 const COMECO: &[u8; 8] = b"MTXCATAL";
 /// Jogos por pedaço: a leitura nunca tem mais do que isto em dobro na memória.
 const POR_PEDACO: usize = 4096;
@@ -49,7 +60,20 @@ pub struct Marca {
 /// O programa que monta: outra versão, ou outro executável, são outras regras.
 pub fn programa() -> Option<String> {
     let m = std::env::current_exe().ok()?.metadata().ok()?;
-    Some(format!("{FORMATO} {REGRAS} {} {} {}", env!("CARGO_PKG_VERSION"), m.len(), quando(&m)?))
+    Some(format!("{FORMATO} {REGRAS} {ESCRITA:016x} {} {} {}", env!("CARGO_PKG_VERSION"), m.len(), quando(&m)?))
+}
+
+/// As duas marcas só diferem na versão do programa: mesmas fontes, mesma Steam, mesmas capas, e escrito
+/// do jeito que este programa lê.
+fn so_o_programa_mudou(antes: &str, agora: &str) -> bool {
+    let partes = |m: &str| {
+        let (programa, resto) = m.split_once('\n')?;
+        let mut p = programa.split(' ');
+        // "programa", o formato, as regras e a escrita.
+        let fixas: [String; 4] = [p.next()?.into(), p.next()?.into(), p.next()?.into(), p.next()?.into()];
+        (p.count() == 3).then(|| (fixas, resto.to_string()))
+    };
+    partes(antes).is_some_and(|a| a.0[0] == "programa" && Some(a) == partes(agora))
 }
 
 fn quando(m: &std::fs::Metadata) -> Option<u128> { Some(m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos()) }
@@ -209,6 +233,20 @@ fn abrir(raiz: &Path, marca: &str) -> Option<Leitura<BufReader<File>>> {
     let mut comeco = [0; 8];
     l.de.read_exact(&mut comeco).ok()?;
     (comeco == *COMECO && l.pedaco()? == marca.as_bytes()).then_some(l)
+}
+
+/// O CATÁLOGO DE ANTES DA ATUALIZAÇÃO, com a marca dele. Montado pelas regras da versão anterior, serve para a tela
+/// não ficar vazia enquanto o novo é montado: quem chama compara a marca e monta (ver `LoadCached`).
+pub fn ler_de_antes(raiz: &Path, agora: &str) -> Option<(String, Vec<Fonte>, Vec<Entry>)> {
+    let f = File::open(caminho(raiz)).ok()?;
+    let resta = f.metadata().ok()?.len().checked_sub(8)?;
+    let mut l = Leitura { de: BufReader::with_capacity(1 << 16, f), soma: 0, resta };
+    let mut comeco = [0; 8];
+    l.de.read_exact(&mut comeco).ok()?;
+    if comeco != *COMECO { return None; }
+    let marca = String::from_utf8(l.pedaco()?).ok().filter(|m| so_o_programa_mudou(m, agora))?;
+    let (fontes, titulos) = decifrar(&mut l)?;
+    Some((marca, fontes, titulos))
 }
 
 /// O catálogo guardado, se foi feito exatamente do que está no disco agora.

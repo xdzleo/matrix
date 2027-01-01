@@ -1454,10 +1454,14 @@ fn publish_cached(
     if guardado::de_agora(catalogue).as_ref() == Some(&marca) { guardado::guardar(catalogue.root().to_path_buf(), marca, fontes, &titles); }
 }
 
-/// O catálogo do arquivo pronto, na tela. Devolve a marca dele; nada quando não há ou não serve.
+/// O catálogo do arquivo pronto, na tela. Devolve a marca dele; nada quando não há ou não serve. Logo depois de o
+/// Matrix se atualizar é o da versão anterior, e a marca, que não é a de agora, faz o novo ser montado.
 fn publicar_guardado(shared: &std::sync::Arc<Shared>, catalogue: &Catalogue) -> Option<String> {
-    let marca = crate::catalogo_guardado::de_agora(catalogue)?;
-    let (fontes, titles) = crate::catalogo_guardado::ler(catalogue.root(), &marca)?;
+    let agora = crate::catalogo_guardado::de_agora(catalogue)?;
+    let (marca, fontes, titles) = match crate::catalogo_guardado::ler(catalogue.root(), &agora) {
+        Some((fontes, titles)) => (agora, fontes, titles),
+        None => crate::catalogo_guardado::ler_de_antes(catalogue.root(), &agora)?,
+    };
     entregar(shared, catalogue, fontes, std::sync::Arc::new(titles));
     Some(marca)
 }
