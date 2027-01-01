@@ -235,6 +235,60 @@ fn steam_bibliotecas_ditas(root: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// As dos discos daqui e as de outro PC, só pelo que está escrito: não pergunta a nenhuma.
+pub fn steam_bibliotecas_separadas(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let (fora, daqui) = steam_bibliotecas_ditas(root).into_iter().partition(|b| crate::jogos_no_disco::em_outro_pc(b));
+    (daqui, fora)
+}
+
+/// Por quanto tempo vale o que uma pasta de outro PC respondeu, e quanto se espera pela resposta.
+const VALE: std::time::Duration = std::time::Duration::from_secs(60);
+const PACIENCIA: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// AS QUE RESPONDEM AGORA, sem ficar presa a um PC desligado (o Windows só desiste dele em 21 s). A pergunta às de
+/// outro PC é feita à parte; a que não responde a tempo fica de fora, e entra quando responder. O segundo valor diz
+/// se alguma ainda está sendo esperada: vale a pena olhar de novo logo.
+pub fn steam_bibliotecas_que_respondem(root: &Path) -> (Vec<PathBuf>, bool) {
+    let (mut daqui, fora) = steam_bibliotecas_separadas(root);
+    daqui.retain(|b| b.is_dir());
+    let (mut v, falta) = que_respondem(fora, |p| p.is_dir());
+    daqui.append(&mut v);
+    (daqui, falta)
+}
+
+fn que_respondem(pastas: Vec<PathBuf>, existe: fn(&Path) -> bool) -> (Vec<PathBuf>, bool) {
+    use std::collections::HashMap;
+    use std::sync::{Condvar, Mutex};
+    use std::time::Instant;
+    /// A última resposta e quando; e se há uma pergunta no ar.
+    #[derive(Default)]
+    struct Sabe { disse: Option<(bool, Instant)>, perguntando: bool }
+    static SABE: Mutex<Option<HashMap<PathBuf, Sabe>>> = Mutex::new(None);
+    static CHEGOU: Condvar = Condvar::new();
+    if pastas.is_empty() { return (pastas, false); }
+    let mut g = SABE.lock().unwrap_or_else(|e| e.into_inner());
+    let velho = |s: &Sabe| s.disse.is_none_or(|(_, q)| q.elapsed() > VALE);
+    for p in &pastas {
+        let s = g.get_or_insert_with(HashMap::new).entry(p.clone()).or_default();
+        if s.perguntando || !velho(s) { continue; }
+        s.perguntando = true;
+        let p = p.clone();
+        let perguntar = move || {
+            let r = existe(&p);
+            let mut g = SABE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(s) = g.as_mut().and_then(|m| m.get_mut(&p)) { *s = Sabe { disse: Some((r, Instant::now())), perguntando: false }; }
+            CHEGOU.notify_all();
+        };
+        if std::thread::Builder::new().name("matrix-outro-pc".into()).stack_size(128 << 10).spawn(perguntar).is_err() { s.perguntando = false; }
+    }
+    // Quem já se sabe que não responde é perguntado de novo sem ninguém esperar por ele.
+    let espera = |m: &Option<HashMap<PathBuf, Sabe>>| pastas.iter().any(|p| m.as_ref().and_then(|m| m.get(p)).is_some_and(|s| s.perguntando && !matches!(s.disse, Some((false, _)))));
+    let (g, _) = CHEGOU.wait_timeout_while(g, PACIENCIA, |m| espera(m)).unwrap_or_else(|e| e.into_inner());
+    let falta = espera(&g);
+    let vivas = pastas.iter().filter(|p| g.as_ref().and_then(|m| m.get(*p)).is_some_and(|s| !s.perguntando && matches!(s.disse, Some((true, _))))).cloned().collect();
+    (vivas, falta)
+}
+
 /// Um jogo está instalado de verdade quando o bit 4 está ligado.
 ///
 /// `StateFlags` é um conjunto de bits, e 4 é `StateFullyInstalled`. Um jogo
@@ -807,6 +861,27 @@ mod tests {
         println!("perguntar a todas: {:?} ms", medir(10, |mut v| v.retain(|p| p.is_dir())));
         println!("separar as daqui:  {:?} ms", medir(30, |v| { let _ = v.into_iter().partition::<Vec<_>, _>(|b| crate::jogos_no_disco::em_outro_pc(b)); }));
         let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[test]
+    fn a_pasta_que_demora_nao_prende_e_entra_quando_responde() {
+        use std::time::{Duration, Instant};
+        fn existe(p: &Path) -> bool {
+            let n = p.to_string_lossy().into_owned();
+            if n.contains("lenta") { std::thread::sleep(Duration::from_millis(1500)); }
+            !n.contains("nada")
+        }
+        let p = |s: &str| PathBuf::from(format!(r"\\teste-{}\{s}", std::process::id()));
+        let pedir = |v: &[&str]| que_respondem(v.iter().map(|s| p(s)).collect(), existe);
+        assert_eq!(pedir(&[]), (vec![], false));
+        assert_eq!(pedir(&["boa", "nada"]), (vec![p("boa")], false));
+        let t = Instant::now();
+        assert_eq!(pedir(&["boa", "lenta"]), (vec![p("boa")], true), "a que demora fica de fora, e a outra não");
+        assert!(t.elapsed() < Duration::from_millis(1200), "{:?}", t.elapsed());
+        std::thread::sleep(Duration::from_millis(1600));
+        let t = Instant::now();
+        assert_eq!(pedir(&["lenta", "boa"]), (vec![p("lenta"), p("boa")], false), "respondeu: entra, na ordem");
+        assert!(t.elapsed() < Duration::from_millis(200), "a resposta é lembrada");
     }
 
     /// Com uma biblioteca num PC que não responde (192.0.2.1 é reservado: não existe), o jogo dos discos

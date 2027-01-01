@@ -5,7 +5,7 @@ use super::*;
 fn downloads_parados() {
     let Some(steam) = crate::installed::steam_root() else { println!("MEDIDA steam: sem Steam aqui"); return };
     // Com um em curso, a vigia abriria o auxiliar que fala com a Steam.
-    if !varrer(&steam, &mut HashMap::new()).is_empty() { println!("MEDIDA steam: há download em curso, não medido"); return; }
+    if !varrer(&crate::installed::steam_libraries(&steam), &mut HashMap::new()).is_empty() { println!("MEDIDA steam: há download em curso, não medido"); return; }
     println!("steam aberta: {}", steam_aberta());
     let r: Compartilhado = Arc::default();
     std::thread::spawn(move || vigiar(r));
