@@ -635,13 +635,14 @@ fn vigiar(r: Compartilhado) {
         em_curso = agora;
         // Primeiro o Windows passa a avisar, depois se olha: nada cai no meio.
         let raiz = crate::installed::steam_root();
-        let lugares: Vec<Lugar> = raiz.iter().flat_map(|s| crate::installed::steam_libraries(s))
+        let (bibliotecas, falta) = raiz.as_deref().map(crate::installed::steam_bibliotecas_que_respondem).unwrap_or_default();
+        let lugares: Vec<Lugar> = bibliotecas.iter().cloned()
             .map(|pasta| Lugar { pasta, fundo: false, grava: true, nomes: &["*.acf", "libraryfolders.vdf"] }).collect();
         avisos.pastas(&lugares);
         avisos.esquecer();
         let avisada = ativa.as_mut().is_some_and(Chave::armar) && !lugares.is_empty() && avisos.completo();
         if let Some(steam) = raiz.filter(|_| steam_aberta()) {
-            let achados = varrer(&steam, &mut lidos);
+            let achados = varrer(&bibliotecas, &mut lidos);
             /* O que foi tirado da tela e acabou de instalar: o cartão tem que virar "Jogar". */
             let sairam: Vec<u32> = dispensados().keys().copied().filter(|id| !achados.iter().any(|m| m.appid == *id)).collect();
             for id in sairam {
@@ -679,7 +680,7 @@ fn vigiar(r: Compartilhado) {
         }
         /* SÓ COM NADA EM CURSO se espera pelo aviso: um download andando, ou um que acabou de sair, muda
          * de estado aqui dentro, sem nada mudar no disco. */
-        let parado = avisada && em_curso.is_empty() && recentes.is_empty() && dispensados().is_empty();
+        let parado = avisada && !falta && em_curso.is_empty() && recentes.is_empty() && dispensados().is_empty();
         // Ela grava vários de uma vez: uma olhada só.
         if avisos.esperar(Some(Duration::from_secs(if parado { 60 } else { 4 }))) { avisos.juntar(Duration::from_millis(300)); }
     }
@@ -687,11 +688,11 @@ fn vigiar(r: Compartilhado) {
 
 /// Os manifestos com download em andamento, em todas as bibliotecas da Steam. Só o
 /// arquivo que mudou desde a última volta é lido de novo.
-fn varrer(steam: &std::path::Path, lidos: &mut HashMap<PathBuf, (std::time::SystemTime, Option<Manifesto>)>) -> Vec<Manifesto> {
+fn varrer(bibliotecas: &[PathBuf], lidos: &mut HashMap<PathBuf, (std::time::SystemTime, Option<Manifesto>)>) -> Vec<Manifesto> {
     let mut vistos = std::collections::HashSet::new();
     let mut achados = Vec::new();
-    for biblioteca in crate::installed::steam_libraries(steam) {
-        let Ok(entradas) = std::fs::read_dir(&biblioteca) else { continue };
+    for biblioteca in bibliotecas {
+        let Ok(entradas) = std::fs::read_dir(biblioteca) else { continue };
         for entrada in entradas.flatten() {
             let caminho = entrada.path();
             if !caminho.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("appmanifest_") && n.ends_with(".acf")) {
@@ -711,6 +712,40 @@ fn varrer(steam: &std::path::Path, lidos: &mut HashMap<PathBuf, (std::time::Syst
     lidos.retain(|caminho, _| vistos.contains(caminho));
     achados.sort_by_key(|m| (m.pausado(), m.appid));
     achados
+}
+
+/// A cada passo, um endereço que não existe e nunca foi perguntado: do que não respondeu o Windows lembra um tempo.
+#[test]
+#[ignore = "mede: espera a rede por uns 42 s"]
+fn medir_com_o_outro_pc_desligado() {
+    let raiz = std::env::temp_dir().join(format!("matrix-medida-loja-{}", std::process::id()));
+    let apps = raiz.join("steamapps");
+    std::fs::create_dir_all(&apps).unwrap();
+    std::fs::write(apps.join("appmanifest_9.acf"), "\"AppState\"\n{\n\t\"appid\"\t\t\"9\"\n\t\"name\"\t\t\"x\"\n\t\"StateFlags\"\t\t\"1026\"\n\t\"BytesToDownload\"\t\t\"1000\"\n\t\"BytesDownloaded\"\t\t\"500\"\n}\n").unwrap();
+    let semente = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() % 120;
+    let la = |n: u64| std::fs::write(apps.join("libraryfolders.vdf"), format!("\"libraryfolders\"\n{{\n\"0\"\n{{\n\"path\" \"\\\\\\\\192.0.2.{}\\\\jogos\"\n}}\n}}\n", semente + n)).unwrap();
+    let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
+    la(10);
+    let t = Instant::now();
+    let velho: Vec<Manifesto> = crate::installed::steam_libraries(&raiz).into_iter().filter_map(|l| ler_manifesto(&std::fs::read_to_string(l.join("appmanifest_9.acf")).ok()?)).collect();
+    let antes = ms(t);
+    la(60);
+    let t = Instant::now();
+    let novo = manifesto_nas(crate::installed::steam_bibliotecas_separadas(&raiz), 9).unwrap();
+    println!("MEDIDA estado do download: antes {antes:.0} ms, agora {:.2} ms", ms(t));
+    assert_eq!((velho.len(), velho[0].pct, velho[0].appid), (1, novo.pct, novo.appid));
+    la(70);
+    let t = Instant::now();
+    assert_eq!(varrer(&crate::installed::steam_libraries(&raiz), &mut HashMap::new()).len(), 1);
+    let antes = ms(t);
+    la(110);
+    for volta in 0..3 {
+        let t = Instant::now();
+        let (b, falta) = crate::installed::steam_bibliotecas_que_respondem(&raiz);
+        assert_eq!(varrer(&b, &mut HashMap::new()).len(), 1);
+        println!("MEDIDA lista de downloads, volta {volta}: antes {antes:.0} ms, agora {:.2} ms (ainda esperando: {falta})", ms(t));
+    }
+    let _ = std::fs::remove_dir_all(&raiz);
 }
 
 /// O cliente Steam está aberto (`ActiveProcess\pid` no registro dela; zero ao fechar).
@@ -1081,10 +1116,17 @@ fn ler_manifesto(texto: &str) -> Option<Manifesto> {
 }
 
 fn manifesto(appid: u32) -> Option<Manifesto> {
-    let raiz = crate::installed::steam_root()?;
+    manifesto_nas(crate::installed::steam_bibliotecas_separadas(&crate::installed::steam_root()?), appid)
+}
+
+/// PRIMEIRO OS DISCOS DAQUI. Isto é perguntado a cada poucos segundos durante um download, e uma biblioteca num PC
+/// desligado prenderia a barra por 21 s de cada vez. As de lá só são lidas quando as daqui não têm o jogo.
+fn manifesto_nas((daqui, fora): (Vec<PathBuf>, Vec<PathBuf>), appid: u32) -> Option<Manifesto> {
+    let nas = |v: &[PathBuf]| -> Vec<Manifesto> { v.iter()
+        .filter_map(|l| ler_manifesto(&std::fs::read_to_string(l.join(format!("appmanifest_{appid}.acf"))).ok()?)).collect() };
+    let mut lidos = nas(&daqui);
+    if !lidos.iter().any(|m| m.em_andamento() || m.instalado()) { lidos.extend(nas(&fora)); }
     // O mesmo jogo pode ter um manifesto velho noutra biblioteca: vale o que está em andamento.
-    let mut lidos: Vec<Manifesto> = crate::installed::steam_libraries(&raiz).into_iter()
-        .filter_map(|l| ler_manifesto(&std::fs::read_to_string(l.join(format!("appmanifest_{appid}.acf"))).ok()?)).collect();
     let qual = lidos.iter().position(|m| m.em_andamento()).or_else(|| lidos.iter().position(|m| m.instalado())).unwrap_or(0);
     (!lidos.is_empty()).then(|| lidos.swap_remove(qual))
 }
@@ -1349,6 +1391,21 @@ mod tests {
         assert!(ler_manifesto(&acf(4, 1000, 1000)).unwrap().pronto());
         assert!(!ler_manifesto(&acf(6, 0, 0)).unwrap().em_andamento());
         assert!(ler_manifesto("lixo").is_none());
+        // Aqui e num PC que não responde: o daqui vale, sem perguntar lá. Um velho daqui não esconde o de lá.
+        let raiz = std::env::temp_dir().join(format!("matrix-manifesto-{}", std::process::id()));
+        let (a, b) = (raiz.join("a"), raiz.join("b"));
+        for (p, flags) in [(&a, 1026), (&b, 4)] {
+            std::fs::create_dir_all(p).unwrap();
+            std::fs::write(p.join("appmanifest_9.acf"), acf(flags, if flags == 4 { 1000 } else { 500 }, 1000)).unwrap();
+        }
+        let la = PathBuf::from(r"\\192.0.2.3\jogos\steamapps");
+        let t = Instant::now();
+        assert!(manifesto_nas((vec![b.clone(), a.clone()], vec![la.clone()]), 9).unwrap().em_andamento());
+        assert!(manifesto_nas((vec![b.clone()], vec![la]), 9).unwrap().pronto());
+        assert!(t.elapsed() < Duration::from_secs(2), "esperou a rede: {:?}", t.elapsed());
+        std::fs::write(b.join("appmanifest_9.acf"), acf(0, 0, 0)).unwrap();
+        assert!(manifesto_nas((vec![b], vec![a]), 9).unwrap().em_andamento());
+        let _ = std::fs::remove_dir_all(&raiz);
     }
 
     #[test]
