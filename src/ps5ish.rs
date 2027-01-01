@@ -1935,8 +1935,8 @@ mod tests {
         let c = |r| crate::perfil::Conquista { obtida: true, raridade: r, ..Default::default() };
         let p = crate::perfil::Perfil {
             jogos: vec![
-                crate::perfil::Jogo { obtidas: 3, total: 3, conquistas: vec![c(5.0), c(20.0), c(60.0)], ..Default::default() },
-                crate::perfil::Jogo { obtidas: 1, total: 9, conquistas: vec![c(-1.0)], ..Default::default() },
+                crate::perfil::Jogo { obtidas: 3, total: 3, conquistas: vec![c(5.0), c(20.0), c(60.0)].into(), ..Default::default() },
+                crate::perfil::Jogo { obtidas: 1, total: 9, conquistas: vec![c(-1.0)].into(), ..Default::default() },
             ],
             ..Default::default()
         };

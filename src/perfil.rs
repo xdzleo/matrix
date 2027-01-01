@@ -60,7 +60,95 @@ pub struct Jogo {
     pub plataforma: String,
     /// Jogo de Xbox 360: a lista vem do serviço antigo, só com as obtidas.
     pub x360: bool,
-    pub conquistas: Vec<Conquista>,
+    pub conquistas: Lista,
+}
+
+/// As conquistas de um jogo, divididas entre as cópias do perfil: copiar o perfil (a cada jogo
+/// aberto e a cada leva de porcentagens, com a trava que a tela espera) não copia as listas.
+/// Numa conta de mil jogos são quarenta mil conquistas. Só a lista mexida vira outra.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Lista(std::sync::Arc<Vec<Conquista>>);
+
+impl std::ops::Deref for Lista {
+    type Target = Vec<Conquista>;
+    fn deref(&self) -> &Vec<Conquista> { &self.0 }
+}
+impl std::ops::DerefMut for Lista {
+    fn deref_mut(&mut self) -> &mut Vec<Conquista> { std::sync::Arc::make_mut(&mut self.0) }
+}
+impl From<Vec<Conquista>> for Lista {
+    fn from(v: Vec<Conquista>) -> Self { Self(v.into()) }
+}
+impl FromIterator<Conquista> for Lista {
+    fn from_iter<T: IntoIterator<Item = Conquista>>(i: T) -> Self { Vec::from_iter(i).into() }
+}
+impl<'a> IntoIterator for &'a Lista {
+    type Item = &'a Conquista;
+    type IntoIter = std::slice::Iter<'a, Conquista>;
+    fn into_iter(self) -> Self::IntoIter { self.0.iter() }
+}
+impl<'a> IntoIterator for &'a mut Lista {
+    type Item = &'a mut Conquista;
+    type IntoIter = std::slice::IterMut<'a, Conquista>;
+    fn into_iter(self) -> Self::IntoIter { std::sync::Arc::make_mut(&mut self.0).iter_mut() }
+}
+impl Serialize for Lista {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> { self.0.serialize(s) }
+}
+impl<'de> Deserialize<'de> for Lista {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> { Vec::deserialize(d).map(Self::from) }
+}
+
+#[cfg(test)]
+mod lista {
+    use super::*;
+
+    fn perfil(jogos: u64, cada: usize) -> Perfil {
+        let c = |n: usize| Conquista { id: n.to_string(), nome: format!("Conquista {n}"), descricao: "Termine a fase sem perder uma vida".into(), data: "2025-03-14".into(), icone: format!("https://exemplo/{n}.png"), raridade: -1.0, ..Default::default() };
+        Perfil { jogos: (0..jogos).map(|t| Jogo { title_id: t, nome: format!("Jogo {t}"), conquistas: (0..cada).map(c).collect(), ..Default::default() }).collect(), ..Default::default() }
+    }
+
+    #[test]
+    fn mexer_num_jogo_da_copia_nao_mexe_no_original_nem_copia_os_outros() {
+        let antes = perfil(3, 2);
+        let mut novo = antes.clone();
+        novo.jogos[1].conquistas[0].raridade = 4.5;
+        assert_eq!(antes.jogos[1].conquistas[0].raridade, -1.0);
+        assert_eq!(novo.jogos[1].conquistas[0].raridade, 4.5);
+        assert!(std::ptr::eq(&antes.jogos[0].conquistas[0], &novo.jogos[0].conquistas[0]));
+        assert!(!std::ptr::eq(&antes.jogos[1].conquistas[0], &novo.jogos[1].conquistas[0]));
+    }
+
+    #[test]
+    fn o_arquivo_continua_igual() {
+        let p = perfil(2, 2);
+        let json = serde_json::to_value(&p).unwrap();
+        assert_eq!(json["jogos"][1]["conquistas"][1]["nome"], "Conquista 1", "a lista vai direto, sem embrulho");
+        assert_eq!(serde_json::from_value::<Perfil>(json).unwrap(), p);
+        assert!(serde_json::from_str::<Jogo>("{}").unwrap().conquistas.is_empty());
+    }
+
+    /// Com o perfil guardado de verdade, só lido; sem ele, um do mesmo tamanho.
+    #[test]
+    #[ignore = "medida"]
+    fn medida_da_copia() {
+        let p = carregar("").unwrap_or_else(|| perfil(1175, 33));
+        eprintln!("PERFIL {} jogos, {} conquistas", p.jogos.len(), p.jogos.iter().map(|j| j.conquistas.len()).sum::<usize>());
+        let mede = |nome: &str, f: &mut dyn FnMut()| {
+            let mut v: Vec<f64> = (0..15).map(|_| { let t = std::time::Instant::now(); f(); t.elapsed().as_secs_f64() * 1e3 }).collect();
+            v.sort_by(f64::total_cmp);
+            eprintln!("PERFIL {nome}: mediana {:.3} ms, pior {:.3} ms", v[7], v[14]);
+        };
+        let funda = || { let mut n = p.clone(); for j in &mut n.jogos { j.conquistas = j.conquistas.to_vec().into(); } n };
+        let mut guarda = Vec::new();
+        mede("copiar, como era", &mut || guarda.push(funda()));
+        mede("largar a cópia, como era", &mut || { guarda.pop(); });
+        mede("copiar, agora", &mut || guarda.push(p.clone()));
+        mede("largar a cópia, agora", &mut || { guarda.pop(); });
+        let tmp = std::env::temp_dir().join(format!("matrix-medida-perfil-{}.json", std::process::id()));
+        mede("gravar o arquivo", &mut || std::fs::write(&tmp, serde_json::to_vec(&p).unwrap()).unwrap());
+        let _ = std::fs::remove_file(tmp);
+    }
 }
 
 impl Jogo {
@@ -266,7 +354,7 @@ pub fn montar(titulos: Vec<Jogo>, varredura: Vec<(u64, String, Conquista)>) -> V
     let mut jogos = Vec::with_capacity(titulos.len());
     for mut j in titulos {
         if let Some((_, lista)) = por_titulo.remove(&j.title_id) {
-            j.conquistas = lista;
+            j.conquistas = lista.into();
         }
         if j.total == 0 && !j.conquistas.is_empty() {
             j.total = j.conquistas.len() as u32;
@@ -289,7 +377,7 @@ pub fn montar(titulos: Vec<Jogo>, varredura: Vec<(u64, String, Conquista)>) -> V
             gs: lista.iter().filter(|c| c.obtida).map(|c| c.gs).sum(),
             gs_total: lista.iter().map(|c| c.gs).sum(),
             ultimo,
-            conquistas: lista,
+            conquistas: lista.into(),
             ..Default::default()
         });
     }
@@ -368,7 +456,7 @@ pub fn jogos_dos_titulos(lista: &xau_core::models::TitlesList) -> Vec<Jogo> {
                 gs: a.map_or(0, |a| a.current_gamerscore.max(0) as u32),
                 gs_total: a.map_or(0, |a| a.total_gamerscore.max(0) as u32),
                 ultimo: t.title_history.as_ref().and_then(|h| h.last_time_played.clone()).unwrap_or_default(),
-                conquistas: Vec::new(),
+                conquistas: Lista::default(),
                 plataforma: String::new(),
                 x360: t.devices.iter().any(|d| d.eq_ignore_ascii_case("Xbox360")),
             })
@@ -529,7 +617,7 @@ async fn completar(client: &xau_core::xbox::XboxClient, xuid: &str, jogos: &mut 
         let pedidos = lote.iter().map(|&i| lista_do_jogo(client, xuid, jogos[i].title_id, jogos[i].x360));
         let listas = join_all(pedidos).await;
         for (&i, lista) in lote.iter().zip(listas) {
-            jogos[i].conquistas = lista;
+            jogos[i].conquistas = lista.into();
         }
         feitos += lote.len();
         progresso(80 + (feitos * 18 / total) as u8, "completando os jogos de 360 e os sem conquista");
@@ -710,7 +798,7 @@ pub fn ra_jogo(patch: &serde_json::Value, obtidas: &std::collections::HashSet<u6
         gs: conquistas.iter().filter(|c| c.obtida).map(|c| c.gs).sum(),
         gs_total: conquistas.iter().map(|c| c.gs).sum(),
         plataforma: plataforma.to_owned(),
-        conquistas,
+        conquistas: conquistas.into(),
         ..Default::default()
     }
 }
@@ -816,7 +904,7 @@ mod tests {
     #[test]
     fn as_ultimas_conquistas_em_ordem() {
         let com = |icone: &str, data: &str, instante: &str| Conquista { icone: icone.into(), instante: instante.into(), ..c(true, data, 5) };
-        let jogo = |conquistas: Vec<Conquista>| Jogo { imagem: "capa".into(), conquistas, ..Default::default() };
+        let jogo = |conquistas: Vec<Conquista>| Jogo { imagem: "capa".into(), conquistas: conquistas.into(), ..Default::default() };
         let p = Perfil {
             baixado_em: "20/12/2026 12:00".into(),
             jogos: vec![
@@ -863,20 +951,20 @@ mod tests {
             Jogo { title_id: 2, obtidas: 2, gs: 20, ..Default::default() },
         ];
         let antes = vec![
-            Jogo { title_id: 1, obtidas: 1, gs: 10, conquistas: lista.clone(), ..Default::default() },
-            Jogo { title_id: 2, obtidas: 1, gs: 10, conquistas: lista.clone(), ..Default::default() },
+            Jogo { title_id: 1, obtidas: 1, gs: 10, conquistas: lista.clone().into(), ..Default::default() },
+            Jogo { title_id: 2, obtidas: 1, gs: 10, conquistas: lista.clone().into(), ..Default::default() },
         ];
         reaproveitar(&mut jogos, antes);
-        assert_eq!(jogos[0].conquistas, lista);
+        assert_eq!(*jogos[0].conquistas, lista);
         assert!(jogos[1].conquistas.is_empty(), "ganhou conquista: baixa de novo");
     }
 
     #[test]
     fn a_varredura_nao_apaga_a_porcentagem_de_jogadores() {
         let com = |id: &str, raridade: f32| Conquista { id: id.into(), raridade, ..Default::default() };
-        let mut jogos = vec![Jogo { title_id: 1, obtidas: 2, conquistas: vec![com("a", -1.0), com("nova", -1.0)], ..Default::default() }];
+        let mut jogos = vec![Jogo { title_id: 1, obtidas: 2, conquistas: vec![com("a", -1.0), com("nova", -1.0)].into(), ..Default::default() }];
         // A contagem mudou (ganhou uma), e a porcentagem de antes ainda vale.
-        reaproveitar(&mut jogos, vec![Jogo { title_id: 1, obtidas: 1, conquistas: vec![com("a", 12.5)], ..Default::default() }]);
+        reaproveitar(&mut jogos, vec![Jogo { title_id: 1, obtidas: 1, conquistas: vec![com("a", 12.5)].into(), ..Default::default() }]);
         assert_eq!(jogos[0].conquistas[0].pct(), Some(12.5));
         assert_eq!(jogos[0].conquistas[1].pct(), None);
     }
@@ -928,11 +1016,11 @@ mod tests {
         assert!(lista_360(&catalogo, &[]).iter().all(|c| !c.obtida), "nada obtido: tudo trancado, e não tudo obtido");
 
         // A lista guardada pelo código antigo (tudo obtido em 2002) sai ao carregar.
-        let velha = Jogo { title_id: 1, x360: true, obtidas: 1, conquistas: vec![c(true, "2002-11-15", 10), c(true, "2002-11-15", 10)], ..Default::default() };
-        let nova = Jogo { title_id: 2, x360: true, obtidas: 1, conquistas: lista.clone(), ..Default::default() };
+        let velha = Jogo { title_id: 1, x360: true, obtidas: 1, conquistas: vec![c(true, "2002-11-15", 10), c(true, "2002-11-15", 10)].into(), ..Default::default() };
+        let nova = Jogo { title_id: 2, x360: true, obtidas: 1, conquistas: lista.clone().into(), ..Default::default() };
         let mut jogos = vec![velha, nova];
         sem_listas_de_360_velhas(&mut jogos);
-        assert!(jogos[0].conquistas.is_empty() && jogos[1].conquistas == lista);
+        assert!(jogos[0].conquistas.is_empty() && *jogos[1].conquistas == lista);
     }
 
     #[test]
