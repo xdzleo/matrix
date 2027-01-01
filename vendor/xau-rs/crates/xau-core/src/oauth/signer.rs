@@ -123,13 +123,38 @@ fn derive_proof_key(signing_key: &SigningKey) -> ProofKey {
     }
 }
 
+/// Server time as last seen, pinned to the monotonic clock so that a later
+/// correction of the PC clock does not make it wrong.
+static SERVER_TIME: std::sync::Mutex<Option<(u64, std::time::Instant)>> =
+    std::sync::Mutex::new(None);
+
+/// Tells the signer what time it is on Microsoft's side (unix seconds, from an
+/// HTTP `Date` header). Xbox Live answers 403 with an empty body when a request
+/// is signed with a clock that is hours off.
+pub fn set_server_time(unix: u64) {
+    *SERVER_TIME.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((unix, std::time::Instant::now()));
+}
+
+/// The PC clock, unless it is clearly wrong (over two minutes from the server).
+pub fn pick_time(local: u64, server: Option<u64>) -> u64 {
+    match server {
+        Some(server) if server.abs_diff(local) > 120 => server,
+        _ => local,
+    }
+}
+
 fn windows_timestamp_now() -> u64 {
     // Windows FILETIME: 100-ns ticks since 1601-01-01.
-    let unix = std::time::SystemTime::now()
+    let local = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    (unix + 11_644_473_600) * 10_000_000
+    let server = SERVER_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .map(|(unix, seen)| unix + seen.elapsed().as_secs());
+    (pick_time(local, server) + 11_644_473_600) * 10_000_000
 }
 
 fn build_canonical_bytes(

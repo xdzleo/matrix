@@ -107,13 +107,35 @@ async fn primeiro_que_responde(enderecos: &[std::net::SocketAddr]) -> Option<std
         testes.spawn(async move {
             let cliente = reqwest::Client::builder().timeout(Duration::from_secs(8)).resolve(LOGIN, endereco).build().ok()?;
             // Qualquer resposta HTTP serve: o que se mede é a conexão segura, não a página.
-            cliente.head(format!("https://{LOGIN}/")).send().await.ok().map(|_| endereco)
+            let resposta = cliente.head(format!("https://{LOGIN}/")).send().await.ok()?;
+            /* A HORA VEM DAQUI TAMBÉM: o Xbox recusa (403 vazio) o pedido assinado com a hora
+             * errada, e num PC que também liga outro sistema o relógio do Windows acorda
+             * horas adiantado. A conta boa era dada por vencida. */
+            if let Some(hora) = resposta.headers().get("date").and_then(|d| d.to_str().ok()).and_then(hora_http) {
+                xau_core::oauth::signer::set_server_time(hora);
+            }
+            Some(endereco)
         });
     }
     while let Some(fim) = testes.join_next().await {
         if let Ok(Some(endereco)) = fim { return Some(endereco); }
     }
     None
+}
+
+/// `Fri, 01 Jan 2027 20:06:19 GMT` em segundos desde 1970.
+fn hora_http(texto: &str) -> Option<u64> {
+    let p: Vec<&str> = texto.split_ascii_whitespace().collect();
+    let [_, dia, mes, ano, hora, "GMT"] = p[..] else { return None };
+    let (dia, ano): (u64, u64) = (dia.parse().ok()?, ano.parse().ok()?);
+    let mes = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"].iter().position(|m| *m == mes)? as u64 + 1;
+    let h: Vec<u64> = hora.split(':').map(|n| n.parse().ok()).collect::<Option<_>>()?;
+    let [h, m, s] = h[..] else { return None };
+    if !(1970..=9999).contains(&ano) || !(1..=31).contains(&dia) || h > 23 || m > 59 || s > 60 { return None; }
+    // Dias desde 1970 no calendário de hoje, com o ano começando em março.
+    let (a, mm) = if mes <= 2 { (ano - 1, mes + 9) } else { (ano, mes - 3) };
+    let dias = a * 365 + a / 4 - a / 100 + a / 400 + (mm * 153 + 2) / 5 + dia - 1 - 719_468;
+    Some(dias * 86_400 + h * 3600 + m * 60 + s)
 }
 
 /// Os endereços de `login.live.com` vistos por um resolvedor público (o DNS de uma VPN
@@ -408,6 +430,39 @@ pub async fn token_de_eventos(comum: &str) -> Result<Option<String>> {
     Ok(e_de_eventos(&token, comum).then_some(token))
 }
 
+/// A marca que o processo do login põe na janela dele, para a Vitrine achá-la de novo.
+const MARCA: windows::core::PCWSTR = windows::core::w!("MatrixLoginXbox");
+
+/// Põe a janela do login por cima de tudo e marca para `mostrar_login` achar. O Matrix ocupa
+/// a tela inteira: sem isso ela nascia atrás dele, e a pessoa não via nada acontecer.
+pub fn erguer_login(h: windows::Win32::Foundation::HWND) {
+    use windows::Win32::{Foundation::HANDLE, UI::WindowsAndMessaging::*};
+    unsafe {
+        let _ = SetPropW(h, MARCA, HANDLE(1 as _));
+        if IsIconic(h).as_bool() { let _ = ShowWindowAsync(h, SW_RESTORE); }
+        let _ = SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS | SWP_SHOWWINDOW);
+        let _ = SetForegroundWindow(h);
+    }
+}
+
+/// A primeira janela visível que serve.
+pub fn achar_janela(mut serve: impl FnMut(windows::Win32::Foundation::HWND) -> bool) -> Option<windows::Win32::Foundation::HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    let mut h = unsafe { GetTopWindow(None) }.ok();
+    while let Some(atual) = h {
+        if unsafe { IsWindowVisible(atual) }.as_bool() && serve(atual) { return Some(atual); }
+        h = unsafe { GetWindow(atual, GW_HWNDNEXT) }.ok();
+    }
+    None
+}
+
+/// Há um login esperando a pessoa? Traz a janela dele para a frente.
+pub fn mostrar_login() -> bool {
+    let achada = achar_janela(|h| !unsafe { windows::Win32::UI::WindowsAndMessaging::GetPropW(h, MARCA) }.is_invalid());
+    if let Some(h) = achada { erguer_login(h); }
+    achada.is_some()
+}
+
 /// Abre a janela do login (`vitrine.exe --login-xbox`) e espera ela fechar. Devolve o token
 /// quando a pessoa entrou.
 pub async fn entrar_pela_janela() -> Result<Option<String>> {
@@ -430,6 +485,45 @@ pub async fn entrar_pela_janela_com(nova: bool) -> Result<Option<String>> {
 
 #[cfg(test)]
 mod tests {
+    /// O relógio do PC vale, a não ser que esteja claramente errado.
+    #[test]
+    fn o_relogio_errado_cede_a_hora_do_servidor() {
+        use xau_core::oauth::signer::pick_time;
+        let agora = 1_798_834_000;
+        assert_eq!(pick_time(agora + 3 * 3600, Some(agora)), agora, "3 h adiantado");
+        assert_eq!(pick_time(agora - 3 * 3600, Some(agora)), agora, "3 h atrasado");
+        assert_eq!(pick_time(agora + 5, Some(agora)), agora + 5, "diferença normal");
+        assert_eq!(pick_time(agora, None), agora, "servidor ainda não visto");
+    }
+
+    /// O Xbox recusa (403) o pedido assinado 3 h adiantado, e aceita o mesmo pedido com a hora
+    /// que `http` traz do servidor. Sem conta nenhuma: só o token de um dispositivo anônimo.
+    #[test]
+    #[ignore = "fala com o Xbox; não usa conta"]
+    fn o_xbox_recusa_a_hora_errada_e_aceita_a_do_servidor() {
+        use xau_core::oauth::{signer::set_server_time, XboxSignedClient};
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let agora = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+            set_server_time(agora + 3 * 3600);
+            let errada = XboxSignedClient::new().unwrap().request_device_token("Win32", "10.0.22621").await.map(|_| ()).map_err(|e| e.to_string());
+            super::http().await.unwrap();
+            let certa = XboxSignedClient::new().unwrap().request_device_token("Win32", "10.0.22621").await.map(|_| ()).map_err(|e| e.to_string());
+            println!("HORA errada: {errada:?}\nHORA do servidor: {certa:?}");
+            assert!(errada.unwrap_err().contains("403"));
+            certa.unwrap();
+        });
+    }
+
+    #[test]
+    fn a_hora_do_servidor_e_lida() {
+        assert_eq!(super::hora_http("Fri, 01 Jan 2027 20:06:19 GMT"), Some(1_798_833_979));
+        assert_eq!(super::hora_http("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        assert_eq!(super::hora_http("Thu, 29 Feb 2024 12:00:00 GMT"), Some(1_709_208_000));
+        for ruim in ["", "lixo", "Fri, 01 Xyz 2027 20:06:19 GMT", "Fri, 01 Jan 2027 20:06 GMT", "Fri, 01 Jan 2027 99:06:19 GMT", "Fri, 01 Jan 0000 20:06:19 GMT"] {
+            assert_eq!(super::hora_http(ruim), None, "{ruim}");
+        }
+    }
+
     /// Para cada jogo instalado na Steam: há par no histórico do Xbox, e as
     /// conquistas casam pelo nome? SÓ LÊ: não regrava a conta, não desbloqueia nada.
     #[test]

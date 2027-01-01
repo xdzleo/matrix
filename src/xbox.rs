@@ -198,6 +198,9 @@ pub enum Command {
     WatchAchievements(u64),
     /// Entra: a conta guardada, senão o login pelo código, senão o app Xbox aberto.
     Connect,
+    /// Entra só com o que está guardado, sem abrir janela: ao ligar o PC e nas novas
+    /// tentativas, quando ninguém pediu para entrar.
+    ConnectGuardada,
     /// Esquece a conta guardada.
     SignOut,
     /// Entra com mais uma conta Xbox na janela da Microsoft; a atual fica guardada.
@@ -434,7 +437,7 @@ impl Service {
                             _ = async { match reconectar_em { Some(quando) => tokio::time::sleep_until(quando).await, None => std::future::pending().await } } => {
                                 reconectar_em = None;
                                 if session.is_some() { continue; }
-                                Command::Connect
+                                Command::ConnectGuardada
                             }
                             _ = tokio::time::sleep_until(g_em) => {
                                 let ocupado = |t: &Option<tokio::task::JoinHandle<()>>| t.as_ref().is_some_and(|t| !t.is_finished());
@@ -610,14 +613,15 @@ impl Service {
                                     if session.is_some() { repetir_em = proxima_tentativa(&pendentes); }
                                 }
                             }
-                            Command::Connect => {
+                            Command::Connect | Command::ConnectGuardada => {
+                                let a_pessoa = matches!(command, Command::Connect);
                                 // O vigia segue até a conta entrar: a entrada pode falhar.
                                 worker.publish(|s| {
                                     s.connecting = true;
                                     s.session_status.checking = true;
                                     s.status = "entrando na conta do Xbox".into();
                                 });
-                                match connect(&worker).await {
+                                match connect(&worker, a_pessoa).await {
                                     Ok(new) => {
                                         // Antes de carregar a conta: com muitas capas, isso leva minutos.
                                         presence.conta(Some(Heartbeat::da(&new)));
@@ -634,15 +638,19 @@ impl Service {
                                         repetir_em = (!pendentes.is_empty()).then(tokio::time::Instant::now);
                                     }
                                     Err(error) => {
-                                        if crate::xbox_windows::falha_de_rede(&error.to_string()) {
+                                        let rede = crate::xbox_windows::falha_de_rede(&error.to_string());
+                                        // A recusa também é tentada de novo: a conta guardada já foi
+                                        // recusada estando boa (o relógio do PC errado).
+                                        if rede || !a_pessoa {
                                             let espera = [120u64, 240, 480, 900][reconexoes.min(3) as usize];
                                             reconexoes += 1;
                                             reconectar_em = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(espera));
-                                            diario(&format!("a conta do Xbox não entrou (rede); tento de novo em {} min", espera / 60));
+                                            diario(&format!("a conta do Xbox não entrou ({}); tento de novo em {} min", if rede { "rede".into() } else { short(&error) }, espera / 60));
                                         }
                                         worker.publish(|s| {
                                             s.connecting = false;
                                             s.session_status.checking = false;
+                                            if !rede && !a_pessoa { s.session_status.health = crate::xbox_session::Health::Rejected; }
                                             s.status = short(&error);
                                         })
                                     }
@@ -1101,7 +1109,11 @@ impl crate::presence::Conta for Heartbeat {
 /// coisa parecida com um token; validar contra o Xbox é o que separa o bom dos
 /// restos. Doze é o teto do que vale tentar — passar disso é gastar segundos
 /// para achar um token que já teria aparecido.
-async fn connect(shared: &Arc<Shared>) -> Result<Session, xau_core::Error> {
+///
+/// `a_pessoa`: ela pediu para entrar, e a janela do login pode abrir. Sozinho (ao ligar o PC),
+/// nunca: a janela nascia atrás do Matrix, e a conta inteira ficava parada esperando por ela,
+/// com "Adicionar conta Xbox" sem responder.
+async fn connect(shared: &Arc<Shared>, a_pessoa: bool) -> Result<Session, xau_core::Error> {
     /* A CONTA DE PC WINDOWS PRIMEIRO: é a única com que o Xbox aceita a presença (o login por
      * código leva 403 nela). Guardada, entra sem tela nenhuma; senão, a janela do login da
      * Microsoft abre uma vez (ver `xbox_windows.rs`). */
@@ -1112,7 +1124,15 @@ async fn connect(shared: &Arc<Shared>) -> Result<Session, xau_core::Error> {
          * aqui pedia a senha de quem já estava conectado (e a janela também precisa da
          * rede); quem chamou tenta de novo sozinho. */
         Err(error) if crate::xbox_windows::falha_de_rede(&error.to_string()) => return Err(error),
+        Err(error) if !a_pessoa => return Err(error),
         Err(error) => shared.publish(move |s| s.status = format!("a conta do Xbox não renovou ({}), entre de novo", short(&error))),
+    }
+    if !a_pessoa {
+        // Sem conta de PC Windows, a por código de antes ainda entra calada.
+        return match crate::xbox_conta::renovar().await? {
+            Some(xauth) => sessao_de(shared, xauth).await,
+            None => Err(xau_core::Error::other("entre na conta do Xbox")),
+        };
     }
     shared.publish(|s| s.status = "entre na conta na janela da Microsoft".into());
     match crate::xbox_windows::entrar_pela_janela().await {

@@ -39,9 +39,14 @@ pub fn run() -> ! {
      * removido ele não abre ("Package dependency criteria could not be resolved"), mesmo com o
      * registro do Windows dizendo que está instalado. */
     if let Some(chrome) = cdp::navegador() {
-        match rt.block_on(cdp::login(&chrome, &page)) {
-            Ok(codigo) => sair(codigo, ""),
-            Err(e) => eprintln!("o login pelo Chrome falhou ({e}); tentando o WebView2"),
+        // Dez minutos para entrar: uma janela esquecida não segura a conta para sempre.
+        match rt.block_on(async { tokio::time::timeout(std::time::Duration::from_secs(600), cdp::login(&chrome, &page)).await }) {
+            Ok(Ok(codigo)) => sair(codigo, ""),
+            Err(_) => {
+                rt.block_on(cdp::fechar_anterior(&cdp::perfil()));
+                sair(1, "")
+            }
+            Ok(Err(e)) => eprintln!("o login pelo Chrome falhou ({e}); tentando o WebView2"),
         }
     }
 
@@ -112,6 +117,10 @@ pub fn run() -> ! {
         Ok(w) => w,
         Err(e) => sair(2, &format!("não consegui abrir o WebView2: {e}")),
     };
+    {
+        use tao::platform::windows::WindowExtWindows;
+        xbox_windows::erguer_login(windows::Win32::Foundation::HWND(window.hwnd() as *mut _));
+    }
 
     event_loop.run(move |event, _, control| {
         *control = ControlFlow::Wait;
@@ -157,12 +166,51 @@ pub mod cdp {
             .find(|p| p.is_file())
     }
 
+    pub fn perfil() -> std::path::PathBuf {
+        std::env::var_os("LOCALAPPDATA")
+            .map(|p| std::path::PathBuf::from(p).join("Vitrine").join(if super::nova_conta() { super::perfil_novo("login-chrome") } else { "login-chrome".to_string() }))
+            .unwrap_or_else(std::env::temp_dir)
+    }
+
+    /// Fecha o navegador que ficou aberto neste perfil. Com o Matrix fechado no meio de um
+    /// login ele sobrevive (o Chrome se reabre sem administrador, fora da nossa guarda), e o
+    /// login seguinte só abria uma aba nele, sem responder a ninguém.
+    pub async fn fechar_anterior(perfil: &std::path::Path) {
+        let Ok(texto) = std::fs::read_to_string(perfil.join("DevToolsActivePort")) else { return };
+        let mut linhas = texto.lines();
+        let (Some(p), Some(caminho)) = (linhas.next(), linhas.next()) else { return };
+        let url = format!("ws://127.0.0.1:{}{}", p.trim(), caminho.trim());
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            let Ok((mut ws, _)) = tokio_tungstenite::connect_async(&url).await else { return };
+            let _ = ws.send(Message::Text(json!({ "id": 1, "method": "Browser.close" }).to_string())).await;
+            while let Some(Ok(_)) = ws.next().await {}
+            // O `lockfile` some quando o perfil está livre.
+            while perfil.join("lockfile").exists() { tokio::time::sleep(Duration::from_millis(50)).await; }
+        }).await;
+    }
+
+    /// A janela do navegador `pid`, assim que ela aparecer, por cima do Matrix.
+    fn erguer(pid: u32) {
+        std::thread::spawn(move || {
+            use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowThreadProcessId};
+            for _ in 0..100 {
+                let achada = xbox_windows::achar_janela(|h| unsafe {
+                    let (mut dono, mut classe) = (0u32, [0u16; 32]);
+                    GetWindowThreadProcessId(h, Some(&mut dono));
+                    let n = GetClassNameW(h, &mut classe) as usize;
+                    dono == pid && String::from_utf16_lossy(&classe[..n]) == "Chrome_WidgetWin_1"
+                });
+                if let Some(h) = achada { return xbox_windows::erguer_login(h); }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+    }
+
     /// 0 entrou, 1 a pessoa fechou a janela.
     pub async fn login(exe: &std::path::Path, page: &LoginPage) -> Result<i32, String> {
-        let perfil = std::env::var_os("LOCALAPPDATA")
-            .map(|p| std::path::PathBuf::from(p).join("Vitrine").join(if super::nova_conta() { super::perfil_novo("login-chrome") } else { "login-chrome".to_string() }))
-            .unwrap_or_else(std::env::temp_dir);
+        let perfil = perfil();
         let _ = std::fs::create_dir_all(&perfil);
+        fechar_anterior(&perfil).await;
         let porta = perfil.join("DevToolsActivePort");
         let _ = std::fs::remove_file(&porta);
         let mut child = tokio::process::Command::new(exe)
@@ -215,6 +263,7 @@ pub mod cdp {
             }};
         }
 
+        let pedido_processo = enviar!("SystemInfo.getProcessInfo", json!({}));
         let pedido_alvos = enviar!("Target.getTargets", json!({}));
         let mut pedido_anexo = 0u64;
         let mut ultima_url = String::new();
@@ -227,7 +276,11 @@ pub mod cdp {
             let Ok(Message::Text(texto)) = msg else { continue };
             let Ok(v) = serde_json::from_str::<Value>(&texto) else { continue };
             if let Some(id) = v["id"].as_u64() {
-                if id == pedido_alvos {
+                if id == pedido_processo {
+                    let pid = v["result"]["processInfo"].as_array()
+                        .and_then(|a| a.iter().find(|p| p["type"] == "browser")).and_then(|p| p["id"].as_u64());
+                    if let Some(pid) = pid { erguer(pid as u32); }
+                } else if id == pedido_alvos {
                     let alvo = v["result"]["targetInfos"]
                         .as_array()
                         .and_then(|a| a.iter().find(|t| t["type"] == "page"))

@@ -4453,7 +4453,7 @@ unsafe fn run() -> windows::core::Result<()> {
     // Com a conta guardada, entra sozinho ao abrir, como um console já logado.
     // A bancada do botão abre dezenas de vezes seguidas: não é hora de mexer na conta.
     if bench_entrada == 0 && (xbox_windows::tem_conta() || xbox_conta::tem_conta()) && !std::env::args().any(|a| a == "--background-test") {
-        service.send(xbox::Command::Connect);
+        service.send(xbox::Command::ConnectGuardada);
     }
     let mut xbox_version = 0u64;
     // As artes do painel do perfil já pedidas à thread do Xbox (as que a tela mostra).
@@ -11022,7 +11022,10 @@ unsafe fn run() -> windows::core::Result<()> {
             }
         }
 
-        if (std::mem::take(&mut ui.wants_connect) || pending.connect) && !ui.connecting {
+        let quer_entrar = std::mem::take(&mut ui.wants_connect) || pending.connect;
+        // Já há um login aberto: o botão de novo traz a janela dele para a frente.
+        if quer_entrar && ui.connecting { xbox_windows::mostrar_login(); }
+        if quer_entrar && !ui.connecting {
             ui.connecting = true;
             service.send(if ui.xbox_xuid.is_empty() || ui.xbox_session.needs_login() { xbox::Command::Connect } else { xbox::Command::Refresh });
         }
@@ -11324,6 +11327,8 @@ unsafe fn run() -> windows::core::Result<()> {
                             ui.xbox_session.checking = true;
                             ui.connecting = true;
                             service.send(xbox::Command::AddAccount);
+                        } else {
+                            xbox_windows::mostrar_login();
                         }
                     }
                     (layout::SettingsSection::Xbox, i) if i == settings_screen::XBOX_SAVES_TODOS => {
@@ -11367,6 +11372,8 @@ unsafe fn run() -> windows::core::Result<()> {
                             ui.xbox_session.checking = true;
                             if reconnect { ui.connecting = true; }
                             service.send(if reconnect { xbox::Command::Connect } else { xbox::Command::CheckSession });
+                        } else {
+                            xbox_windows::mostrar_login();
                         }
                     }
                     (layout::SettingsSection::Nuvem, i) if i < settings_screen::NUVEM_AUTOMATICO => {
