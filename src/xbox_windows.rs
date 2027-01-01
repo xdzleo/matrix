@@ -496,18 +496,21 @@ mod tests {
         assert_eq!(pick_time(agora, None), agora, "servidor ainda não visto");
     }
 
-    /// O Xbox recusa (403) o pedido assinado 3 h adiantado, e aceita o mesmo pedido com a hora
-    /// que `http` traz do servidor. Sem conta nenhuma: só o token de um dispositivo anônimo.
+    /// O Xbox recusa (403) a conta boa quando o pedido vai assinado 3 h adiantado, e a aceita
+    /// com a hora do servidor. SÓ LÊ: não regrava a conta.
     #[test]
-    #[ignore = "fala com o Xbox; não usa conta"]
+    #[ignore = "usa a conta de PC Windows guardada; so le"]
     fn o_xbox_recusa_a_hora_errada_e_aceita_a_do_servidor() {
-        use xau_core::oauth::{signer::set_server_time, XboxSignedClient};
+        use xau_core::oauth::signer::set_server_time;
         tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let agora = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-            set_server_time(agora + 3 * 3600);
-            let errada = XboxSignedClient::new().unwrap().request_device_token("Win32", "10.0.22621").await.map(|_| ()).map_err(|e| e.to_string());
+            let mut conta = super::ler().unwrap().expect("sem conta");
+            // O servidor já escolhido: a hora não é lida de novo no meio do teste.
             super::http().await.unwrap();
-            let certa = XboxSignedClient::new().unwrap().request_device_token("Win32", "10.0.22621").await.map(|_| ()).map_err(|e| e.to_string());
+            let agora = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+            set_server_time(agora() + 3 * 3600);
+            let errada = super::issue_uma_vez(&conta.device, &mut conta.user, None).await.map(|_| ()).map_err(|e| e.to_string());
+            set_server_time(agora());
+            let certa = super::issue_uma_vez(&conta.device, &mut conta.user, None).await.map(|_| ()).map_err(|e| e.to_string());
             println!("HORA errada: {errada:?}\nHORA do servidor: {certa:?}");
             assert!(errada.unwrap_err().contains("403"));
             certa.unwrap();
