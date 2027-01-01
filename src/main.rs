@@ -59,6 +59,7 @@ mod programas;
 mod programas_painel;
 mod teclas;
 mod troca_vidro;
+mod letra;
 mod copiados;
 mod copiados_vidro;
 mod campo_texto;
@@ -718,6 +719,7 @@ fn prefs_de(ui: &layout::UiState) -> settings::Settings {
         area_de_trabalho: ui.area_de_trabalho,
         recorte: ui.recorte,
         alt_tab: ui.alt_tab,
+        letra_musica: ui.letra_musica,
         copiados: ui.copiados,
         executar: ui.executar,
         win_setas: ui.win_setas,
@@ -771,6 +773,7 @@ fn prefs_na_ui(ui: &mut layout::UiState, p: &settings::Settings) {
     ui.area_de_trabalho = p.area_de_trabalho;
     ui.recorte = p.recorte;
     ui.alt_tab = p.alt_tab;
+    ui.letra_musica = p.letra_musica;
     ui.copiados = p.copiados;
     ui.executar = p.executar;
     ui.win_setas = p.win_setas;
@@ -9190,7 +9193,7 @@ unsafe fn run() -> windows::core::Result<()> {
         if ps5_guia::no_controle(&ui) {
             if guia_lido_em.is_none_or(|t|t.elapsed()>=std::time::Duration::from_secs(1)) {
                 guia_lido_em=Some(Instant::now());
-                guia_srv.get_or_insert_with(guia_pc::Servico::iniciar).ler();
+                guia_srv.get_or_insert_with(guia_pc::Servico::iniciar).ler(ui.letra_musica);
             }
         } else {guia_lido_em=None;}
         if let Some(novo)=guia_srv.as_ref().and_then(guia_pc::Servico::chegou) {
@@ -9575,6 +9578,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     use console_model::DoGuia;
                     match pedido {
                         DoGuia::Gravar=>save_prefs(&ui),
+                        DoGuia::Letra=>{ui.letra_musica=!ui.letra_musica;save_prefs(&ui);guia_lido_em=None;}
                         // A imagem abre no visualizador do Windows, como um app da lista.
                         DoGuia::Foto=>if let Some(f)=ui.ps5.pc.foto.clone(){
                             resume_auto=false;resume_de_novo=None;DASHBOARD_REQUESTED.with(|v|v.set(false));FOCUS_RETURN.with(|v|v.set(None));

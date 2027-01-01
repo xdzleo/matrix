@@ -86,6 +86,9 @@ pub fn quais(telas: &[RECT]) -> Vec<Papel> {
     v
 }
 
+/// Não é do Windows: a imagem inteira, e nunca maior do que ela é (ver `area_espiar`).
+pub const CABER: DESKTOP_WALLPAPER_POSITION = DESKTOP_WALLPAPER_POSITION(100);
+
 /// O pedaço da imagem que aparece, e onde ele fica na tela.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Corte {
@@ -108,8 +111,9 @@ pub fn cortar(posicao: i32, (iw, ih): (u32, u32), tela: (i32, i32, i32, i32), tu
     };
     match DESKTOP_WALLPAPER_POSITION(posicao) {
         DWPOS_STRETCH => cheio,
-        DWPOS_FIT => {
-            let k = (w as f64 / iw as f64).min(h as f64 / ih as f64);
+        DWPOS_FIT | CABER => {
+            let maior = if posicao == CABER.0 { 1. } else { f64::MAX };
+            let k = (w as f64 / iw as f64).min(h as f64 / ih as f64).min(maior);
             let (nw, nh) = (((iw as f64 * k).round() as u32).clamp(1, w), ((ih as f64 * k).round() as u32).clamp(1, h));
             Corte { para: (((w - nw) / 2) as i32, ((h - nh) / 2) as i32, nw, nh), ..cheio }
         }

@@ -206,6 +206,8 @@ pub struct Grade {
     pub origem: (f32, f32),
     pub icone: f32,
     pub k: f32,
+    /// As casas embaixo de uma caixa (`area_caixas`): ícone nenhum fica nelas.
+    pub tapadas: HashSet<(u16, u16)>,
 }
 
 impl Grade {
@@ -217,10 +219,13 @@ impl Grade {
         let ch = (lado + 52. * k * aperto.max(0.7)).round();
         let folga = (6. * k).round();
         let (w, h) = ((util.2 - folga * 2.).max(cw), (util.3 - folga * 2.).max(ch));
-        Grade { id, principal, colunas: (w / cw) as u16, linhas: (h / ch) as u16, celula: (cw, ch), origem: (util.0 + folga, util.1 + folga), icone: lado, k }
+        Grade { id, principal, colunas: (w / cw) as u16, linhas: (h / ch) as u16, celula: (cw, ch), origem: (util.0 + folga, util.1 + folga), icone: lado, k, tapadas: HashSet::new() }
     }
     pub fn cabem(&self) -> usize {
-        self.colunas as usize * self.linhas as usize
+        (self.colunas as usize * self.linhas as usize).saturating_sub(self.tapadas.len())
+    }
+    fn livre(&self, c: u16, l: u16) -> bool {
+        !self.tapadas.contains(&(c, l))
     }
     /// O canto da casa, em pixels da janela.
     pub fn canto(&self, c: u16, l: u16) -> (f32, f32) {
@@ -274,13 +279,17 @@ impl Guardado {
             self.0.insert(para.into(), c);
         }
     }
+    /// A tela agora tem outro nome (foi para outra porta).
+    pub fn trocar_tela(&mut self, de: &str, para: &str) {
+        self.0.values_mut().filter(|v| v.0 == de).for_each(|v| v.0 = para.into());
+    }
 }
 
 /// As casas livres, na ordem: a tela principal primeiro, de cima para baixo e depois para a direita.
 fn livres<'a>(grades: &'a [Grade], ocupadas: &'a HashSet<Casa>) -> impl Iterator<Item = Casa> + 'a {
     let mut telas: Vec<usize> = (0..grades.len()).collect();
     telas.sort_by_key(|t| !grades[*t].principal);
-    telas.into_iter().flat_map(move |tela| (0..grades[tela].colunas).flat_map(move |c| (0..grades[tela].linhas).map(move |l| Casa { tela, c, l }))).filter(|c| !ocupadas.contains(c))
+    telas.into_iter().flat_map(move |tela| (0..grades[tela].colunas).flat_map(move |c| (0..grades[tela].linhas).map(move |l| Casa { tela, c, l }))).filter(|c| !ocupadas.contains(c) && grades[c.tela].livre(c.c, c.l))
 }
 
 /// A casa livre mais perto desta, na mesma tela se houver.
@@ -302,7 +311,7 @@ pub fn arranjar(chaves: &[&str], grades: &[Grade], g: &mut Guardado, perto: Opti
     for chave in chaves {
         let casa = g.0.get(*chave).and_then(|(id, c, l)| {
             let tela = grades.iter().position(|x| x.id == *id)?;
-            (*c < grades[tela].colunas && *l < grades[tela].linhas).then_some(Casa { tela, c: *c, l: *l })
+            (*c < grades[tela].colunas && *l < grades[tela].linhas && grades[tela].livre(*c, *l)).then_some(Casa { tela, c: *c, l: *l })
         });
         match casa.filter(|c| ocupadas.insert(*c)) {
             Some(c) => drop(onde.insert(chave.to_string(), c)),
@@ -339,7 +348,7 @@ pub fn mover(onde: &mut HashMap<String, Casa>, grades: &[Grade], g: &mut Guardad
     let vao: HashSet<&str> = para.iter().map(|p| p.0.as_str()).collect();
     let mut ocupadas: HashSet<Casa> = onde.iter().filter(|(k, _)| !vao.contains(k.as_str())).map(|(_, c)| *c).collect();
     for (chave, casa) in para {
-        let c = if ocupadas.contains(casa) { mais_perto(grades, &ocupadas, *casa).unwrap_or(*casa) } else { *casa };
+        let c = if ocupadas.contains(casa) || !grades[casa.tela].livre(casa.c, casa.l) { mais_perto(grades, &ocupadas, *casa).unwrap_or(*casa) } else { *casa };
         ocupadas.insert(c);
         onde.insert(chave.clone(), c);
         g.por(chave, grades, c);
@@ -353,10 +362,9 @@ pub enum Arrumar {
     Data,
 }
 
-/// Põe os de cada tela em fila, nesta ordem. Ninguém muda de tela.
-pub fn arrumar(coisas: &[Coisa], onde: &mut HashMap<String, Casa>, grades: &[Grade], g: &mut Guardado, por: Arrumar) {
-    let mut v: Vec<&Coisa> = coisas.iter().collect();
-    // A lista já vem pelo nome, com os do Windows e as pastas antes.
+/// Os lugares do Windows e as pastas antes, como no Explorer.
+pub fn em_ordem(v: &mut [&Coisa], por: Arrumar) {
+    // A lista já vem pelo nome.
     v.sort_by(|a, b| {
         let antes = |c: &Coisa| (c.especial.is_none(), !c.pasta);
         antes(a).cmp(&antes(b)).then_with(|| match por {
@@ -365,11 +373,17 @@ pub fn arrumar(coisas: &[Coisa], onde: &mut HashMap<String, Casa>, grades: &[Gra
             Arrumar::Data => b.data.cmp(&a.data),
         })
     });
+}
+
+/// Põe os de cada tela em fila, nesta ordem. Ninguém muda de tela.
+pub fn arrumar(coisas: &[Coisa], onde: &mut HashMap<String, Casa>, grades: &[Grade], g: &mut Guardado, por: Arrumar) {
+    let mut v: Vec<&Coisa> = coisas.iter().collect();
+    em_ordem(&mut v, por);
     for tela in 0..grades.len() {
         let linhas = grades[tela].linhas.max(1) as usize;
         let daqui: Vec<&&Coisa> = v.iter().filter(|c| onde.get(&c.chave).is_some_and(|o| o.tela == tela)).collect();
-        for (i, c) in daqui.into_iter().enumerate().take(grades[tela].cabem()) {
-            let casa = Casa { tela, c: (i / linhas) as u16, l: (i % linhas) as u16 };
+        let casas = (0..grades[tela].colunas as usize * linhas).map(|i| Casa { tela, c: (i / linhas) as u16, l: (i % linhas) as u16 }).filter(|c| grades[tela].livre(c.c, c.l));
+        for (casa, c) in casas.zip(daqui) {
             g.por(&c.chave, grades, casa);
             onde.insert(c.chave.clone(), casa);
         }
@@ -434,7 +448,7 @@ mod testes {
     use super::*;
 
     fn grade(id: &str, principal: bool, colunas: u16, linhas: u16) -> Grade {
-        Grade { id: id.into(), principal, colunas, linhas, celula: (80., 100.), origem: (0., 0.), icone: 48., k: 1. }
+        Grade { id: id.into(), principal, colunas, linhas, celula: (80., 100.), origem: (0., 0.), icone: 48., k: 1., tapadas: HashSet::new() }
     }
     fn casa(tela: usize, c: u16, l: u16) -> Casa {
         Casa { tela, c, l }
@@ -499,6 +513,27 @@ mod testes {
         let (a, b) = (o["2"], o["3"]);
         mover(&mut o, &telas, &mut g, &[("2".into(), b), ("3".into(), a)]);
         assert!(o["2"] == b && o["3"] == a);
+    }
+
+    #[test]
+    fn embaixo_de_uma_caixa_ninguem_fica() {
+        let mut telas = [grade("a", true, 4, 3)];
+        let mut g = Guardado::default();
+        g.0.insert("x".into(), ("a".into(), 1, 1));
+        let antes = g.clone();
+        telas[0].tapadas = [(0, 0), (1, 0), (0, 1), (1, 1)].into();
+        assert_eq!(telas[0].cabem(), 8);
+        // Só emprestada: sem a caixa, ele volta.
+        let (mut o, mudou) = arranjar(&["x"], &telas, &mut g, None);
+        assert!(!mudou && g == antes && o["x"] == casa(0, 0, 2));
+        mover(&mut o, &telas, &mut g, &[("x".into(), casa(0, 0, 0))]);
+        assert!(telas[0].livre(o["x"].c, o["x"].l));
+        let nomes: Vec<String> = (0..8).map(|n| n.to_string()).collect();
+        let v: Vec<&str> = nomes.iter().map(String::as_str).collect();
+        let (o, _) = arranjar(&v, &telas, &mut Guardado::default(), None);
+        assert!(o.values().all(|c| telas[0].livre(c.c, c.l)) && o.values().collect::<HashSet<_>>().len() == 8);
+        g.trocar_tela("a", "b");
+        assert_eq!(g.0["x"].0, "b");
     }
 
     #[test]

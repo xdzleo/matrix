@@ -32,6 +32,8 @@ pub struct Musica {
     pub tocando: bool,
     /// A chave da capa do disco no cache de ícones, ou vazia.
     pub arte: String,
+    /// O verso de agora, com a letra ligada.
+    pub verso: String,
 }
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Foto {
@@ -52,7 +54,8 @@ pub struct Retrato {
     pub recado: String,
 }
 
-enum Pedido { Ler, Fazer(DoGuia, String) }
+/// `Ler(true)`: com a letra da música.
+enum Pedido { Ler(bool), Fazer(DoGuia, String) }
 
 pub struct Servico { tx: Sender<Pedido>, rx: Receiver<Retrato> }
 
@@ -63,22 +66,25 @@ impl Servico {
         let _ = std::thread::Builder::new().name("vitrine-guia-pc".into()).spawn(move || {
             unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
             let mut arte = (String::new(), String::new());
+            let (mut letra, mut com_letra) = (crate::letra::Letra::default(), false);
             while let Ok(primeiro) = pedidos.recv() {
                 let mut recado = String::new();
                 // Os pedidos de leitura que se juntaram valem um só.
                 let resto: Vec<Pedido> = pedidos.try_iter().collect();
                 for pedido in std::iter::once(primeiro).chain(resto) {
-                    if let Pedido::Fazer(o_que, id) = pedido {
-                        if let Err(e) = fazer(o_que, &id) { recado = e; }
+                    match pedido {
+                        Pedido::Ler(sim) => com_letra = sim,
+                        Pedido::Fazer(o_que, id) => if let Err(e) = fazer(o_que, &id) { recado = e; },
                     }
                 }
-                if saida.send(Retrato { saidas: saidas(), mic: mic(), musica: musica(&mut arte), foto: ultima_foto(), controles: crate::input::controles().len(), recado }).is_err() { return; }
+                if !com_letra { letra.largar(); }
+                if saida.send(Retrato { saidas: saidas(), mic: mic(), musica: musica(&mut arte, com_letra.then_some(&mut letra)), foto: ultima_foto(), controles: crate::input::controles().len(), recado }).is_err() { return; }
                 crate::wake::notify();
             }
         });
         Servico { tx, rx }
     }
-    pub fn ler(&self) { let _ = self.tx.send(Pedido::Ler); }
+    pub fn ler(&self, letra: bool) { let _ = self.tx.send(Pedido::Ler(letra)); }
     /// `id`: a saída de som escolhida, quando o pedido é esse.
     pub fn fazer(&self, o_que: DoGuia, id: String) { let _ = self.tx.send(Pedido::Fazer(o_que, id)); }
     /// O retrato mais novo, se chegou algum. O recado de um que ficou para trás vai junto.
@@ -136,7 +142,7 @@ fn sessao() -> Option<Sessao> {
     Gerente::RequestAsync().and_then(|r| r.get()).ok()?.GetCurrentSession().ok()
 }
 /// `arte`: a última faixa vista e a chave da capa dela, para não ler a imagem a cada segundo.
-fn musica(arte: &mut (String, String)) -> Option<Musica> {
+fn musica(arte: &mut (String, String), letra: Option<&mut crate::letra::Letra>) -> Option<Musica> {
     let s = sessao()?;
     let p = s.TryGetMediaPropertiesAsync().and_then(|r| r.get()).ok()?;
     let titulo = p.Title().map(|t| t.to_string()).unwrap_or_default();
@@ -146,7 +152,24 @@ fn musica(arte: &mut (String, String)) -> Option<Musica> {
     let faixa = format!("{titulo}\n{artista}");
     // A capa costuma chegar depois do nome: sem ela, a próxima leitura tenta de novo.
     if arte.0 != faixa || arte.1.is_empty() { *arte = (faixa, capa_do_disco(&p).unwrap_or_default()); }
-    Some(Musica { titulo, artista, tocando, arte: arte.1.clone() })
+    let verso = letra.map(|l| {
+        let (agora, inteira) = relogio(&s, tocando).unwrap_or_default();
+        l.verso(&titulo, &artista, inteira, agora)
+    }).unwrap_or_default();
+    Some(Musica { titulo, artista, tocando, arte: arte.1.clone(), verso })
+}
+/// Em que ponto a música está e quanto ela dura, em milissegundos. O app só avisa de vez em quando: tocando, soma-se
+/// o tempo desde o último aviso.
+fn relogio(s: &Sessao, tocando: bool) -> windows::core::Result<(u32, u32)> {
+    let t = s.GetTimelineProperties()?;
+    let ms = |cem_ns: i64| (cem_ns / 10_000).clamp(0, u32::MAX as i64);
+    let inteira = ms(t.EndTime()?.Duration - t.StartTime()?.Duration);
+    let agora = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+    // O relógio do Windows conta de 1601.
+    let avisou = t.LastUpdatedTime()?.UniversalTime / 10_000 - 11_644_473_600_000;
+    let passou = if tocando && avisou > 0 { (agora - avisou).max(0) } else { 0 };
+    let onde = ms(t.Position()?.Duration - t.StartTime()?.Duration) + passou;
+    Ok((if inteira > 0 { onde.min(inteira) } else { onde }.min(u32::MAX as i64) as u32, inteira as u32))
 }
 fn capa_do_disco(p: &Faixa) -> Option<String> {
     let ler = || -> windows::core::Result<Vec<u8>> {

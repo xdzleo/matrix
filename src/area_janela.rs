@@ -148,6 +148,7 @@ pub(super) unsafe fn acertar_telas() {
         a.telas = novas;
         if mudou {
             (a.laco, a.arrasto) = (None, None);
+            a.largar_caixa();
             a.assentar();
             a.acertar_seta();
             a.repintar_tudo();
@@ -347,14 +348,15 @@ unsafe extern "system" fn aconteceu(_: HWINEVENTHOOK, evento: u32, h: HWND, obje
         return;
     }
     acertar_altura(true);
-    if com(|a| a.deve_lista || a.deve_papel || a.deve_telas) == Some(true) && !em_tela_cheia() {
+    espiar::outra_na_frente();
+    if com(|a| a.deve_lista || a.deve_papel || a.deve_telas || a.deve_caixas) == Some(true) && !em_tela_cheia() {
         pagar();
     }
 }
 
 /// O que ficou esperando a tela cheia acabar.
 unsafe fn pagar() {
-    let Some((lista, papel, telas)) = com(|a| (std::mem::take(&mut a.deve_lista), std::mem::take(&mut a.deve_papel), std::mem::take(&mut a.deve_telas))) else { return };
+    let Some((lista, papel, telas, caixas)) = com(|a| (std::mem::take(&mut a.deve_lista), std::mem::take(&mut a.deve_papel), std::mem::take(&mut a.deve_telas), std::mem::take(&mut a.deve_caixas))) else { return };
     if telas {
         acertar_telas();
     }
@@ -364,6 +366,9 @@ unsafe fn pagar() {
         }
         if papel {
             a.pedir_papel();
+        }
+        if caixas {
+            a.ler_caixas_sujas();
         }
     });
 }
@@ -414,6 +419,10 @@ unsafe extern "system" fn da_mestra(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
                         batizar();
                     }
                     Volta::Papel(t, v) => drop(com(|a| a.chegou_papel(t, v))),
+                    Volta::Caixa(c, v) => {
+                        com(|a| a.chegou_caixa(c, v));
+                        batizar();
+                    }
                     Volta::Fez(f) => feito(f),
                     Volta::Soltou(n, f) => {
                         soltar::acabou(n);
@@ -449,6 +458,7 @@ unsafe extern "system" fn da_mestra(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         DO_SHELL => esperar(RELOGIO_LIXEIRA, 400),
         ANIMADO => procurar_animados(),
+        DA_CAIXA => drop(com(|a| a.caixa_mudou(wp.0 == 1))),
         WM_DISPLAYCHANGE => esperar(RELOGIO_TELAS, 200),
         WM_SETTINGCHANGE => {
             match SYSTEM_PARAMETERS_INFO_ACTION(wp.0 as u32) {
@@ -472,6 +482,7 @@ unsafe extern "system" fn da_mestra(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
                 RELOGIO_LISTA | RELOGIO_LIXEIRA | RELOGIO_DE_NOVO => dever(|a| a.deve_lista = true),
                 RELOGIO_PAPEL => dever(|a| a.deve_papel = true),
                 RELOGIO_TELAS => dever(|a| a.deve_telas = true),
+                RELOGIO_CAIXAS => dever(|a| a.deve_caixas = true),
                 _ => {}
             }
         }
@@ -567,6 +578,9 @@ unsafe fn feito(f: Fim) {
         if let Some(p) = &mut a.perto {
             p.1 = Instant::now() + Duration::from_secs(3);
         }
+        if let Some(p) = &mut a.cx.perto {
+            p.1 = Instant::now() + Duration::from_secs(3);
+        }
         a.mandar(Trabalho::Lista);
         a.telas.first().map(|t| t.hwnd)
     });
@@ -577,6 +591,15 @@ unsafe fn feito(f: Fim) {
 
 fn da_pessoa(a: &Area) -> Option<PathBuf> {
     a.pastas.clone().unwrap_or_else(motor::pastas).into_iter().next()
+}
+
+/// A pasta que recebe o que se pede agora: a da caixa em que se está, ou a da área. Numa caixa de ícones soltos,
+/// o que chegar fica nela.
+fn destino(a: &mut Area, ate: Duration) -> Option<PathBuf> {
+    let caixa = a.caixa_do_pedido();
+    let pasta = caixa.and_then(|id| a.pasta_da(id));
+    a.cx.perto = caixa.filter(|_| pasta.is_none()).map(|id| (id, Instant::now() + ate));
+    pasta.or_else(|| da_pessoa(a))
 }
 
 unsafe fn copiar(h: HWND, mover: bool) {
@@ -600,7 +623,7 @@ unsafe fn colar(h: HWND, casa: Option<Casa>) {
         a.perto = Some((casa.unwrap_or_else(|| a.casa_do_foco()), Instant::now() + Duration::from_secs(3600)));
         let antes = std::mem::take(&mut a.recortados.0);
         a.repintar_estes(&antes);
-        da_pessoa(a)
+        destino(a, Duration::from_secs(3600))
     }).flatten() else { return };
     let quem = h.0 as usize;
     let p = acoes::Pedido { fazer: if mover { Fazer::Mover } else { Fazer::Copiar }, itens, para, nome: OsString::new() };
@@ -623,7 +646,7 @@ pub(super) fn nova_pasta(casa: Option<Casa>) {
     let para = com(|a| {
         a.perto = Some((casa.unwrap_or_else(|| a.casa_do_foco()), Instant::now() + Duration::from_secs(60)));
         a.batizar = Some(Instant::now());
-        da_pessoa(a)
+        destino(a, Duration::from_secs(60))
     });
     if let Some(para) = para.flatten() {
         pedir(acoes::Pedido { fazer: Fazer::Pasta, itens: Vec::new(), para, nome: "Nova pasta".into() });
@@ -647,7 +670,7 @@ unsafe fn batizar() {
 unsafe fn abrir_escolhidos(verbo: Option<&'static str>) {
     let Some((v, tela, h)) = com(|a| {
         let v: Vec<PathBuf> = a.escolhidas().iter().map(|c| c.caminho.clone()).collect();
-        let t = a.foco.as_ref().and_then(|f| a.onde.get(f)).map_or(0, |c| c.tela);
+        let t = a.foco.as_ref().and_then(|f| a.canto(f)).map_or(0, |c| c.0);
         let h = a.telas.get(t).map(|t| t.hwnd).unwrap_or_default();
         (v, MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST).0 as isize, h)
     }) else { return };
@@ -696,15 +719,46 @@ const M_ESVAZIAR: u32 = 16;
 const M_ONDE: u32 = 17;
 const M_TODOS: u32 = 18;
 const M_MAIS: u32 = 19;
+const M_ESPIAR: u32 = 20;
+const M_CAIXA_NOVA: u32 = 21;
+const M_CAIXA_PASTA: u32 = 22;
+const M_CAIXAS_VER: u32 = 23;
+const M_CAIXA_NOME: u32 = 24;
+const M_CAIXA_FECHAR: u32 = 25;
+const M_CAIXA_ABRIR: u32 = 26;
+const M_CAIXA_DESFAZER: u32 = 27;
+const M_JUNTAR: u32 = 28;
+const M_MOSTRAR: u32 = 29;
+const M_TIRAR: u32 = 30;
 
 /// O que o menu oferece agora: (comando, texto, vale). Texto vazio é a linha que separa.
 pub(super) fn opcoes(a: &Area, ha_para_colar: bool) -> Vec<(u32, &'static str, bool)> {
     let v = a.escolhidas();
+    if let Some(x) = a.cx.menu.and_then(|id| a.cx.guardadas.uma(id)).filter(|_| v.is_empty()) {
+        let mut m = vec![(M_CAIXA_NOME, "Mudar o nome da caixa", true), (M_CAIXA_FECHAR, if x.fechada { "Desenrolar a caixa" } else { "Enrolar a caixa" }, true)];
+        let de_pasta = matches!(x.dentro, caixas::Dentro::Pasta(_));
+        if de_pasta {
+            m.push((M_CAIXA_ABRIR, "Abrir esta pasta", true));
+        }
+        m.extend([(0, "", true), (M_PASTA, "Nova pasta\tCtrl+Shift+N", true), (M_COLAR, "Colar\tCtrl+V", ha_para_colar), (0, "", true)]);
+        if !de_pasta {
+            m.extend([(M_POR_NOME, "Arrumar por nome", true), (M_POR_TIPO, "Arrumar por tipo", true), (M_POR_DATA, "Arrumar por data", true)]);
+        }
+        m.extend([(M_TODOS, "Escolher tudo\tCtrl+A", true), (0, "", true), (M_CAIXAS_VER, "Esconder as caixas", true), (M_CAIXA_DESFAZER, "Desfazer a caixa", true)]);
+        return m;
+    }
     if v.is_empty() {
-        return vec![(M_PASTA, "Nova pasta\tCtrl+Shift+N", true), (M_COLAR, "Colar\tCtrl+V", ha_para_colar), (0, "", true), (M_POR_NOME, "Arrumar por nome", true), (M_POR_TIPO, "Arrumar por tipo", true), (M_POR_DATA, "Arrumar por data", true), (0, "", true), (M_TODOS, "Escolher tudo\tCtrl+A", true), (M_ATUALIZAR, "Atualizar\tF5", true), (0, "", true), (M_TELA, "Configurações de tela", true), (M_PAPEL, "Papel de parede", true), (M_MAIS, "Mais opções…", true)];
+        let mut m = a.menu_do_vazio(ha_para_colar);
+        let ver = (!a.cx.guardadas.v.is_empty()).then_some((M_CAIXAS_VER, if a.cx.guardadas.escondidas { "Mostrar as caixas" } else { "Esconder as caixas" }, true));
+        let i = m.iter().position(|o| o.0 == M_POR_NOME).unwrap_or(m.len());
+        m.splice(i..i, [(M_CAIXA_NOVA, "Nova caixa", true), (M_CAIXA_PASTA, "Nova caixa com uma pasta…", true)].into_iter().chain(ver).chain([(0, "", true)]));
+        return m;
     }
     let um = v.len() == 1;
     let mut m = vec![(M_ABRIR, "Abrir\tEnter", true)];
+    if um {
+        m.push((M_ESPIAR, "Espiar\tEspaço", true));
+    }
     if um && matches!(v[0].ext.as_str(), "exe" | "lnk" | "bat" | "cmd" | "msc") {
         m.push((M_ADMIN, "Abrir como administrador", true));
     }
@@ -718,11 +772,26 @@ pub(super) fn opcoes(a: &Area, ha_para_colar: bool) -> Vec<(u32, &'static str, b
         m.extend([(0, "", true), (M_RECORTAR, "Recortar\tCtrl+X", true), (M_COPIAR, "Copiar\tCtrl+C", true), (0, "", true), (M_NOME, "Mudar o nome\tF2", um), (M_LIXEIRA, "Mandar para a Lixeira\tDel", true)]);
     }
     m.push((0, "", true));
+    if !a.da_area_mesmo().is_empty() {
+        m.push((M_JUNTAR, "Juntar numa caixa nova", true));
+        if v.iter().any(|c| a.caixa_de(&c.chave).is_some_and(|id| a.pasta_da(id).is_none())) {
+            m.push((M_TIRAR, "Tirar da caixa", true));
+        }
+    }
+    if um && v[0].pasta {
+        m.push((M_MOSTRAR, "Mostrar numa caixa", true));
+    }
     if v.iter().any(|c| c.especial.is_none()) {
         m.push((M_MAIS, "Mais opções…", true));
     }
     m.extend([(M_PROPRIEDADES, "Propriedades\tAlt+Enter", v.len() <= 5)]);
     m
+}
+
+impl Area {
+    fn menu_do_vazio(&self, ha_para_colar: bool) -> Vec<(u32, &'static str, bool)> {
+        vec![(M_PASTA, "Nova pasta\tCtrl+Shift+N", true), (M_COLAR, "Colar\tCtrl+V", ha_para_colar), (0, "", true), (M_POR_NOME, "Arrumar por nome", true), (M_POR_TIPO, "Arrumar por tipo", true), (M_POR_DATA, "Arrumar por data", true), (0, "", true), (M_TODOS, "Escolher tudo\tCtrl+A", true), (M_ATUALIZAR, "Atualizar\tF5", true), (0, "", true), (M_TELA, "Configurações de tela", true), (M_PAPEL, "Papel de parede", true), (M_MAIS, "Mais opções…", true)]
+    }
 }
 
 /// O menu do Windows escuro, como o resto do Matrix.
@@ -742,7 +811,13 @@ unsafe fn menu_escuro() {
 
 unsafe fn menu(h: HWND, onde: POINT) {
     let ha = acoes::ha_na_area();
-    let Some(v) = com(|a| opcoes(a, ha)) else { return };
+    let mut p = onde;
+    let _ = ScreenToClient(h, &mut p);
+    espiar::fechar();
+    let Some(v) = com(|a| {
+        a.cx.menu = a.tela_de(h).and_then(|t| a.caixa_em(t, (p.x, p.y)));
+        opcoes(a, ha)
+    }) else { return };
     let itens = com(|a| a.arquivos_escolhidos()).unwrap_or_default();
     menu_escuro();
     let Ok(m) = CreatePopupMenu() else { return };
@@ -755,8 +830,7 @@ unsafe fn menu(h: HWND, onde: POINT) {
     let _ = SetForegroundWindow(h);
     let qual = TrackPopupMenuEx(m, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, onde.x, onde.y, h, None).0 as u32;
     let _ = DestroyMenu(m);
-    let mut p = onde;
-    let _ = ScreenToClient(h, &mut p);
+    let caixa = com(|a| a.cx.menu).flatten();
     let casa = com(|a| {
         let t = a.telas.iter().position(|t| t.hwnd == h)?;
         let (c, l) = a.grades.get(t)?.casa_em(p.x as f32, p.y as f32);
@@ -774,11 +848,48 @@ unsafe fn menu(h: HWND, onde: POINT) {
         M_PROPRIEDADES => ver_propriedades(),
         M_PASTA => nova_pasta(casa),
         M_ATUALIZAR => atualizar(),
-        M_POR_NOME | M_POR_TIPO | M_POR_DATA => arrumar(match qual {
-            M_POR_TIPO => Arrumar::Tipo,
-            M_POR_DATA => Arrumar::Data,
-            _ => Arrumar::Nome,
-        }),
+        M_POR_NOME | M_POR_TIPO | M_POR_DATA => {
+            let por = match qual {
+                M_POR_TIPO => Arrumar::Tipo,
+                M_POR_DATA => Arrumar::Data,
+                _ => Arrumar::Nome,
+            };
+            match caixa {
+                Some(id) => drop(com(|a| a.arrumar_caixa(id, por))),
+                None => arrumar(por),
+            }
+        }
+        M_ESPIAR => espiar::alternar(),
+        M_CAIXA_NOVA => nova_caixa(h, casa, "Nova caixa".into(), caixas::Dentro::Soltos(Vec::new())),
+        M_CAIXA_PASTA => {
+            if let Some(p) = escolher_pasta(h) {
+                caixa_da_pasta(h, casa, p);
+            }
+        }
+        M_MOSTRAR => {
+            if let Some(p) = itens.into_iter().next() {
+                caixa_da_pasta(h, casa, p);
+            }
+        }
+        M_JUNTAR => {
+            let v = com(|a| a.da_area_mesmo()).unwrap_or_default();
+            nova_caixa(h, casa, "Nova caixa".into(), caixas::Dentro::Soltos(v));
+        }
+        M_TIRAR => {
+            com(|a| {
+                let v = a.da_area_mesmo();
+                a.tirar_das_caixas(&v);
+            });
+        }
+        M_CAIXAS_VER => drop(com(Area::ver_ou_esconder)),
+        M_CAIXA_NOME => caixa.into_iter().for_each(|id| editar_caixa(id)),
+        M_CAIXA_FECHAR => drop(com(|a| caixa.map(|id| a.abrir_ou_fechar(id)))),
+        M_CAIXA_ABRIR => {
+            if let Some(p) = com(|a| caixa.and_then(|id| a.pasta_da(id))).flatten() {
+                abrir(vec![p], tela, None);
+            }
+        }
+        M_CAIXA_DESFAZER => drop(com(|a| caixa.map(|id| a.desfazer_caixa(id)))),
         M_TELA => abrir(vec!["ms-settings:display".into()], tela, None),
         M_PAPEL => abrir(vec!["ms-settings:personalization-background".into()], tela, None),
         // Quem pergunta antes é o Windows.
@@ -797,6 +908,58 @@ unsafe fn menu(h: HWND, onde: POINT) {
         M_MAIS => soltar::mais_opcoes(h, itens, onde),
         _ => {}
     }
+    com(|a| a.cx.menu = None);
+}
+
+/// Cria a caixa e já pede o nome dela.
+unsafe fn nova_caixa(h: HWND, casa: Option<Casa>, nome: String, dentro: caixas::Dentro) {
+    let pede_nome = matches!(dentro, caixas::Dentro::Soltos(_));
+    let id = com(|a| {
+        let casa = casa.unwrap_or_else(|| a.casa_do_foco());
+        a.nova_caixa(casa, nome, dentro)
+    });
+    match id {
+        Some(Some(id)) if pede_nome => editar_caixa(id),
+        Some(None) => drop(MessageBoxW(h, w!("Não há espaço livre para uma caixa nesta tela."), w!("Área de trabalho"), MB_OK | MB_ICONINFORMATION)),
+        _ => {}
+    }
+}
+unsafe fn caixa_da_pasta(h: HWND, casa: Option<Casa>, p: PathBuf) {
+    let nome = p.file_name().map_or_else(|| p.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned());
+    nova_caixa(h, casa, nome, caixas::Dentro::Pasta(p));
+}
+
+/// A janela do Windows para escolher uma pasta.
+unsafe fn escolher_pasta(h: HWND) -> Option<PathBuf> {
+    let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+    d.SetOptions(d.GetOptions().ok()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM).ok()?;
+    let _ = d.SetTitle(w!("A pasta que a caixa vai mostrar"));
+    // Desistir também volta como erro.
+    d.Show(h).ok()?;
+    let p = d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+    let s = p.to_string().ok();
+    CoTaskMemFree(Some(p.0 as _));
+    s.map(PathBuf::from)
+}
+
+/// O nome de uma caixa, escrito no lugar dele.
+pub(super) unsafe fn editar_caixa(id: u32) {
+    acabar_edicao(false);
+    let Some(Some((pai, r, fonte, nome))) = com(|a| {
+        let (t, r) = a.lugar_do_titulo(id)?;
+        Some((a.telas[t].hwnd, r, a.telas[t].letras.fonte, a.nome_da_caixa(id)?))
+    }) else { return };
+    let estilo = WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_BORDER.0 | (ES_CENTER | ES_AUTOHSCROLL) as u32);
+    let Ok(e) = CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), &HSTRING::from(&nome), estilo, r.left, r.top, r.right - r.left, r.bottom - r.top, pai, None, GetModuleHandleW(None).unwrap_or_default(), None) else { return };
+    SendMessageW(e, WM_SETFONT, WPARAM(fonte.0 as usize), LPARAM(1));
+    // `EM_LIMITTEXT` e `EM_SETSEL`: tudo escolhido, pronto para escrever por cima.
+    SendMessageW(e, 0xC5, WPARAM(80), LPARAM(0));
+    SendMessageW(e, 0xB1, WPARAM(0), LPARAM(-1));
+    com(|a| {
+        a.edicao = Some(Edicao { h: e, chave: caixas::chave_da_caixa(id), antes: nome, escondida: String::new() });
+        a.repintar_caixa(id);
+    });
+    let _ = SetFocus(e);
 }
 
 /// A pasta do programa de um atalho, com ele escolhido.
@@ -835,9 +998,11 @@ fn arrumar(por: Arrumar) {
     });
 }
 
+/// Os da caixa em que se está, ou os soltos na área: um Delete depois disto nunca leva o que não se vê junto.
 fn todos() {
     com(|a| {
-        let v = a.coisas.iter().map(|c| c.chave.clone()).collect();
+        let caixa = a.caixa_do_pedido();
+        let v = a.coisas.iter().filter(|c| a.caixa_de(&c.chave) == caixa && a.alcanca(&c.chave)).map(|c| c.chave.clone()).collect();
         a.trocar_escolha(v);
     });
 }
@@ -881,7 +1046,13 @@ pub(super) unsafe fn acabar_edicao(vale: bool) {
     let n = GetWindowTextW(h, &mut b).max(0) as usize;
     let texto = String::from_utf16_lossy(&b[..n]).replace(['\r', '\n'], "");
     let mut novo = None;
-    if vale && texto != antes && !texto.trim().is_empty() {
+    let da_caixa = caixas::id_da_chave(&chave);
+    if let Some(id) = da_caixa {
+        com(|a| {
+            a.edicao = None;
+            a.batizar_caixa(id, if vale { &texto } else { "" });
+        });
+    } else if vale && texto != antes && !texto.trim().is_empty() {
         match acoes::nome_serve(&format!("{}{escondida}", texto.trim_end_matches(['.', ' ']))) {
             Ok(n) => novo = Some(n),
             Err(porque) => {
@@ -914,6 +1085,7 @@ pub(super) unsafe fn acabar_edicao(vale: bool) {
                 a.perto = Some((casa, Instant::now() + Duration::from_secs(30)));
                 a.guardar();
             }
+            a.renomear_na_caixa(&chave, &para);
         });
         pedir(acoes::Pedido { fazer: Fazer::Nome, itens: vec![c], para: PathBuf::new(), nome: novo.into() });
     }
@@ -961,23 +1133,27 @@ impl Area {
                     self.arrasto = Some(Arrasto { chave: c, de: na_tela, ate: na_tela, andou: false, so_este: ja && !ctrl && !shift });
                 }
             }
+            None if self.pegar_caixa(t, p) => {}
             None => {
                 let antes = if ctrl { self.escolhidos.clone() } else { HashSet::new() };
                 self.trocar_escolha(antes.clone());
                 self.focar(None, false);
                 self.ancora = None;
-                self.laco = Some(Laco { tela: t, de: p, ate: p, antes });
+                self.laco = Some(Laco { tela: t, de: p, ate: p, antes, caixa: self.caixa_em(t, p) });
             }
         }
     }
 
     pub(super) fn moveu(&mut self, t: usize, p: (i32, i32)) {
+        if self.mexendo() {
+            return self.mexer(POINT { x: p.0 + self.telas[t].r.left, y: p.1 + self.telas[t].r.top });
+        }
         if let Some(l) = self.laco.as_mut() {
             let era = faixa(l.de, l.ate);
             l.ate = p;
-            let (tela, r) = (l.tela, faixa(l.de, l.ate));
+            let (tela, r, caixa) = (l.tela, faixa(l.de, l.ate), l.caixa);
             let mut v = l.antes.clone();
-            v.extend(self.coisas.iter().filter(|c| self.toca(c, tela, &r)).map(|c| c.chave.clone()));
+            v.extend(self.coisas.iter().filter(|c| self.caixa_de(&c.chave) == caixa && self.toca(c, tela, &r)).map(|c| c.chave.clone()));
             invalidar(self.telas[tela].hwnd, Some(&uniao(&era, &r)));
             self.trocar_escolha(v);
             return;
@@ -1023,7 +1199,37 @@ impl Area {
             let na_lixeira = alvo.especial.is_some();
             return (!itens.is_empty()).then(|| acoes::Pedido { fazer: if na_lixeira { Fazer::Lixeira } else { Fazer::Mover }, itens, para: if na_lixeira { PathBuf::new() } else { alvo.caminho }, nome: OsString::new() });
         }
-        let (tq, q) = self.quadro(&a.chave)?;
+        let mover = |itens: Vec<PathBuf>, para: PathBuf| (!itens.is_empty()).then(|| acoes::Pedido { fazer: Fazer::Mover, itens, para, nome: OsString::new() });
+        // Os da pasta de uma caixa mudam de lugar no disco ao sair dela; os da área, não.
+        let (de_fora, da_area) = (self.de_fora(), self.da_area_mesmo());
+        if let Some(id) = self.caixa_em(t, aqui) {
+            if let Some(pasta) = self.pasta_da(id) {
+                let chave = motor::chave_de(&pasta);
+                let itens = self.arquivos_escolhidos().into_iter().filter(|c| c.parent().map(motor::chave_de).as_ref() != Some(&chave)).collect();
+                return mover(itens, pasta);
+            }
+            self.por_na_caixa(id, &da_area, Some(aqui));
+            if !de_fora.is_empty() {
+                self.cx.perto = Some((id, Instant::now() + Duration::from_secs(3600)));
+            }
+            return mover(de_fora, da_pessoa(self)?);
+        }
+        let quadro = self.quadro(&a.chave);
+        if !de_fora.is_empty() || da_area.iter().any(|c| self.caixa_de(c).is_some()) {
+            // Para a grade, a partir da casa em que se soltou.
+            let (c, l) = self.grades[t].casa_em(aqui.0 as f32, aqui.1 as f32);
+            let casa = Casa { tela: t, c, l };
+            self.tirar_das_caixas(&da_area);
+            let para: Vec<(String, Casa)> = da_area.into_iter().map(|c| (c, casa)).collect();
+            motor::mover(&mut self.onde, &self.grades, &mut self.guardado, &para);
+            self.guardar();
+            self.pedir_icones();
+            if !de_fora.is_empty() {
+                (self.perto, self.cx.perto) = (Some((casa, Instant::now() + Duration::from_secs(3600))), None);
+            }
+            return mover(de_fora, da_pessoa(self)?);
+        }
+        let (tq, q) = quadro?;
         let de = self.telas[tq].r;
         // Todos andam o que andou o que se pegou, contado do meio da casa.
         let g = &self.grades[t];
@@ -1045,6 +1251,10 @@ impl Area {
 
     /// O botão subiu. Devolve o que mandar fazer.
     pub(super) fn subiu(&mut self, t: usize, p: (i32, i32)) -> Option<acoes::Pedido> {
+        if self.mexendo() {
+            self.soltar_caixa();
+            return None;
+        }
         if let Some(l) = self.laco.take() {
             invalidar(self.telas[l.tela].hwnd, Some(&faixa(l.de, l.ate)));
         }
@@ -1061,7 +1271,7 @@ impl Area {
     }
 
     fn largar(&mut self) {
-        if self.laco.take().is_some() || self.arrasto.take().is_some() {
+        if self.largar_caixa() || self.laco.take().is_some() || self.arrasto.take().is_some() {
             self.repintar_tudo();
         }
     }
@@ -1071,8 +1281,18 @@ unsafe fn tecla(h: HWND, k: VIRTUAL_KEY, repetida: bool) -> bool {
     let (ctrl, shift) = (apertada(VK_CONTROL), apertada(VK_SHIFT));
     let andar = |dx, dy| {
         com(|a| a.andar(dx, dy, ctrl, shift));
+        // Aberta, a espiada segue o foco.
+        espiar::seguir();
     };
     match k {
+        VK_ESCAPE if espiar::aberta() => espiar::fechar(),
+        // No meio de um nome digitado, o espaço é do nome.
+        VK_SPACE if !ctrl && com(|a| a.digitado.0.is_empty() || a.digitado.1.elapsed() > Duration::from_millis(900)) == Some(true) => {
+            if !repetida {
+                com(|a| a.digitado.0.clear());
+                espiar::alternar();
+            }
+        }
         VK_LEFT => andar(-1, 0),
         VK_RIGHT => andar(1, 0),
         VK_UP => andar(0, -1),
@@ -1084,7 +1304,10 @@ unsafe fn tecla(h: HWND, k: VIRTUAL_KEY, repetida: bool) -> bool {
                 }
             });
         }
-        VK_RETURN if !repetida => abrir_escolhidos(None),
+        VK_RETURN if !repetida => {
+            espiar::fechar();
+            abrir_escolhidos(None);
+        }
         VK_F2 if !repetida => editar(),
         VK_F5 if !repetida => atualizar(),
         VK_DELETE if !repetida && !shift => lixeira(),
@@ -1145,8 +1368,37 @@ unsafe extern "system" fn das_telas(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         // O Alt+F4 não fecha a área de trabalho.
         WM_CLOSE => return LRESULT(0),
+        WM_SETCURSOR if lp.0 & 0xffff == HTCLIENT as isize => {
+            // As setas de esticar, na beira de uma caixa.
+            let mut p = POINT::default();
+            let _ = GetCursorPos(&mut p);
+            let _ = ScreenToClient(h, &mut p);
+            let qual = com(|a| a.parte_em(a.tela_de(h)?, (p.x, p.y)).map(|x| x.1)).flatten();
+            if let Some(caixas::Parte::Beira(dx, dy)) = qual {
+                let c = match (dx, dy) {
+                    (_, 0) => IDC_SIZEWE,
+                    (0, _) => IDC_SIZENS,
+                    (a, b) if a == b => IDC_SIZENWSE,
+                    _ => IDC_SIZENESW,
+                };
+                SetCursor(LoadCursorW(None, c).unwrap_or_default());
+                return LRESULT(1);
+            }
+        }
+        WM_MOUSEWHEEL => {
+            // O lugar vem na tela, e a roda pode ser de outro monitor que não o do foco.
+            let (x, y) = ponto(lp);
+            let quanto = (wp.0 >> 16) as u16 as i16 as i32;
+            com(|a| {
+                let t = a.telas.iter().position(|t| PtInRect(&t.r, POINT { x, y }).as_bool())?;
+                let r = a.telas[t].r;
+                Some(a.rodar(t, (x - r.left, y - r.top), quanto))
+            });
+            return LRESULT(0);
+        }
         WM_LBUTTONDOWN => {
             acabar_edicao(true);
+            espiar::fechar();
             let (ctrl, shift) = (wp.0 & 8 != 0, wp.0 & 4 != 0);
             com(|a| a.tela_de(h).map(|t| a.desceu(t, ponto(lp), ctrl, shift)));
             SetCapture(h);
@@ -1206,7 +1458,17 @@ unsafe extern "system" fn das_telas(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_LBUTTONDBLCLK => {
             let p = ponto(lp);
             let em = com(|a| {
-                let c = a.tela_de(h).and_then(|t| a.em(t, p))?;
+                let t = a.tela_de(h)?;
+                let Some(c) = a.em(t, p) else {
+                    // No título, enrola a caixa; no vazio, todas somem ou voltam.
+                    a.largar();
+                    match a.parte_em(t, p) {
+                        Some((id, caixas::Parte::Titulo)) => a.abrir_ou_fechar(id),
+                        Some(_) => {}
+                        None => drop(a.ver_ou_esconder()),
+                    }
+                    return None;
+                };
                 a.trocar_escolha(HashSet::from([c]));
                 Some(())
             });

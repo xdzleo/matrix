@@ -50,6 +50,8 @@ const FEZ: u32 = WM_APP + 0x65;
 const SAIR: u32 = WM_APP + 0x66;
 const DO_SHELL: u32 = WM_APP + 0x67;
 const ANIMADO: u32 = WM_APP + 0x68;
+/// A pasta de uma caixa mudou.
+const DA_CAIXA: u32 = WM_APP + 0x69;
 
 /// Vários avisos seguidos da mesma pasta viram uma leitura.
 const RELOGIO_LISTA: usize = 1;
@@ -59,6 +61,7 @@ const RELOGIO_LIXEIRA: usize = 3;
 const RELOGIO_DE_NOVO: usize = 4;
 const RELOGIO_TELAS: usize = 5;
 const RELOGIO_PROGRAMAS: usize = 6;
+const RELOGIO_CAIXAS: usize = 7;
 
 static MESTRA: AtomicUsize = AtomicUsize::new(0);
 static ICONES_NOVOS: AtomicBool = AtomicBool::new(false);
@@ -78,6 +81,7 @@ enum Trabalho {
     /// As telas, e o que cada uma já mostra.
     Papel(Vec<RECT>, Vec<Option<Papel>>),
     Gravar(Guardado),
+    Caixas(caixas::Caixas),
 }
 
 enum Volta {
@@ -87,6 +91,8 @@ enum Volta {
     Fez(Fim),
     /// O que veio de outro programa, que espera saber que acabou.
     Soltou(u32, Fim),
+    /// O que há na pasta de uma caixa. `None`: não abriu.
+    Caixa(String, Option<Vec<Coisa>>),
     /// As opções dos outros programas (`area_soltar`).
     Programas(u32, Option<crate::arquivos_ajudante::Recado>),
 }
@@ -102,13 +108,19 @@ fn ligar_leitura(pastas: Option<Vec<PathBuf>>, arquivo: PathBuf) -> mpsc::Sender
         crate::covers::init_com();
         crate::arquivos_motor::sem_perguntas();
         while let Ok(primeiro) = rx.recv() {
-            let (mut lista, mut papeis, mut gravar) = (false, None, None);
+            let (mut lista, mut papeis, mut gravar, mut das_caixas) = (false, None, None, None);
             // Dez pedidos iguais à espera são um só.
             for t in std::iter::once(primeiro).chain(rx.try_iter()) {
                 match t {
                     Trabalho::Lista => lista = true,
                     Trabalho::Papel(t, a) => papeis = Some((t, a)),
                     Trabalho::Gravar(g) => gravar = Some(g),
+                    Trabalho::Caixas(c) => das_caixas = Some(c),
+                }
+            }
+            if let Some(c) = das_caixas {
+                if let Err(e) = c.gravar(&caixas::Caixas::arquivo(&arquivo)) {
+                    eprintln!("area: as caixas não foram guardadas ({e})");
                 }
             }
             if let Some(g) = gravar {
@@ -166,6 +178,8 @@ struct Laco {
     ate: (i32, i32),
     /// Os que já estavam escolhidos (Ctrl).
     antes: HashSet<String>,
+    /// Começou nesta caixa, e só pega os dela.
+    caixa: Option<u32>,
 }
 
 struct Arrasto {
@@ -224,7 +238,9 @@ pub struct Area {
     deve_lista: bool,
     deve_papel: bool,
     deve_telas: bool,
+    deve_caixas: bool,
     um_clique: bool,
+    cx: caixas::DasCaixas,
 }
 
 thread_local! {
@@ -263,6 +279,7 @@ impl Area {
     pub fn nova(pastas: Option<Vec<PathBuf>>, arquivo: PathBuf) -> Area {
         let guardado = Guardado::ler(&arquivo);
         Area {
+            cx: caixas::DasCaixas::novas(&arquivo),
             telas: Vec::new(),
             grades: Vec::new(),
             coisas: Vec::new(),
@@ -294,6 +311,7 @@ impl Area {
             deve_lista: false,
             deve_papel: false,
             deve_telas: false,
+            deve_caixas: false,
             um_clique: um_clique(),
         }
     }
@@ -316,18 +334,28 @@ impl Area {
 
     /// As grades destas telas, e a casa de cada um.
     fn assentar(&mut self) {
+        self.seguir_as_telas();
+        self.separar();
         let e = &self.escolhas;
-        self.grades = motor::que_cabem(self.coisas.len(), |aperto| {
+        let chaves: Vec<&str> = self.coisas.iter().map(|c| c.chave.as_str()).filter(|c| self.na_grade(c)).collect();
+        // Quem escondeu os ícones no Windows não quer as caixas deles.
+        let lugares = |g: &[Grade]| if e.sem_icones { Vec::new() } else { caixas::lugares(&self.cx.guardadas, g) };
+        let grades = motor::que_cabem(chaves.len(), |aperto| {
             let da = |t: &Tela| {
                 let util = ((t.util.left - t.r.left) as f32, (t.util.top - t.r.top) as f32, (t.util.right - t.util.left) as f32, (t.util.bottom - t.util.top) as f32);
                 Grade::nova(t.id.clone(), t.principal, util, t.k, e.icone, aperto)
             };
-            self.telas.iter().map(da).collect()
+            let mut v: Vec<Grade> = self.telas.iter().map(da).collect();
+            for l in lugares(&v) {
+                v[l.tela].tapadas.extend(l.casas());
+            }
+            v
         });
-        let chaves: Vec<&str> = self.coisas.iter().map(|c| c.chave.as_str()).collect();
+        let lugares = lugares(&grades);
         let perto = self.perto.filter(|p| p.1 > Instant::now()).map(|p| p.0);
-        let (onde, mudou) = motor::arranjar(&chaves, &self.grades, &mut self.guardado, perto);
-        self.onde = onde;
+        let (onde, mudou) = motor::arranjar(&chaves, &grades, &mut self.guardado, perto);
+        (self.grades, self.onde, self.cx.lugares) = (grades, onde, lugares);
+        self.encher_caixas();
         if mudou {
             self.guardar();
         }
@@ -337,8 +365,9 @@ impl Area {
     fn pedir_icones(&mut self) {
         let mut novos = HashMap::with_capacity(self.coisas.len());
         for c in &self.coisas {
-            let Some(casa) = self.onde.get(&c.chave) else { continue };
-            let lado = self.grades[casa.tela].icone as i32;
+            // O que está rolado para fora da caixa é pedido quando aparecer.
+            let Some((tela, ..)) = self.canto(&c.chave) else { continue };
+            let lado = self.grades[tela].icone as i32;
             let mut p = match c.especial {
                 Some(i) => icones::Pedido { chave: format!("especial:{lado}:{i}:{}", i == LIXEIRA && self.cheia), caminho: format!("::{}", motor::ESPECIAIS[i].clsid).into(), como: Como::Proprio, lado },
                 None => icones::do_item(&c.caminho, c.pasta, &c.ext, lado),
@@ -360,7 +389,7 @@ impl Area {
 
     /// O canto da casa desta coisa, na janela da tela dela.
     fn canto(&self, chave: &str) -> Option<(usize, i32, i32)> {
-        let c = self.onde.get(chave)?;
+        let Some(c) = self.onde.get(chave) else { return self.canto_na_caixa(chave) };
         let (x, y) = self.grades.get(c.tela)?.canto(c.c, c.l);
         Some((c.tela, x as i32, y as i32))
     }
@@ -418,6 +447,14 @@ impl Area {
 
     fn toca(&self, c: &Coisa, t: usize, r: &RECT) -> bool {
         let Some((tela, x, y)) = self.canto(&c.chave).filter(|c| c.0 == t) else { return false };
+        // Numa caixa, só o pedaço que ela mostra.
+        let r = &match self.recorte(&c.chave) {
+            Some(q) => RECT { left: r.left.max(q.left), top: r.top.max(q.top), right: r.right.min(q.right), bottom: r.bottom.min(q.bottom) },
+            None => *r,
+        };
+        if r.left >= r.right || r.top >= r.bottom {
+            return false;
+        }
         let g = &self.grades[tela];
         // Longe, nem se mede o nome.
         if r.left > x + g.celula.0 as i32 || r.right < x || r.bottom < y || r.top > y + g.celula.1 as i32 * 4 {
@@ -463,14 +500,20 @@ impl Area {
         if self.grades.len() != self.telas.len() {
             return;
         }
+        self.pintar_caixas(t, f, x0, y0);
         // O que mostra o nome inteiro passa por cima dos de baixo.
         let (altos, baixos): (Vec<&Coisa>, Vec<&Coisa>) = self.coisas.iter().partition(|c| self.inteiro(&c.chave));
         for c in baixos.into_iter().chain(altos) {
             let Some((tq, q)) = self.quadro_de(c) else { continue };
             if tq == t && cruza(&q, &nesta) {
+                if let Some(r) = self.recorte(&c.chave) {
+                    f.corte = RECT { left: r.left - x0, top: r.top - y0, right: r.right - x0, bottom: r.bottom - y0 };
+                }
                 self.pintar_coisa(f, t, c, q.left - x0, q.top - y0, false);
+                f.corte = toda;
             }
         }
+        self.pintar_alvo_da_caixa(t, f, x0, y0);
         if let Some(a) = self.arrasto.as_ref().filter(|a| a.andou) {
             let (dx, dy) = (a.ate.x - a.de.x, a.ate.y - a.de.y);
             for c in self.coisas.iter().filter(|c| self.escolhidos.contains(&c.chave)) {
@@ -548,7 +591,8 @@ impl Area {
         }
         let u = uniao(&ra, &rb);
         let u = RECT { left: u.left + 2, top: u.top + 2, right: u.right - 2, bottom: u.bottom - 2 };
-        self.coisas.iter().filter(|c| self.toca(c, ta, &u)).map(|c| c.chave.clone()).collect()
+        let caixa = self.caixa_de(b);
+        self.coisas.iter().filter(|c| self.caixa_de(&c.chave) == caixa && self.toca(c, ta, &u)).map(|c| c.chave.clone()).collect()
     }
 
     fn escolher(&mut self, chave: &str, ctrl: bool, shift: bool) {
@@ -596,6 +640,10 @@ impl Area {
     }
 
     fn andar(&mut self, dx: i32, dy: i32, ctrl: bool, shift: bool) {
+        // Dentro de uma caixa, até a beira dela: ela rola junto.
+        if let Some(c) = self.vizinho_na_caixa(dx, dy) {
+            return self.ir_a(c, ctrl, shift);
+        }
         let v = self.meios();
         let de = self.foco.as_ref().and_then(|f| v.iter().find(|(i, _)| self.coisas[*i].chave == *f)).map(|x| x.1);
         let para = match de {
@@ -609,15 +657,16 @@ impl Area {
     }
 
     fn primeiro(&self) -> Option<usize> {
-        let ordem = |i: usize| self.onde.get(&self.coisas[i].chave).map(|c| (!self.grades[c.tela].principal, c.tela, c.c, c.l));
+        let ordem = |i: usize| self.canto(&self.coisas[i].chave).map(|(t, x, y)| (!self.grades[t].principal, t, x, y));
         (0..self.coisas.len()).filter(|i| ordem(*i).is_some()).min_by_key(|i| ordem(*i))
     }
     fn ultimo(&self) -> Option<usize> {
-        let ordem = |i: usize| self.onde.get(&self.coisas[i].chave).map(|c| (self.grades[c.tela].principal, c.c, c.l));
+        let ordem = |i: usize| self.canto(&self.coisas[i].chave).map(|(t, x, y)| (self.grades[t].principal, x, y));
         (0..self.coisas.len()).filter(|i| ordem(*i).is_some()).max_by_key(|i| ordem(*i))
     }
 
     fn ir_a(&mut self, chave: String, ctrl: bool, shift: bool) {
+        self.mostrar(&chave);
         if !ctrl || shift {
             self.escolher(&chave, ctrl, shift);
         }
@@ -639,7 +688,7 @@ impl Area {
         let atual = self.foco.as_ref().and_then(|f| self.coisas.iter().position(|c| c.chave == *f)).unwrap_or(0);
         let n = self.coisas.len();
         let (busca, de) = if repetida { (primeira.to_string(), atual + usize::from(self.foco.is_some())) } else { (busca, atual) };
-        if let Some(i) = (0..n).map(|i| (de + i) % n).find(|i| self.coisas[*i].nome.to_lowercase().starts_with(&busca)) {
+        if let Some(i) = (0..n).map(|i| (de + i) % n).find(|i| self.alcanca(&self.coisas[*i].chave) && self.coisas[*i].nome.to_lowercase().starts_with(&busca)) {
             self.ir_a(self.coisas[i].chave.clone(), false, false);
         }
     }
@@ -653,6 +702,7 @@ impl Area {
             return;
         };
         let primeira = !std::mem::replace(&mut self.lista_lida, true);
+        let lista = self.com_as_pastas(lista);
         if !primeira && lista == self.coisas && e == self.escolhas && cheia == self.cheia {
             // Igual, mas quem a vigiava pode ter caído.
             self.vigiar_pastas();
@@ -664,7 +714,15 @@ impl Area {
         let grades = std::mem::take(&mut self.grades);
         let antes: HashMap<String, Coisa> = std::mem::replace(&mut self.coisas, lista).into_iter().map(|c| (c.chave.clone(), c)).collect();
         let lixeira_mudou = cheia != self.cheia;
+        // Os ocultos e as extensões valem também para as pastas das caixas.
+        let outras = primeira || e != self.escolhas;
         (self.escolhas, self.cheia) = (e, cheia);
+        if outras {
+            self.ler_caixas(None);
+        }
+        if !primeira {
+            self.guardar_novos(&tinha);
+        }
         self.assentar();
         let ha: HashSet<String> = self.coisas.iter().map(|c| c.chave.clone()).collect();
         self.escolhidos.retain(|c| ha.contains(c));
@@ -685,6 +743,9 @@ impl Area {
                     self.repintar(&c.chave);
                 }
             }
+        }
+        for l in &self.cx.lugares {
+            self.repintar_caixa(l.id);
         }
         // O que se colou ou criou daqui aparece escolhido.
         if !primeira && self.perto.is_some_and(|p| p.1 > Instant::now()) {
@@ -799,6 +860,12 @@ unsafe fn seta_do_atalho(lado: i32) -> Option<Vec<u8>> {
 #[path = "area_janela.rs"]
 mod janela;
 pub use janela::{processo, propriedades};
+
+#[path = "area_caixas.rs"]
+mod caixas;
+
+#[path = "area_espiar.rs"]
+mod espiar;
 
 #[path = "area_ligar.rs"]
 mod ligar;

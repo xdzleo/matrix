@@ -204,6 +204,8 @@ A biblioteca nasceu inspirada no [Omakade](https://github.com/btsouth/omakade). 
 [HatchZip](https://github.com/xevrion/hatchzip), [Xodus](https://github.com/xodus-gaming/xodus),
 [Nexus](https://github.com/domsvoboda/nexus-backend), [DashX360](https://github.com/ZivvoZ/dashx360),
 [Steam Cartridges](https://github.com/gunCannoli/steam-cartridges) (com o [Millennium](https://steambrew.app)) e outros projetos,
+listados nas notas de cada versão. As caixas da área de trabalho, a busca no texto das imagens copiadas e a letra da música
+vieram de ideias do [DeskBox](https://github.com/Tianyu199509/DeskBox) (GPL-3.0), de Tianyu Zhu; outras fontes estão
 listados nas notas de cada versão. As licenças vão junto na instalação.
 
 <sub>O Matrix não é afiliado à NVIDIA, à Microsoft, à Sony, à Valve, à Ubisoft nem às outras marcas citadas, nem ao filme de

@@ -2069,6 +2069,8 @@ pub struct UiState {
     pub recorte: bool,
     /// Alt+Tab, Win+V e Win+R do Matrix (ver `teclas`). Desligados de fábrica.
     pub alt_tab: bool,
+    /// A letra da música no centro de controle (ver `letra`). Desligada de fábrica.
+    pub letra_musica: bool,
     pub copiados: bool,
     pub executar: bool,
     pub win_setas: bool,
@@ -2319,6 +2321,7 @@ impl Default for UiState {
             area_de_trabalho: false,
             recorte: false,
             alt_tab: false,
+            letra_musica: false,
             copiados: false,
             executar: false,
             win_setas: false,

@@ -20,6 +20,8 @@ pub struct Folha {
     bits: *mut u32,
     pub w: i32,
     pub h: i32,
+    /// Fora daqui nada é pintado.
+    pub corte: RECT,
 }
 
 impl Folha {
@@ -29,7 +31,7 @@ impl Folha {
             let bmp = CreateDIBSection(None, &cabecalho(w.max(1), h.max(1), 32), DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
             let dc = CreateCompatibleDC(None);
             let antes = SelectObject(dc, bmp);
-            Some(Folha { dc, bmp, antes, bits: bits as *mut u32, w: w.max(1), h: h.max(1) })
+            Some(Folha { dc, bmp, antes, bits: bits as *mut u32, w: w.max(1), h: h.max(1), corte: RECT { left: 0, top: 0, right: w.max(1), bottom: h.max(1) } })
         }
     }
     pub fn px(&mut self) -> &mut [u32] {
@@ -42,7 +44,8 @@ impl Folha {
 
     /// A parte à vista de um retângulo: (x0, y0, x1, y1).
     fn dentro(&self, r: &RECT) -> Option<(i32, i32, i32, i32)> {
-        let v = (r.left.max(0), r.top.max(0), r.right.min(self.w), r.bottom.min(self.h));
+        let c = &self.corte;
+        let v = (r.left.max(c.left).max(0), r.top.max(c.top).max(0), r.right.min(c.right).min(self.w), r.bottom.min(c.bottom).min(self.h));
         (v.0 < v.2 && v.1 < v.3).then_some(v)
     }
 
@@ -77,6 +80,27 @@ impl Folha {
         for y in y0..y1 {
             for d in &mut px[(y * w + x0) as usize..(y * w + x1) as usize] {
                 *d = entre(*d, cor, alfa);
+            }
+        }
+    }
+
+    /// Como `cobrir`, com os cantos redondos e lisos.
+    pub fn redondo(&mut self, r: RECT, raio: i32, cor: u32, alfa: u32) {
+        let Some((x0, y0, x1, y1)) = self.dentro(&r) else { return };
+        let raio = raio.clamp(0, (r.right - r.left).min(r.bottom - r.top) / 2) as f32;
+        let w = self.w;
+        let px = self.px();
+        for y in y0..y1 {
+            // Quanto o canto entra nesta linha.
+            let d = (raio - (y - r.top).min(r.bottom - 1 - y) as f32 - 0.5).max(0.);
+            let entra = raio - (raio * raio - d * d).max(0.).sqrt();
+            for x in x0..x1 {
+                let cobre = ((x - r.left).min(r.right - 1 - x) as f32 + 1. - entra).clamp(0., 1.);
+                let a = (alfa as f32 * cobre) as u32;
+                if a > 0 {
+                    let d = &mut px[(y * w + x) as usize];
+                    *d = entre(*d, cor, a);
+                }
             }
         }
     }
@@ -257,6 +281,15 @@ mod testes {
             f.imagem((2, 1, &i), x, y, 256);
         }
         f.moldura(RECT { left: -3, top: -3, right: 2, bottom: 2 }, 1, 0, 255);
+        // Com o corte, só o que está dentro dele muda; o canto redondo não pinta a ponta.
+        let toda = RECT { right: 20, bottom: 20, ..Default::default() };
+        let mut f = Folha::nova(20, 20).unwrap();
+        f.corte = RECT { left: 5, top: 5, right: 7, bottom: 7 };
+        f.cobrir(toda, 0xffffff, 255);
+        assert_eq!(f.px().iter().filter(|p| **p & 0xffffff != 0).count(), 4);
+        let mut f = Folha::nova(20, 20).unwrap();
+        f.redondo(toda, 8, 0xffffff, 255);
+        assert!([0, 19, 380, 399].iter().all(|i| f.px()[*i] & 0xffffff == 0) && [10, 210].iter().all(|i| f.px()[*i] & 0xffffff == 0xffffff));
     }
 
     #[test]

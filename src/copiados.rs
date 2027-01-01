@@ -8,11 +8,13 @@
 //! lida: "ExcludeClipboardContentFromMonitorProcessing", "Clipboard Viewer Ignore", e
 //! "CanIncludeInClipboardHistory" com zero (ou que não se consegue ler).
 //!
+//! O TEXTO DAS IMAGENS é lido pelo Windows, neste PC, e só quando a lista é aberta (`copiados_texto`).
+//!
 //! NUMA THREAD SÓ DELE. Ler uma cópia pode esperar o programa que copiou, e o laço do Matrix não espera por
 //! ninguém. Parada, ela dorme até o Windows avisar de uma cópia nova.
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -53,6 +55,8 @@ pub struct Mostra {
     pub detalhe: String,
     /// Largura, altura e os pontos.
     pub mini: Option<(u32, u32, Vec<u8>)>,
+    /// O começo do texto, pronto para a busca.
+    busca: String,
 }
 
 #[derive(Clone)]
@@ -64,6 +68,25 @@ pub struct Copiado {
     peso: usize,
     /// Para reconhecer a mesma cópia: o resumo do conteúdo e o tamanho.
     marca: (u64, usize),
+    /// O texto que há numa imagem; vazio, não há. Ainda não lida: nada.
+    lido: Arc<OnceLock<String>>,
+}
+
+impl Copiado {
+    /// O texto da imagem, se já foi lido e há algum.
+    pub fn texto_da_imagem(&self) -> Option<&str> {
+        self.lido.get().map(String::as_str).filter(|s| !s.is_empty())
+    }
+    /// `busca`: já simplificada por `simples`. Todas as palavras, em qualquer ordem.
+    pub fn tem(&self, busca: &str) -> bool {
+        let lido = self.texto_da_imagem().map(simples).unwrap_or_default();
+        busca.split_whitespace().all(|p| self.mostra.busca.contains(p) || lido.contains(p))
+    }
+}
+
+/// Sem acentos e sem maiúsculas: "acao" acha "Ação".
+pub fn simples(s: &str) -> String {
+    s.chars().map(crate::sources::sem_acento).flat_map(char::to_lowercase).map(crate::sources::sem_acento).collect()
 }
 
 static GUARDADOS: Mutex<Vec<Copiado>> = Mutex::new(Vec::new());
@@ -85,7 +108,7 @@ pub fn lista() -> Vec<Copiado> {
 fn entrar(v: &mut Vec<Copiado>, mut novo: Copiado) -> u64 {
     if let Some(i) = v.iter().position(|c| c.marca == novo.marca) {
         let velho = v.remove(i);
-        (novo.fixo, novo.id) = (velho.fixo, velho.id);
+        (novo.fixo, novo.id, novo.lido) = (velho.fixo, velho.id, velho.lido);
     }
     let id = novo.id;
     v.insert(0, novo);
@@ -350,10 +373,10 @@ fn medidas(b: &[u8]) -> Option<(usize, i32, i32)> {
     (b.len() >= inicio.checked_add(passo * h.unsigned_abs() as usize)?).then_some((inicio, w, h))
 }
 
-/// A imagem pequena, feita pelo Windows, que entende todos os jeitos de um DIB.
-unsafe fn miniatura(b: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+/// A imagem no tamanho que cabe em `cabe`, feita pelo Windows, que entende todos os jeitos de um DIB.
+unsafe fn encolher(b: &[u8], cabe: (i32, i32)) -> Option<(u32, u32, Vec<u8>)> {
     let (inicio, w, h) = medidas(b)?;
-    let k = (MINI.0 as f32 / w as f32).min(MINI.1 as f32 / h.abs() as f32).min(1.);
+    let k = (cabe.0 as f32 / w as f32).min(cabe.1 as f32 / h.abs() as f32).min(1.);
     let (mw, mh) = (((w as f32 * k) as i32).max(1), ((h.abs() as f32 * k) as i32).max(1));
     // O cabeçalho pode vir desalinhado.
     let mut cab = vec![0u32; inicio.div_ceil(4)];
@@ -383,10 +406,11 @@ unsafe fn montar(cru: Vec<(u32, Vec<u8>)>) -> Option<Copiado> {
     let marca = (r.finish(), principal.len());
     let mostra = if *f == TEXTO {
         let (texto, detalhe) = resumo(principal);
-        Mostra { texto, detalhe, mini: None }
+        let u: Vec<u16> = principal.chunks_exact(2).take(4000).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|c| *c != 0).collect();
+        Mostra { texto, detalhe, mini: None, busca: simples(&String::from_utf16_lossy(&u)) }
     } else {
         let (_, w, h) = medidas(principal)?;
-        Mostra { texto: String::new(), detalhe: format!("Imagem de {w} × {}", h.abs()), mini: Some(miniatura(principal)?) }
+        Mostra { texto: String::new(), detalhe: format!("Imagem de {w} × {}", h.abs()), mini: Some(encolher(principal, MINI)?), busca: "imagem".into() }
     };
     let partes: Vec<Parte> = cru
         .into_iter()
@@ -397,13 +421,14 @@ unsafe fn montar(cru: Vec<(u32, Vec<u8>)>) -> Option<Copiado> {
         .collect();
     let peso = partes.iter().map(|p| p.bytes.len()).sum::<usize>() + mostra.mini.as_ref().map_or(0, |m| m.2.len());
     // Uma só não toma o lugar de todas.
-    (peso <= PESO / 2).then(|| Copiado { id: N.fetch_add(1, Ordering::Relaxed), fixo: false, mostra: Arc::new(mostra), partes: Arc::new(partes), peso, marca })
+    (peso <= PESO / 2).then(|| Copiado { id: N.fetch_add(1, Ordering::Relaxed), fixo: false, mostra: Arc::new(mostra), partes: Arc::new(partes), peso, marca, lido: Arc::default() })
 }
 
 /* ---------------- quem ouve ---------------- */
 
 const COLAR: u32 = WM_APP + 0x40;
 const APAGOU: u32 = WM_APP + 0x41;
+const COLAR_TEXTO: u32 = WM_APP + 0x42;
 const RELOGIO: usize = 1;
 /// Um programa que copia várias vezes seguidas (planilhas fazem isso) é lido uma vez.
 const JUNTA: u32 = 40;
@@ -416,6 +441,11 @@ fn recado(m: u32, w: usize, l: isize) -> bool {
 /// Põe esta na área de transferência e, se `alvo` voltar para a frente, cola nela.
 pub fn colar(id: u64, alvo: usize) {
     recado(COLAR, id as usize, alvo as isize);
+}
+
+/// Cola só o texto que há numa imagem.
+pub fn colar_texto(id: u64, alvo: usize) {
+    recado(COLAR_TEXTO, id as usize, alvo as isize);
 }
 
 fn numero() -> u32 {
@@ -499,6 +529,13 @@ unsafe extern "system" fn ouvir(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
         }
         COLAR => {
             if na_area(h, wp.0 as u64) {
+                apertar_colar(lp.0 as usize);
+            }
+        }
+        COLAR_TEXTO => {
+            let t = com(|v| v.iter().find(|c| c.id == wp.0 as u64).and_then(|c| c.texto_da_imagem().map(str::to_string)));
+            // Entra na lista como qualquer texto copiado.
+            if t.is_some_and(|t| por_texto(h, &t)) {
                 apertar_colar(lp.0 as usize);
             }
         }
@@ -588,6 +625,10 @@ pub fn acertar(quer: bool) -> bool {
         !quer || v.is_some()
     })
 }
+
+#[path = "copiados_texto.rs"]
+mod texto;
+pub use texto::ler_as_imagens;
 
 #[cfg(test)]
 #[path = "copiados_testes.rs"]

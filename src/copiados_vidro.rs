@@ -40,6 +40,9 @@ enum Onde {
 
 struct Painel {
     s: Solto,
+    /// O que se digitou para achar, e a metade de uma letra que o Windows manda em duas.
+    busca: String,
+    meia: u16,
     lista: Vec<Copiado>,
     foco: usize,
     topo: usize,
@@ -102,6 +105,7 @@ pub fn abrir() {
         com(|p| p.s.entrar());
         tomar_frente(h);
     }
+    copiados::ler_as_imagens();
     if crate::teclas::diag() {
         eprintln!("diag copiados: aberto em {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
     }
@@ -166,8 +170,18 @@ pub fn entrada(kind: crate::input::Kind) {
         Kind::Accept => usar(com(|p| Onde::Item(p.foco))),
         Kind::Alternate => usar(com(|p| Onde::Apagar(p.foco))),
         Kind::Search => usar(com(|p| Onde::Fixar(p.foco))),
+        Kind::Menu => colar_so_o_texto(),
         Kind::Back => fechar(),
         _ => {}
+    }
+}
+
+/// De uma imagem, cola o texto que há nela.
+fn colar_so_o_texto() {
+    let c = com(|p| p.lista.get(p.foco).filter(|c| c.texto_da_imagem().is_some()).map(|c| (c.id, p.volta))).flatten();
+    if let Some((id, volta)) = c {
+        fechar();
+        copiados::colar_texto(id, volta);
     }
 }
 
@@ -219,7 +233,7 @@ impl Painel {
         let k = crate::vidro_solto::regua(tela);
         let tamanho = (LARGURA * k, (TITULO + LINHA * LINHAS as f32 + RODAPE) * k);
         let s = Solto::novo(&Feitio { classe: w!("matrix-copiados"), titulo: w!("O que foi copiado"), procedimento: Some(procedimento), sem_frente: false }, tela, tamanho, 0.)?;
-        let mut p = Painel { s, lista: copiados::lista(), foco: 0, topo: 0, sobre: None, apertou: None, recado: "", controle: crate::mouse_controle::controle_em_uso(), volta, aberto_em: Instant::now() };
+        let mut p = Painel { s, busca: String::new(), meia: 0, lista: copiados::lista(), foco: 0, topo: 0, sobre: None, apertou: None, recado: "", controle: crate::mouse_controle::controle_em_uso(), volta, aberto_em: Instant::now() };
         p.repintar();
         Ok(p)
     }
@@ -227,10 +241,41 @@ impl Painel {
     fn reler(&mut self) {
         // O foco segue a mesma cópia; se ela saiu, fica no lugar dela a que veio depois.
         let id = self.lista.get(self.foco).map(|c| c.id);
-        self.lista = copiados::lista();
+        self.lista = self.achados();
         self.foco = self.lista.iter().position(|c| Some(c.id) == id).unwrap_or(self.foco).min(self.lista.len().saturating_sub(1));
         self.sobre = None;
         self.a_vista_o_foco();
+        self.repintar();
+    }
+
+    fn achados(&self) -> Vec<Copiado> {
+        let mut v = copiados::lista();
+        let b = copiados::simples(&self.busca);
+        v.retain(|c| c.tem(&b));
+        v
+    }
+
+    /// Cada letra digitada aperta a busca; a tecla de apagar tira uma.
+    fn escrever(&mut self, u: u16) {
+        let meia = std::mem::take(&mut self.meia);
+        match u {
+            8 => drop(self.busca.pop()),
+            0xD800..=0xDBFF => return self.meia = u,
+            _ => {
+                let v = if (0xDC00..=0xDFFF).contains(&u) { vec![meia, u] } else { vec![u] };
+                let Some(Ok(c)) = char::decode_utf16(v).next() else { return };
+                if c.is_control() || self.busca.chars().count() >= 60 || c == ' ' && self.busca.is_empty() {
+                    return;
+                }
+                self.busca.push(c);
+            }
+        }
+        self.buscar();
+    }
+    fn buscar(&mut self) {
+        self.recado = "";
+        self.lista = self.achados();
+        (self.foco, self.topo, self.sobre) = (0, 0, None);
         self.repintar();
     }
 
@@ -258,10 +303,15 @@ impl Painel {
         rect(self.s.lugar().w - 186. * k, 10. * k, 172. * k, 30. * k)
     }
 
+    /// "Apagar tudo" leva até o que a busca esconde: no meio de uma, não aparece.
+    fn pode_tudo(&self) -> bool {
+        !self.lista.is_empty() && self.busca.is_empty()
+    }
+
     /// O ponto, na janela.
     fn em(&self, p: (f32, f32)) -> Option<Onde> {
         let (p, w, k) = (self.s.na_folha(p), self.s.lugar().w, self.s.k);
-        if !self.lista.is_empty() && dentro(&self.botao_de_tudo(), p) {
+        if self.pode_tudo() && dentro(&self.botao_de_tudo(), p) {
             return Some(Onde::Tudo);
         }
         let i = self.a_vista().find(|i| dentro(&linha(w, i - self.topo, k), p))?;
@@ -303,15 +353,19 @@ impl Painel {
                     p.image_at(&b, r.x.round(), r.y.round());
                 }
             };
-            letra(p, s.fontes.normal, "O que foi copiado", rect(20. * k, 4. * k, w * 0.5, TITULO * k), texto);
-            if ha {
+            let titulo = if self.busca.is_empty() { "O que foi copiado".to_string() } else { format!("Buscar: {}▏", self.busca) };
+            letra(p, s.fontes.normal, &titulo, rect(20. * k, 4. * k, w * 0.5, TITULO * k), texto);
+            if ha && !self.busca.is_empty() {
+                // A busca aberta toma o lugar do botão.
+            } else if ha {
                 p.fill(tudo, 9. * k, Color::WHITE.alpha(0.07));
                 let nome = if fixos == 0 || fixos == self.lista.len() { "Apagar tudo" } else { "Apagar os não fixados" };
                 if let Some(b) = crate::barra_vidro::escrever(s.fontes.pequena, nome, tudo.w as i32, tudo.h as i32, texto, true) {
                     p.image_at(&b, tudo.x.round(), tudo.y.round());
                 }
             } else {
-                letra_assim(p, s.fontes.normal, "Nada guardado ainda.\nO que você copiar aparece aqui, até o Matrix fechar.", rect(20. * k, (TITULO + 12.) * k, w - 40. * k, 80. * k), fraco, DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL);
+                let diz = if self.busca.is_empty() { "Nada guardado ainda.\nO que você copiar aparece aqui, até o Matrix fechar." } else { "Nada do que foi copiado tem isso." };
+                letra_assim(p, s.fontes.normal, diz, rect(20. * k, (TITULO + 12.) * k, w - 40. * k, 80. * k), fraco, DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL);
             }
             for i in self.a_vista() {
                 let (c, l) = (&self.lista[i], linha(w, i - self.topo, k));
@@ -326,7 +380,15 @@ impl Painel {
                         let (fw, fh) = (*mw as f32 * z, *mh as f32 * z);
                         p.points_fit((*mw, *mh, pontos), rect(foto.x, foto.y + (foto.h - fh) / 2., fw, fh), 1.);
                         let tx = foto.x + fw + 14. * k;
-                        letra(p, s.fontes.pequena, &c.mostra.detalhe, rect(tx, l.y, fim - tx, l.h), fraco);
+                        match c.texto_da_imagem() {
+                            None => letra(p, s.fontes.pequena, &c.mostra.detalhe, rect(tx, l.y, fim - tx, l.h), fraco),
+                            // O começo do texto que há nela, em duas linhas.
+                            Some(t) => {
+                                let t: String = t.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect();
+                                letra_assim(p, s.fontes.pequena, &t, rect(tx, l.y + 8. * k, fim - tx, 36. * k), texto, DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL);
+                                letra(p, s.fontes.pequena, &c.mostra.detalhe, rect(tx, l.y + 49. * k, fim - tx, 18. * k), fraco);
+                            }
+                        }
                     }
                     None => {
                         letra_assim(p, s.fontes.normal, &c.mostra.texto, rect(x, l.y + 8. * k, fim - x, 40. * k), texto, DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL);
@@ -347,10 +409,14 @@ impl Painel {
                 let y = TITULO * k + (alto - pega) * self.topo as f32 / (self.lista.len() - LINHAS) as f32;
                 p.fill(rect(w - 7. * k, y, 3. * k, pega), 1.5 * k, Color::WHITE.alpha(0.3));
             }
+            let com_texto = self.lista.get(self.foco).is_some_and(|c| c.texto_da_imagem().is_some());
             let pe = match self.recado {
-                "" if !ha => "Senhas dos gerenciadores não são guardadas",
+                "" if !ha && self.busca.is_empty() => "Senhas dos gerenciadores não são guardadas",
+                "" if self.controle && com_texto => "A: colar   Menu: colar o texto   Y: fixar   X: apagar",
                 "" if self.controle => "A: colar   Y: fixar   X: apagar   B: voltar",
-                "" => "Enter: colar   F: fixar   Delete: apagar   Esc: voltar",
+                "" if !ha => "Esc: limpar a busca",
+                "" if com_texto => "Enter: colar   F3: colar o texto   F2: fixar   Del: apagar",
+                "" => "Digite para achar   Enter: colar   F2: fixar   Del: apagar",
                 r => r,
             };
             letra(p, s.fontes.pequena, pe, rect(20. * k, h - RODAPE * k, w - 110. * k, (RODAPE - 6.) * k), fraco);
@@ -374,7 +440,8 @@ unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
             return DefWindowProcW(h, m, wp, lp);
         }
         WM_CLOSE => fechar(),
-        _ if !aberto() && matches!(m, WM_KEYDOWN | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE | WM_MOUSEWHEEL) => {}
+        _ if !aberto() && matches!(m, WM_KEYDOWN | WM_CHAR | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE | WM_MOUSEWHEEL) => {}
+        WM_CHAR => drop(com(|p| p.escrever(wp.0 as u16))),
         WM_KEYDOWN => {
             let repetida = lp.0 >> 30 & 1 == 1;
             com(|p| p.controle = false);
@@ -389,10 +456,24 @@ unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
                 VK_NEXT => andar(LINHAS as i32),
                 VK_HOME => andar(-10_000),
                 VK_END => andar(10_000),
-                VK_ESCAPE => fechar(),
+                // O primeiro limpa a busca; o segundo fecha.
+                VK_ESCAPE => {
+                    let limpou = com(|p| {
+                        let ha = !p.busca.is_empty();
+                        if ha {
+                            p.busca.clear();
+                            p.buscar();
+                        }
+                        ha
+                    });
+                    if limpou != Some(true) {
+                        fechar();
+                    }
+                }
                 VK_RETURN if !repetida => usar(foco().map(Onde::Item)),
                 VK_DELETE if !repetida => usar(foco().map(Onde::Apagar)),
-                VK_F if !repetida => usar(foco().map(Onde::Fixar)),
+                VK_F2 if !repetida => usar(foco().map(Onde::Fixar)),
+                VK_F3 if !repetida => colar_so_o_texto(),
                 _ => {}
             }
         }

@@ -482,9 +482,11 @@ fn itens(ui: &UiState, lib: Option<&Library>, qual: Botao) -> Vec<Item> {
                     let mut i = item(Selo::Arte(ui.ps5.disco_da_musica), &m.titulo, guia(DoGuia::Musica(0))).sub(m.artista.clone()).secao(if m.tocando { "Tocando agora" } else { "Em pausa" });
                     i.l.alta = true;
                     v.push(i);
+                    if ui.letra_musica && !m.verso.is_empty() { v.push(nota(&m.verso)); }
                     v.push(if m.tocando { item(I(ic::PAUSA), "Pausar", guia(DoGuia::Musica(0))) } else { item(I(ic::TOCAR), "Tocar", guia(DoGuia::Musica(0))) });
                     v.push(item(I(ic::PROXIMA), "Próxima", guia(DoGuia::Musica(1))));
                     v.push(item(I(ic::ANTERIOR), "Anterior", guia(DoGuia::Musica(-1))));
+                    v.push(item(I(ic::NOTA), "Letra da música", guia(DoGuia::Letra)).liga(ui.letra_musica).explica("Ligada, o nome da música e o do artista vão para o lrclib.net, que tem as letras."));
                 }
                 None => v.push(nota("Nada tocando agora").secao("Tocando agora")),
             }

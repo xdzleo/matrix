@@ -58,6 +58,55 @@ fn a_repetida_sobe_e_a_fixada_nao_sai() {
 }
 
 #[test]
+fn a_busca_nao_liga_para_acento_nem_ordem() {
+    let c = texto("A Ação do Relatório\r\nde VENDAS");
+    assert!(c.tem("acao") && c.tem(&simples("VENDAS relatório")) && c.tem("") && !c.tem("compras"));
+    let i = unsafe { montar(vec![(DIB, dib(64, 64))]) }.unwrap();
+    assert!(i.texto_da_imagem().is_none() && !i.tem("nota"));
+    i.lido.set("Nota Fiscal".into()).unwrap();
+    assert!(i.tem("nota fiscal") && i.texto_da_imagem() == Some("Nota Fiscal"));
+    // Copiada de novo, não é lida de novo.
+    let mut v = vec![i];
+    entrar(&mut v, unsafe { montar(vec![(DIB, dib(64, 64))]) }.unwrap());
+    assert!(v.len() == 1 && v[0].texto_da_imagem() == Some("Nota Fiscal"));
+}
+
+/// Desenha um texto e pede ao Windows que o leia. Sem idioma instalado para isso, não há o que provar.
+#[test]
+fn o_windows_le_o_texto_de_uma_imagem() {
+    let (w, h) = (900, 160);
+    let b = unsafe {
+        let info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: 40, biWidth: w, biHeight: h, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
+        let mut p = std::ptr::null_mut();
+        let folha = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut p, None, 0).unwrap();
+        let dc = CreateCompatibleDC(None);
+        let antes = SelectObject(dc, folha);
+        let _ = PatBlt(dc, 0, 0, w, h, WHITENESS);
+        let fonte = CreateFontW(-64, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0, w!("Segoe UI"));
+        let era = SelectObject(dc, fonte);
+        let _ = TextOutW(dc, 20, 30, &"MATRIX 2027 TESTE".encode_utf16().collect::<Vec<_>>());
+        let _ = GdiFlush();
+        let mut v = std::slice::from_raw_parts(&info.bmiHeader as *const _ as *const u8, 40).to_vec();
+        v.extend_from_slice(std::slice::from_raw_parts(p as *const u8, (w * h * 4) as usize));
+        SelectObject(dc, era);
+        SelectObject(dc, antes);
+        let _ = (DeleteObject(fonte), DeleteObject(folha), DeleteDC(dc));
+        v
+    };
+    // Numa thread sem janela, como de verdade.
+    let r = std::thread::spawn(move || {
+        let t = Instant::now();
+        let r = super::texto::leitor().map(|l| super::texto::ler(&l, &b));
+        eprintln!("ler uma imagem de {w}x{h}: {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+        r
+    }).join().unwrap();
+    match r {
+        None => eprintln!("este Windows não tem leitor de texto"),
+        Some(s) => assert!(s.as_deref().is_some_and(|s| s.contains("2027")), "{s:?}"),
+    }
+}
+
+#[test]
 fn o_resumo_de_um_texto() {
     assert_eq!(resumo(&utf16("  um\r\n\r\n\tdois   três ")), ("um dois três".into(), "21 letras".into()));
     assert_eq!(resumo(&utf16(" \n ")).0, "(só espaços)");

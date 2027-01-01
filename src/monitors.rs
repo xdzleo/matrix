@@ -156,6 +156,73 @@ pub fn modelo_de(id: &str) -> Option<&str> {
     (b.len() == 7 && b[..3].iter().all(u8::is_ascii_alphabetic) && b[3..].iter().all(u8::is_ascii_hexdigit)).then_some(modelo)
 }
 
+/// O NÚMERO DE SÉRIE DA TELA, que ela mesma diz (o EDID) e o Windows guarda até com ela desligada. O caminho
+/// muda ao trocar de porta; este não. `None`: a tela não tem um que sirva.
+/// A leitura do EDID segue a do DeskBox (GPL-3.0, Tianyu Zhu), em `MonitorHardwareIdentity.cs`.
+pub fn serie_de(id: &str) -> Option<String> {
+    use std::collections::HashMap;
+    // O EDID de um caminho não muda, e quem pergunta pode ser o desenho, a cada quadro.
+    static LIDAS: std::sync::Mutex<Option<HashMap<String, Option<String>>>> = std::sync::Mutex::new(None);
+    let mut lidas = LIDAS.lock().unwrap_or_else(|e| e.into_inner());
+    lidas.get_or_insert_with(HashMap::new).entry(id.to_string()).or_insert_with(|| serie_do_edid(&edid_de(id)?)).clone()
+}
+
+fn edid_de(id: &str) -> Option<Vec<u8>> {
+    use windows::Win32::System::Registry::*;
+    modelo_de(id)?;
+    let partes: Vec<&str> = id.split('#').collect();
+    if partes.len() != 4 || partes[1].is_empty() || partes[2].is_empty() || partes[1..3].iter().any(|p| p.contains(['\\', '/'])) {
+        return None;
+    }
+    let chave = wide(&format!(r"SYSTEM\CurrentControlSet\Enum\DISPLAY\{}\{}\Device Parameters", partes[1], partes[2]));
+    let mut b = vec![0u8; 1024];
+    let mut n = b.len() as u32;
+    let nome = wide("EDID");
+    let r = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, windows::core::PCWSTR(chave.as_ptr()), windows::core::PCWSTR(nome.as_ptr()), RRF_RT_REG_BINARY, None, Some(b.as_mut_ptr().cast()), Some(&mut n)) };
+    r.is_ok().then(|| {
+        b.truncate(n as usize);
+        b
+    })
+}
+
+/// O fabricante, o modelo e o número de série de um EDID inteiro.
+fn serie_do_edid(edid: &[u8]) -> Option<String> {
+    let bloco = edid.get(..128)?;
+    let certo = bloco.starts_with(&[0, 255, 255, 255, 255, 255, 255, 0]) && (bloco[8] | bloco[9]) != 0 && bloco.iter().fold(0u8, |a, b| a.wrapping_add(*b)) == 0;
+    if !certo {
+        return None;
+    }
+    let n = u32::from_le_bytes(bloco[12..16].try_into().ok()?);
+    let mut serie = (n != 0 && n != u32::MAX).then(|| format!("{n:08X}"));
+    // O número escrito, num dos quatro quadros do fim. Zeros ou lixo não separam uma tela da outra.
+    for quadro in bloco[54..126].chunks_exact(18).filter(|q| q.starts_with(&[0, 0, 0, 0xff, 0])) {
+        let texto: String = quadro[5..].iter().map(|b| *b as char).collect();
+        let texto = texto.trim_matches(['\0', ' ', '\n', '\r']);
+        if texto.chars().any(|c| c.is_ascii_alphanumeric() && c != '0') && texto.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            serie = Some(format!("{}/{texto}", serie.unwrap_or_default()));
+            break;
+        }
+    }
+    serie.map(|s| format!("{:02X}{:02X}{:02X}{:02X}:{s}", bloco[8], bloco[9], bloco[10], bloco[11]))
+}
+
+/// Qual destas é a tela guardada como `id`, agora com outro caminho: a do mesmo número de série, ou a única do
+/// mesmo modelo que ninguém mais guarda (`livre`), se uma das duas não diz o número.
+pub fn a_mesma(id: &str, ligadas: &[(&str, bool)], serie: impl Fn(&str) -> Option<String>) -> Option<usize> {
+    let unica = |serve: &dyn Fn(usize) -> bool| {
+        let mut v = (0..ligadas.len()).filter(|i| serve(*i));
+        v.next().filter(|_| v.next().is_none())
+    };
+    let dela = serie(id);
+    if dela.is_some() {
+        if let Some(i) = unica(&|i| serie(ligadas[i].0) == dela) {
+            return Some(i);
+        }
+    }
+    let modelo = modelo_de(id)?;
+    unica(&|i| ligadas[i].1 && modelo_de(ligadas[i].0).is_some_and(|m| m.eq_ignore_ascii_case(modelo)) && (dela.is_none() || serie(ligadas[i].0).is_none()))
+}
+
 /// Os monitores ligados, o principal primeiro.
 pub fn list() -> Vec<Monitor> {
     unsafe extern "system" fn visit(monitor: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
@@ -226,6 +293,12 @@ pub fn index_of(monitors: &[Monitor], id: &str) -> Option<usize> {
 /// Duas iguais não se adivinham.
 pub fn escolhida(monitors: &[Monitor], id: &str) -> Option<usize> {
     monitors.iter().position(|m| m.e_a(id)).or_else(|| {
+        // Entre duas do mesmo modelo, o número de série diz qual.
+        if let Some(s) = serie_de(id) {
+            if let Some(i) = monitors.iter().position(|m| !m.ausente && std::iter::once(&m.id).chain(&m.iguais).any(|i| serie_de(i).as_ref() == Some(&s))) {
+                return Some(i);
+            }
+        }
         let modelo = modelo_de(id)?;
         let mut do_modelo = (0..monitors.len()).filter(|&i| {
             let m = &monitors[i];
@@ -727,6 +800,39 @@ mod tests {
         assert_eq!(escolhida(&[mesa.clone(), nova.clone(), outra], gravada), None, "duas do mesmo modelo");
         assert_eq!(escolhida(&[mesa, nova, tela(gravada, false)], gravada), Some(2), "a exata ganha");
         assert_eq!(escolhida(&[tela(r"\\.\DISPLAY1", true)], r"\\.\DISPLAY2"), None);
+    }
+
+    #[test]
+    fn o_numero_de_serie_acha_a_tela_em_outra_porta() {
+        let edid = |n: u32, texto: &str| {
+            let mut b = vec![0u8; 128];
+            b[..8].copy_from_slice(&[0, 255, 255, 255, 255, 255, 255, 0]);
+            b[8..12].copy_from_slice(&[0x4c, 0x2d, 0xb7, 0x78]);
+            b[12..16].copy_from_slice(&n.to_le_bytes());
+            b[54..59].copy_from_slice(&[0, 0, 0, 0xff, 0]);
+            b[59..72].fill(b' ');
+            b[59..59 + texto.len()].copy_from_slice(texto.as_bytes());
+            b[127] = b[..127].iter().fold(0u8, |a, x| a.wrapping_sub(*x));
+            b
+        };
+        assert_eq!(serie_do_edid(&edid(7, "H4ZT5\n")).as_deref(), Some("4C2DB778:00000007/H4ZT5"));
+        assert_eq!(serie_do_edid(&edid(7, "0000")).as_deref(), Some("4C2DB778:00000007"));
+        assert_eq!(serie_do_edid(&edid(0, "")), None, "sem número nenhum");
+        let mut torto = edid(7, "A");
+        torto[127] ^= 1;
+        assert!(serie_do_edid(&torto).is_none() && serie_do_edid(&torto[..90]).is_none());
+
+        let id = |uid: u32| format!(r"\\?\DISPLAY#SAM78B7#5&31df0dc&0&UID{uid}#{{e6}}");
+        let (velha, um, dois) = (id(1), id(2), id(3));
+        let series = |s: &str| if s == velha || s == dois { Some("x".to_string()) } else { Some("y".into()) };
+        // Duas do mesmo modelo: o número separa, mesmo com a certa já em uso.
+        assert_eq!(a_mesma(&velha, &[(&um, true), (&dois, false)], series), Some(1));
+        assert_eq!(a_mesma(&velha, &[(&um, true)], series), None, "a do lado é outra tela");
+        let nada = |_: &str| None;
+        assert_eq!(a_mesma(&velha, &[(&um, true)], nada), Some(0), "sem número, a única do modelo");
+        assert_eq!(a_mesma(&velha, &[(&um, false)], nada), None, "mas não a que já é de outra");
+        assert_eq!(a_mesma(&velha, &[(&um, true), (&dois, true)], nada), None);
+        assert_eq!(a_mesma("tela0", &[("tela1", true)], nada), None);
     }
 
     #[test]

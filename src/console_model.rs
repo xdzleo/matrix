@@ -56,6 +56,8 @@ pub enum DoGuia {
     MicNivel(i8),
     /// A música que toca no PC: 0 toca ou pausa, 1 a próxima, -1 a anterior.
     Musica(i8),
+    /// Ligar ou desligar a letra da música (ver `letra`).
+    Letra,
     /// Abrir a última captura.
     Foto,
     /// A ordem da barra mudou: gravar.

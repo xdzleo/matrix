@@ -53,6 +53,8 @@ enum Onde {
     Livre(Casa),
     Pasta(String, PathBuf),
     Lixeira(String),
+    /// Numa caixa: a pasta dela, ou a da área se ela só junta ícones.
+    Caixa(u32, Option<PathBuf>),
 }
 struct Vindo {
     itens: Vec<PathBuf>,
@@ -68,6 +70,10 @@ impl Area {
         Some(match coisa {
             Some(c) if c.especial == Some(LIXEIRA) => Onde::Lixeira(c.chave.clone()),
             Some(c) if c.pasta => Onde::Pasta(c.chave.clone(), c.caminho.clone()),
+            _ if self.caixa_em(t, aqui).is_some() => {
+                let id = self.caixa_em(t, aqui)?;
+                Onde::Caixa(id, self.pasta_da(id))
+            }
             _ => {
                 let (c, l) = self.grades.get(t)?.casa_em(aqui.0 as f32, aqui.1 as f32);
                 Onde::Livre(Casa { tela: t, c, l })
@@ -102,9 +108,9 @@ fn efeito(v: &Vindo, onde: &Onde, pessoa: Option<&Path>, teclas: (bool, bool), d
     let em = |p: &Path| if v.por_nascer { deixa & COPIAR } else if v.itens.is_empty() { 0 } else { arrasto::efeito(&v.itens, p, teclas, deixa) };
     match onde {
         // Os daqui só mudam de casa.
-        Onde::Livre(_) if levando() => MOVER,
-        Onde::Livre(_) => pessoa.map_or(0, em),
-        Onde::Pasta(_, p) => em(p),
+        Onde::Livre(_) | Onde::Caixa(_, None) if levando() => MOVER,
+        Onde::Livre(_) | Onde::Caixa(_, None) => pessoa.map_or(0, em),
+        Onde::Pasta(_, p) | Onde::Caixa(_, Some(p)) => em(p),
         Onde::Lixeira(_) if v.itens.is_empty() => 0,
         Onde::Lixeira(_) => deixa & MOVER,
     }
@@ -122,7 +128,12 @@ impl Alvo {
         let v = self.vindo.borrow();
         com(|a| {
             let onde = a.onde_cai(self.h, p)?;
-            let e = efeito(v.as_ref()?, &onde, da_pessoa(a).as_deref(), teclas_de(teclas), deixa);
+            let mut e = efeito(v.as_ref()?, &onde, da_pessoa(a).as_deref(), teclas_de(teclas), deixa);
+            // Da pasta de uma caixa para a área, o arquivo sai do lugar: vale o que valeria entre duas pastas.
+            let de_fora = if levando() && matches!(onde, Onde::Livre(_) | Onde::Caixa(_, None)) { a.de_fora() } else { Vec::new() };
+            if let Some(p) = da_pessoa(a).filter(|_| !de_fora.is_empty()) {
+                e = arrasto::efeito(&de_fora, &p, teclas_de(teclas), deixa);
+            }
             Some((onde, e))
         }).flatten()
     }
@@ -194,7 +205,7 @@ impl IDropTarget_Impl for Alvo_Impl {
             if nossa {
                 // Numa casa, já mudou de lugar; numa pasta ou na Lixeira, volta o que fazer.
                 if let Some(mut q) = com(|a| a.soltar_em(POINT { x: p.x, y: p.y })).flatten() {
-                    if ef == COPIAR && matches!(onde, Onde::Pasta(..)) {
+                    if ef == COPIAR && q.fazer == Fazer::Mover {
                         q.fazer = Fazer::Copiar;
                     }
                     pedir(q);
@@ -204,10 +215,15 @@ impl IDropTarget_Impl for Alvo_Impl {
             }
             let (fazer, para) = match onde {
                 Onde::Lixeira(_) => (Fazer::Lixeira, PathBuf::new()),
-                Onde::Pasta(_, p) => (if ef == MOVER { Fazer::Mover } else { Fazer::Copiar }, p),
-                Onde::Livre(casa) => {
+                Onde::Pasta(_, p) | Onde::Caixa(_, Some(p)) => (if ef == MOVER { Fazer::Mover } else { Fazer::Copiar }, p),
+                Onde::Livre(_) | Onde::Caixa(..) => {
                     let Some(p) = com(|a| {
-                        a.perto = Some((casa, Instant::now() + Duration::from_secs(3600)));
+                        let ate = Instant::now() + Duration::from_secs(3600);
+                        (a.perto, a.cx.perto) = match onde {
+                            Onde::Livre(casa) => (Some((casa, ate)), None),
+                            Onde::Caixa(id, _) => (Some((a.casa_do_foco(), ate)), Some((id, ate))),
+                            _ => (None, None),
+                        };
                         da_pessoa(a)
                     }).flatten() else { return Ok(()) };
                     (if ef == MOVER { Fazer::Mover } else { Fazer::Copiar }, p)

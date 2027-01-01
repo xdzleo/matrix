@@ -269,7 +269,7 @@ fn a_pintura_mostra_tudo() {
     };
     a.escolher(&chave(&r, "Um nome comprido demais para caber em duas linhas embaixo do ícone.txt"), false, false);
     a.focar(a.escolhidos.iter().next().cloned(), true);
-    a.laco = Some(Laco { tela: 0, de: (900, 300), ate: (1300, 700), antes: HashSet::new() });
+    a.laco = Some(Laco { tela: 0, de: (900, 300), ate: (1300, 700), antes: HashSet::new(), caixa: None });
     let f = foto(&a, 0);
     let mexidos = |q: RECT| (q.top..q.bottom).flat_map(|y| (q.left..q.right).map(move |x| ((y * 1920 + x) * 4) as usize)).filter(|i| f.2[*i..i + 3] != lisa.2[*i..i + 3]).count();
     for c in &a.coisas {
@@ -287,6 +287,190 @@ fn a_pintura_mostra_tudo() {
     });
     if let Some(d) = std::env::var_os("MATRIX_FOTO") {
         std::fs::write(Path::new(&d).join("area.png"), crate::cartuchos_arte::png(f.0, f.1, &f.2)).unwrap();
+    }
+}
+
+/// Leva de um ponto a outro, como o mouse, na mesma tela.
+fn arrastar(a: &mut Area, de: (i32, i32), para: (i32, i32)) -> Option<acoes::Pedido> {
+    a.desceu(0, de, false, false);
+    if let Some(x) = &mut a.arrasto {
+        x.andou = true;
+    }
+    a.moveu(0, para);
+    a.subiu(0, para)
+}
+
+fn ler_a_pasta(a: &mut Area, p: &Path) {
+    let v = motor::ler_em(&Escolhas { especiais: [false; 5], ..escolhas() }, vec![p.into()]);
+    a.chegou_caixa(motor::chave_de(p), v);
+    a.cx = {
+        let mut cx = std::mem::take(&mut a.cx);
+        cx.largar_vigias();
+        cx
+    };
+}
+
+fn caixa_no_meio(a: &Area, id: u32) -> (RECT, (i32, i32)) {
+    let (_, r) = a.lugar_do_titulo(id).unwrap();
+    (r, ((r.left + r.right) / 2, (r.top + r.bottom) / 2))
+}
+
+#[test]
+fn a_caixa_junta_e_devolve() {
+    use super::caixas::Dentro;
+    let r = com_arquivos("caixa", &["a.txt", "b.txt", "c.txt", "d.txt"]);
+    let mut a = sem_janela(&r, &[(TV, 1.5)]);
+    let k = |n: &str| chave(&r, n);
+    let antes = a.onde.clone();
+    let id = a.nova_caixa(Casa { tela: 0, c: 0, l: 0 }, "Minha".into(), Dentro::Soltos(vec![k("a.txt"), k("b.txt")])).unwrap();
+    // Os dois saem da grade e aparecem nela; ninguém fica embaixo.
+    assert!(!a.onde.contains_key(&k("a.txt")) && a.caixa_de(&k("a.txt")) == Some(id) && a.quadro(&k("b.txt")).is_some());
+    assert!(a.onde.iter().all(|(_, c)| !a.grades[0].tapadas.contains(&(c.c, c.l))));
+    let (t, p) = meio(&a, &k("a.txt"));
+    assert_eq!(a.em(t, p), Some(k("a.txt")));
+    // Um solto entra arrastado, e nenhum arquivo muda de pasta.
+    let (_, de) = meio(&a, &k("c.txt"));
+    assert!(arrastar(&mut a, de, p).is_none());
+    assert_eq!(a.caixa_de(&k("c.txt")), Some(id));
+    assert_eq!(a.cx.nas[&k("c.txt")].1, 0, "entra no lugar em que se soltou");
+    // O retângulo começado fora não pega os da caixa.
+    a.desceu(0, (3000, 1500), false, false);
+    a.moveu(0, (0, 0));
+    assert!(a.escolhidos.contains(&k("d.txt")) && !a.escolhidos.contains(&k("a.txt")));
+    a.subiu(0, (0, 0));
+    // As setas andam dentro dela.
+    a.escolher(&k("c.txt"), false, false);
+    a.focar(Some(k("c.txt")), true);
+    a.andar(1, 0, false, false);
+    assert_eq!(a.foco, Some(k("a.txt")));
+    // Arrastada pelo título, os de dentro vão junto, e os da grade voltam ao que era deles.
+    let (_, titulo) = caixa_no_meio(&a, id);
+    arrastar(&mut a, titulo, (titulo.0 + 1500, titulo.1 + 600));
+    assert!(caixa_no_meio(&a, id).0.left > 1200 && meio(&a, &k("a.txt")).1 .0 > 1200);
+    assert_eq!(a.onde[&k("d.txt")], antes[&k("d.txt")]);
+    // Para fora, volta para a grade onde se soltou.
+    let (_, de) = meio(&a, &k("b.txt"));
+    assert!(arrastar(&mut a, de, (1000, 1700)).is_none());
+    let q = a.quadro(&k("b.txt")).unwrap().1;
+    assert!(a.caixa_de(&k("b.txt")).is_none() && q.left <= 1000 && q.right >= 1000, "{q:?}");
+    // Enrolada, ninguém dela é clicável; o foco pela busca a abre.
+    a.abrir_ou_fechar(id);
+    assert!(a.quadro(&k("a.txt")).is_none() && a.alcanca(&k("a.txt")));
+    a.ir_a(k("a.txt"), false, false);
+    assert!(a.quadro(&k("a.txt")).is_some());
+    // Escondidas, somem com o que têm, e voltam iguais.
+    assert!(a.ver_ou_esconder() && !a.alcanca(&k("a.txt")) && a.cx.lugares.is_empty() && a.escolhidos.is_empty());
+    assert!(a.ver_ou_esconder() && a.quadro(&k("a.txt")).is_some());
+    // O que foi guardado vale na próxima vez.
+    let arq = caixas::Caixas::arquivo(&r.0.join("area.json"));
+    let ate = Instant::now() + Duration::from_secs(5);
+    while (caixas::Caixas::ler(&arq) != a.cx.guardadas || Guardado::ler(&r.0.join("area.json")) != a.guardado) && Instant::now() < ate {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let b = sem_janela(&r, &[(TV, 1.5)]);
+    assert!(b.onde == a.onde && b.cx.nas == a.cx.nas && b.cx.lugares == a.cx.lugares);
+    // Desfeita, eles voltam para a casa que tinham.
+    a.desfazer_caixa(id);
+    assert!(a.cx.guardadas.v.is_empty() && a.onde[&k("a.txt")] == antes[&k("a.txt")] && r.0.join("pessoa").join("a.txt").exists());
+}
+
+#[test]
+fn a_caixa_de_uma_pasta_mostra_o_que_ha_nela() {
+    use super::caixas::Dentro;
+    let r = com_arquivos("caixapasta", &["a.txt", "b.txt"]);
+    let fora = r.0.join("Fotos");
+    std::fs::create_dir_all(&fora).unwrap();
+    for i in 0..40 {
+        std::fs::write(fora.join(format!("f{i:02}.txt")), b"x").unwrap();
+    }
+    let mut a = sem_janela(&r, &[(TV, 1.5)]);
+    let (soltos, f) = (a.onde.len(), |i: usize| motor::chave_de(&fora.join(format!("f{i:02}.txt"))));
+    let id = a.nova_caixa(Casa { tela: 0, c: 8, l: 1 }, "Fotos".into(), Dentro::Pasta(fora.clone())).unwrap();
+    assert_eq!(a.nova_caixa(Casa { tela: 0, c: 0, l: 1 }, "De novo".into(), Dentro::Pasta(fora.clone())), Some(id), "uma por pasta");
+    ler_a_pasta(&mut a, &fora);
+    assert!(a.onde.len() == soltos && a.caixa_de(&f(0)) == Some(id));
+    // Só os que cabem aparecem; a roda e as setas mostram os outros, e ela nunca rola além do fim.
+    assert!(a.quadro(&f(0)).is_some() && a.quadro(&f(39)).is_none());
+    let (_, p) = meio(&a, &f(0));
+    assert!(a.rodar(0, p, -120 * 100) && a.quadro(&f(39)).is_some() && a.quadro(&f(0)).is_none());
+    assert_eq!(a.em(0, caixa_no_meio(&a, id).1), None, "o que rolou para baixo do título não é clicado");
+    a.focar(Some(f(39)), true);
+    for _ in 0..13 {
+        a.andar(0, -1, false, false);
+    }
+    assert_eq!(a.foco, Some(f(0)));
+    assert!(a.quadro(&f(0)).is_some());
+    // Tudo, dentro dela, é só dela.
+    let alvo = meio(&a, &f(0)).1;
+    // Um da área solto nela vai para a pasta; um dela solto na área vem para a área.
+    let (_, de) = meio(&a, &chave(&r, "a.txt"));
+    let q = arrastar(&mut a, de, alvo).unwrap();
+    assert!(q.fazer == Fazer::Mover && q.para == fora && q.itens == [r.0.join("pessoa").join("a.txt")]);
+    let q = arrastar(&mut a, alvo, (900, 1500)).unwrap();
+    assert!(q.fazer == Fazer::Mover && q.para == r.0.join("pessoa") && q.itens == [fora.join("f00.txt")]);
+    assert!(arrastar(&mut a, alvo, (alvo.0 + 20, alvo.1 + 10)).is_none(), "dentro da própria pasta não é nada");
+    // Um arquivo que sai da pasta sai da caixa, e a que não abre diz isso sem perder a caixa.
+    std::fs::remove_file(fora.join("f00.txt")).unwrap();
+    ler_a_pasta(&mut a, &fora);
+    assert!(a.caixa_de(&f(0)).is_none() && a.caixa_de(&f(1)) == Some(id));
+    a.chegou_caixa(motor::chave_de(&fora), None);
+    assert!(a.caixa_de(&f(1)).is_none() && a.cx.lugares.len() == 1 && a.onde.len() == soltos);
+    a.desfazer_caixa(id);
+    assert!(a.coisas.len() == soltos && fora.join("f01.txt").exists());
+}
+
+/// MATRIX_FOTO=pasta: grava as caixas pintadas, para olhar.
+#[test]
+fn a_pintura_das_caixas() {
+    use super::caixas::Dentro;
+    let r = com_arquivos("pinturacaixa", &["Relatório.pdf", "a.txt", "b.txt", "c.zip", "Um nome comprido demais.docx"]);
+    let fora = r.0.join("Projetos");
+    std::fs::create_dir_all(&fora).unwrap();
+    for i in 0..20 {
+        std::fs::write(fora.join(format!("Arquivo {i:02}.{}", ["txt", "pdf", "json"][i % 3])), b"x").unwrap();
+    }
+    let mut a = sem_janela(&r, &[(RECT { right: 1920, bottom: 1080, ..Default::default() }, 1.5)]);
+    let p = papel_de_teste(&r, a.telas[0].r);
+    a.telas[0].pintura = papel::ler(&p);
+    a.telas[0].papel = Some(p);
+    a.acertar_seta();
+    let da = |c, l| Casa { tela: 0, c, l };
+    let uma = a.nova_caixa(da(2, 0), "Trabalho".into(), Dentro::Soltos(vec![chave(&r, "a.txt"), chave(&r, "Relatório.pdf"), chave(&r, "Um nome comprido demais.docx")])).unwrap();
+    let outra = a.nova_caixa(da(6, 0), "Projetos".into(), Dentro::Pasta(fora.clone())).unwrap();
+    let vazia = a.nova_caixa(da(2, 4), "Vazia".into(), Dentro::Soltos(Vec::new())).unwrap();
+    ler_a_pasta(&mut a, &fora);
+    a.rodar(0, caixa_no_meio(&a, outra).1, -60);
+    esperar_icones(&a);
+    let f = foto(&a, 0);
+    // O que rolou não pinta por cima do título nem para fora dela.
+    let sem = {
+        let v = std::mem::take(&mut a.coisas);
+        let f = foto(&a, 0);
+        a.coisas = v;
+        f
+    };
+    let (t, _) = caixa_no_meio(&a, outra);
+    let muda = |x: i32, y: i32| f.2[((y * 1920 + x) * 4) as usize..][..3] != sem.2[((y * 1920 + x) * 4) as usize..][..3];
+    assert!((t.top..t.bottom).all(|y| (t.left..t.right).all(|x| !muda(x, y))), "o título ficou limpo");
+    assert!((t.bottom + 10..t.bottom + 200).any(|y| (t.left..t.right).any(|x| muda(x, y))), "e os ícones aparecem");
+    for id in [uma, outra, vazia] {
+        assert!(a.nome_da_caixa(id).is_some());
+    }
+    // Um pedaço sozinho é igual ao mesmo pedaço da tela inteira.
+    let q = RECT { left: t.left - 31, top: t.top - 9, right: t.left + 200, bottom: t.top + 300 };
+    a.pintar(0, q, |p, x, y, alto| {
+        let w = p.w;
+        for (i, v) in p.px()[..(w * alto) as usize].iter().enumerate() {
+            let j = (((y + i as i32 / w) * 1920 + x + i as i32 % w) * 4) as usize;
+            assert_eq!([(v >> 16) as u8, (v >> 8) as u8, *v as u8], f.2[j..j + 3]);
+        }
+    });
+    if let Some(d) = std::env::var_os("MATRIX_FOTO") {
+        std::fs::write(Path::new(&d).join("caixas.png"), crate::cartuchos_arte::png(f.0, f.1, &f.2)).unwrap();
+        a.abrir_ou_fechar(uma);
+        esperar_icones(&a);
+        let f = foto(&a, 0);
+        std::fs::write(Path::new(&d).join("caixas-enrolada.png"), crate::cartuchos_arte::png(f.0, f.1, &f.2)).unwrap();
     }
 }
 
@@ -503,6 +687,94 @@ fn a_area_de_verdade() {
         eprintln!("parada por 15 s: {:.3} ms de processador por segundo", regua(15_000));
         desmontar();
         assert!(!IsWindow(h).as_bool());
+    }
+}
+
+/// Espiar com janelas de verdade: a foto, o texto e um arquivo qualquer, pelas teclas. MATRIX_FOTO=pasta grava.
+#[test]
+#[ignore = "só na área de trabalho separada"]
+fn espiar_de_verdade() {
+    assert!(std::env::var_os("MATRIX_AREA_SEPARADA").is_some(), "rode por scripts/area-separada.py");
+    let r = com_arquivos("espiar", &["c.zip"]);
+    let pessoa = r.0.join("pessoa");
+    papel_de_teste(&r, TV);
+    std::fs::copy(r.0.join("papel.png"), pessoa.join("a.png")).unwrap();
+    std::fs::write(pessoa.join("b.txt"), "Primeira linha: ação\r\nSegunda linha\r\n".repeat(40)).unwrap();
+    std::fs::write(pessoa.join("quebrada.png"), b"isto nao e uma imagem").unwrap();
+    unsafe {
+        let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        montar(Area::nova(Some(r.pastas()), r.0.join("area.json"))).unwrap();
+        let k = |n: &str| motor::chave_de(&pessoa.join(n));
+        let t = Instant::now();
+        while com(|a| a.a_vista && a.alcanca(&k("a.png"))) != Some(true) {
+            assert!(t.elapsed() < Duration::from_secs(20));
+            bombear(5);
+        }
+        let h = com(|a| a.telas[0].hwnd).unwrap();
+        let espaco = || SendMessageW(h, WM_KEYDOWN, WPARAM(VK_SPACE.0 as usize), LPARAM(0));
+        let mut tamanhos = Vec::new();
+        for n in ["a.png", "b.txt", "quebrada.png", "c.zip"] {
+            com(|a| a.ir_a(k(n), false, false));
+            let t = Instant::now();
+            espaco();
+            assert!(espiar::aberta(), "{n}");
+            let mut foto = None;
+            while t.elapsed() < Duration::from_secs(5) {
+                foto = espiar::retrato().filter(|f| f.0 > 50);
+                if foto.is_some() {
+                    break;
+                }
+                bombear(2);
+            }
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            bombear(600);
+            let foto = foto.and_then(|_| espiar::retrato()).expect(n);
+            eprintln!("espiar {n}: {ms:.0} ms, {}x{}", foto.0, foto.1);
+            tamanhos.push((foto.0, foto.1));
+            if let Some(d) = std::env::var_os("MATRIX_FOTO") {
+                std::fs::write(Path::new(&d).join(format!("espiar-{n}.png")), crate::cartuchos_arte::png(foto.0, foto.1, &foto.2)).unwrap();
+            }
+            espaco();
+            assert!(!espiar::aberta(), "o espaço de novo fecha");
+        }
+        assert_ne!(tamanhos[0], tamanhos[1]);
+        // Um som (mudo, de dois segundos) e, com MATRIX_VIDEO=arquivo sem som, um vídeo: quem toca é o Windows.
+        let mut onda = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\0\x7d\0\0".to_vec();
+        onda.resize(44 + 32_000, 0);
+        let n = (onda.len() as u32 - 8).to_le_bytes();
+        onda[4..8].copy_from_slice(&n);
+        std::fs::write(pessoa.join("som.wav"), onda).unwrap();
+        let video = std::env::var_os("MATRIX_VIDEO");
+        if let Some(v) = &video {
+            std::fs::copy(v, pessoa.join("video.mp4")).unwrap();
+        }
+        for n in ["som.wav", "video.mp4"].into_iter().take(1 + usize::from(video.is_some())) {
+            let t = Instant::now();
+            while com(|a| a.alcanca(&k(n))) != Some(true) {
+                assert!(t.elapsed() < Duration::from_secs(10), "{n} não chegou");
+                bombear(5);
+            }
+            com(|a| a.ir_a(k(n), false, false));
+            espaco();
+            bombear(1500);
+            let f = espiar::retrato().expect(n);
+            eprintln!("espiar {n}: {}x{}, tocando: {}", f.0, f.1, f.3);
+            assert!(f.3, "{n} não tocou");
+            espaco();
+            assert!(!espiar::aberta());
+        }
+        // As setas trocam de arquivo com ela aberta, e o Esc só fecha ela.
+        com(|a| a.ir_a(k("a.png"), false, false));
+        espaco();
+        for t in [VK_DOWN, VK_UP, VK_RIGHT, VK_LEFT] {
+            SendMessageW(h, WM_KEYDOWN, WPARAM(t.0 as usize), LPARAM(0));
+        }
+        bombear(300);
+        assert!(espiar::aberta());
+        SendMessageW(h, WM_KEYDOWN, WPARAM(VK_ESCAPE.0 as usize), LPARAM(0));
+        assert!(!espiar::aberta() && com(|a| a.escolhidos.len()) == Some(1));
+        desmontar();
     }
 }
 

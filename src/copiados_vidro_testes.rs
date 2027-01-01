@@ -41,8 +41,21 @@ fn a_lista_de_verdade() {
         entrada(Kind::Move(Direction::Down));
         let imagem = com(|p| (p.lista[1].id, p.lista[1].mostra.mini.is_some())).unwrap();
         assert!(imagem.1);
-        tecla(VK_F);
+        tecla(VK_F2);
         assert!(com(|p| p.lista[1].fixo).unwrap());
+        // Digitar acha; o Esc limpa a busca sem fechar.
+        for u in "PAGINA".encode_utf16() {
+            SendMessageW(h, WM_CHAR, WPARAM(u as usize), LPARAM(0));
+        }
+        assert_eq!(estado(), (0, 0, 1));
+        SendMessageW(h, WM_CHAR, WPARAM('?' as usize), LPARAM(0));
+        assert_eq!(estado().2, 0);
+        SendMessageW(h, WM_CHAR, WPARAM(8), LPARAM(0));
+        assert_eq!(estado().2, 1);
+        tirar("copiados-busca.bmp");
+        tecla(VK_ESCAPE);
+        assert!(aberto() && estado() == (0, 0, 11));
+        tecla(VK_DOWN);
         tecla(VK_UP);
         tecla(VK_DELETE);
         assert_eq!(estado(), (0, 0, 10));
