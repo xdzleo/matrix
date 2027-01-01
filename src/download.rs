@@ -3580,7 +3580,9 @@ fn retomar_instalacoes(mundo: &mut Mundo) {
         /* O CAMINHO DIRETO (DODI, FitGirl) NÃO DEIXA LOG: quem desempacota é a
          * Vitrine. As partes que já saíram estão inteiras no destino; continua
          * das que restam. */
-        if crate::instalador::e_direto(&setup) && crate::instalador::direto_disponivel() {
+        // Com log, quem estava instalando um repack de outro tipo era o instalador dele: segue a conta de baixo.
+        let pelo_setup = Path::new(&valor("log")).exists() && crate::instalador::e_de_outro_repack(&setup);
+        if !pelo_setup && crate::instalador::e_direto(&setup) && crate::instalador::direto_disponivel() {
             let _ = std::fs::remove_file(pasta.join(BILHETE));
             let continuar = (!destino.as_os_str().is_empty() && destino.is_dir()).then(|| destino.clone());
             instalar_em(mundo, valor("titulo"), setup, continuar);
