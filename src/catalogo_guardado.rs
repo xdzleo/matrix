@@ -103,12 +103,12 @@ pub fn de_agora(c: &Catalogue) -> Option<String> { Some(marca(c, &programa()?, &
 
 /// Cada pedaço vai com o tamanho e com a conta dele e de todos os de antes: trocado, cortado ou de
 /// outro arquivo, a conta não fecha.
-struct Escrita<W: Write> { em: W, soma: u64 }
+pub(crate) struct Escrita<W: Write> { pub em: W, pub soma: u64 }
 
 fn somar(soma: u64, b: &[u8]) -> u64 { conta(&[soma.to_le_bytes(), conta(b).to_le_bytes()].concat()) }
 
 impl<W: Write> Escrita<W> {
-    fn pedaco(&mut self, b: &[u8]) -> std::io::Result<()> {
+    pub fn pedaco(&mut self, b: &[u8]) -> std::io::Result<()> {
         self.soma = somar(self.soma, b);
         self.em.write_all(&(b.len() as u64).to_le_bytes())?;
         self.em.write_all(b)?;
@@ -116,7 +116,7 @@ impl<W: Write> Escrita<W> {
     }
 }
 
-struct Leitura<R: Read> { de: R, soma: u64, resta: u64 }
+pub(crate) struct Leitura<R: Read> { pub de: R, pub soma: u64, pub resta: u64 }
 
 impl<R: Read> Leitura<R> {
     fn oito(&mut self) -> Option<u64> {
@@ -125,7 +125,7 @@ impl<R: Read> Leitura<R> {
         self.de.read_exact(&mut b).ok()?;
         Some(u64::from_le_bytes(b))
     }
-    fn pedaco(&mut self) -> Option<Vec<u8>> {
+    pub fn pedaco(&mut self) -> Option<Vec<u8>> {
         let n = self.oito()?;
         // O tamanho estragado não pede memória que o arquivo não tem.
         self.resta = self.resta.checked_sub(n)?;

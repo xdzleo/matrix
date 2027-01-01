@@ -21,13 +21,31 @@ pub struct Guardadas {
 }
 
 impl Guardadas {
-    pub fn guardar(&mut self, info: &GameInfo) {
+    /// Diz em que trecho ela ficou.
+    pub fn guardar(&mut self, info: &GameInfo) -> u32 {
         let mut b = Vec::with_capacity(1024);
         escrever(info, &mut b);
-        self.onde.insert(info.appid, self.blocos.guardar(&b));
+        let onde = self.blocos.guardar(&b);
+        self.onde.insert(info.appid, onde);
+        onde
     }
 
-    fn abrir(&self, appid: u32) -> Option<GameInfo> {
+    /// Os trechos como vieram do disco (ver `fichas_prontas`); quem é quem vem por `apontar`.
+    pub fn de_blocos(blocos: Vec<Vec<u8>>) -> Self { Self { blocos: Blocos::de_inteiros(blocos), onde: HashMap::new() } }
+    pub fn blocos(&self) -> &[Vec<u8>] { self.blocos.inteiros() }
+    pub fn apontar(&mut self, appid: u32, onde: u32) { self.onde.insert(appid, onde); }
+
+    /// A arte grande não mora na ficha: vale a que há no disco agora.
+    pub fn acertar_artes(&mut self, tem: impl Fn(u32) -> bool) {
+        for (&appid, &onde) in &self.onde {
+            if let Some(b) = self.blocos.byte(onde, MARCAS) { *b = *b & !(1 << HERO) | u8::from(tem(appid)) << HERO; }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn ids(&self) -> Vec<u32> { self.onde.keys().copied().collect() }
+
+    pub(crate) fn abrir(&self, appid: u32) -> Option<GameInfo> {
         self.onde.get(&appid).map(|&onde| ler(self.blocos.de(onde)))
     }
 
@@ -173,6 +191,10 @@ fn tirar_endereco(b: &[u8], em: &mut usize, jogo: &str) -> String {
     s.shrink_to_fit();
     s
 }
+
+/// Onde fica o byte das marcas no trecho, e qual delas é a da arte (ver `escrever`).
+const MARCAS: usize = 4;
+const HERO: u8 = 1;
 
 fn escrever(info: &GameInfo, b: &mut Vec<u8>) {
     // SEM `..`: campo novo na ficha não compila até ganhar lugar aqui e em `ler`.
