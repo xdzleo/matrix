@@ -117,6 +117,8 @@ pub struct Library {
     pub selo: Vec<u8>,
     /// O lugar na ordem do catálogo de onde veio (ver `dar_postos`).
     posto: Vec<u32>,
+    /// A conta da chave do nome no cartão de console do catálogo (ver `dar_chaves`); zero é não sei.
+    solta: Vec<u32>,
     /// Os outros nomes de um jogo, um por linha, só de quem tem ("Biohazard 4" no "Resident Evil
     /// 4"): (posição, nomes), em ordem de posição. São poucos, e um intervalo por jogo pesaria em todos.
     outros: Vec<(u32, Box<str>)>,
@@ -210,6 +212,9 @@ pub fn console_de_agora(console: &str) -> bool {
 /// Nao ha download deste titulo. Escolhido fora da faixa 0..=100 de propósito:
 /// zero seria "baixando, 0%", que e um estado de verdade e diferente.
 pub const SEM_DOWNLOAD: u8 = 255;
+/// Nunca zero, que quer dizer "não sei". Duas chaves com a mesma conta só custam uma comparação a mais.
+fn conta_da_chave(solta: &str) -> u32 { (crate::mapa_junto::conta(solta.as_bytes()) as u32).max(1) }
+
 /// Não veio de um catálogo ordenado (ver `Library::dar_postos`).
 const SEM_POSTO: u32 = u32::MAX;
 /// Jogo da conta Microsoft que já está no disco (`xbox_loja`): o botão vira Jogar. Fica
@@ -229,7 +234,7 @@ impl Library {
         out.set_cover_key(n, self.cover_key(i)); out.set_target(n, self.target(i));
         out.plataforma[n] = self.plataforma[i];
         out.appid[n] = self.appid[i]; out.peso[n] = self.peso[i]; out.selo[n] = self.selo[i];
-        out.posto[n] = self.posto[i];
+        out.posto[n] = self.posto[i]; out.solta[n] = self.solta[i];
         let outros = self.outros_nomes(i);
         if !outros.is_empty() { out.por_outros_nomes(n, outros); }
     }
@@ -263,6 +268,7 @@ impl Library {
         self.peso.clear();
         self.selo.clear();
         self.posto.clear();
+        self.solta.clear();
         self.outros.clear();
         self.repetidos.take();
     }
@@ -290,6 +296,7 @@ impl Library {
         self.peso.push(0);
         self.selo.push(0);
         self.posto.push(SEM_POSTO);
+        self.solta.push(0);
         self.repetidos.take();
 
         self.title_span.len() - 1
@@ -347,8 +354,11 @@ impl Library {
                 }
             }
             if meus.is_empty() { return Vec::new(); }
+            let contas: std::collections::HashSet<u32> = meus.keys().map(|(_, solta)| conta_da_chave(solta)).collect();
             for i in (0..self.len()).filter(|&i| self.source[i] == Source::Catalogue && !self.plataforma[i].is_empty()) {
                 let console = self.plataforma[i];
+                // Nenhum jogo dela tem esta chave. O de mais de um nome segue adiante: a conta é só do primeiro.
+                if self.solta[i] != 0 && !contas.contains(&self.solta[i]) && self.outros_nomes(i).is_empty() { continue; }
                 for nome in std::iter::once(self.title(i)).chain(self.outros_nomes(i).lines()) {
                     // O artigo sai da chave: com ele na frente, a primeira letra não diz nada.
                     let artigo = ["the ", "a ", "an ", "and "].iter().any(|a| nome.get(..a.len()).is_some_and(|c| c.eq_ignore_ascii_case(a)));
@@ -443,6 +453,12 @@ impl Library {
         for (p, &i) in ordem.iter().enumerate() { self.posto[i as usize] = p as u32; }
     }
 
+    /// A chave do nome de cada cartão de console, em conta: quem compara os clássicos da pessoa com o catálogo
+    /// (`ja_nos_classicos`, no laço da tela) só monta a chave de quem pode ser o mesmo jogo.
+    pub fn dar_chaves(&mut self) {
+        for i in (0..self.len()).filter(|&i| !self.plataforma[i].is_empty()) { self.solta[i] = conta_da_chave(&crate::steam::chave_solta(self.title(i))); }
+    }
+
     pub(crate) fn ordenar_tudo(&self) -> Vec<u32> {
         let mut order: Vec<u32> = (0..self.len() as u32).collect();
         /* O NOME EM MINÚSCULAS É FEITO UMA VEZ POR JOGO, e não dentro da comparação. Lá
@@ -476,7 +492,7 @@ impl Library {
         let n = outra.len();
         for (t, o) in [(&mut self.names, &outra.names), (&mut self.cover_keys, &outra.cover_keys), (&mut self.target_keys, &outra.target_keys)] { t.reserve(o.len() + 4096); }
         macro_rules! lugar { ($($v:ident)*) => { $(self.$v.reserve(n + 64);)* } }
-        lugar!(title_span cover_span target_span source minutes last_played favorite completion unlocked total title_id cover baixando plataforma appid peso selo posto);
+        lugar!(title_span cover_span target_span source minutes last_played favorite completion unlocked total title_id cover baixando plataforma appid peso selo posto solta);
     }
 
     fn emendar_faixa(&mut self, outra: &Library, r: std::ops::Range<usize>) {
@@ -515,6 +531,7 @@ impl Library {
         self.peso.extend_from_slice(&outra.peso[r.clone()]);
         self.selo.extend_from_slice(&outra.selo[r.clone()]);
         self.posto.extend_from_slice(&outra.posto[r.clone()]);
+        self.solta.extend_from_slice(&outra.solta[r.clone()]);
         let os = outra.outros.partition_point(|o| (o.0 as usize) < r.start)..outra.outros.partition_point(|o| (o.0 as usize) < r.end);
         self.outros.extend(outra.outros[os].iter().map(|(i, nomes)| ((*i as usize - r.start + base) as u32, nomes.clone())));
         self.repetidos.take();

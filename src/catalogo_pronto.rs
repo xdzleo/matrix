@@ -76,6 +76,7 @@ impl Peca {
         let capas = titulos.iter().map(|e| if e.cover_url.is_empty() { String::new() } else { crate::covers::Cache::file_name(&e.cover_url) }).collect();
         let ordem = lib.sorted_by_title();
         lib.dar_postos(&ordem);
+        lib.dar_chaves();
         Self { ordem, lib, capas }
     }
 }
@@ -155,6 +156,40 @@ mod tests {
         }
     }
 
+    /// Os clássicos que já estão no catálogo são os mesmos com e sem as contas guardadas.
+    #[test]
+    fn os_classicos_casam_igual_com_as_chaves_guardadas() {
+        let mut n = 0x5151_7777u32;
+        let mut sorte = |ate: usize| { n ^= n << 13; n ^= n >> 17; n ^= n << 5; n as usize % ate };
+        let nomes = ["The Legend of Zelda", "Legend of Zelda, The", "Final Fantasy VI", "Final Fantasy 6", "VI", "Pokémon", "Pokemon", "Doom", "DOOM II", "Тачки 2", "An American Tail", "Street Fighter II", "Street Fighter 2 Edition", ""];
+        let mut pares = 0;
+        for _ in 0..400 {
+            let mut cat = library::Library::default();
+            for k in 0..sorte(40) {
+                let i = cat.push(nomes[sorte(nomes.len())], library::Source::Catalogue, 0, 0);
+                cat.plataforma[i] = ["SNES", "PlayStation 2", ""][sorte(3)];
+                if sorte(4) == 0 { cat.por_outros_nomes(i, nomes[sorte(nomes.len())]); }
+                cat.set_target(i, &k.to_string());
+            }
+            let mut com = library::Library::default();
+            for _ in 0..sorte(6) {
+                let i = com.push(nomes[sorte(nomes.len())], library::Source::Classics, 0, 0);
+                com.plataforma[i] = ["SNES", "PlayStation 2"][sorte(2)];
+            }
+            let mut sem = library::Library::default();
+            com.copiar_os(&mut sem, |_| true);
+            sem.emendar(&cat);
+            cat.dar_chaves();
+            com.copiar_os(&mut library::Library::default(), |_| true);
+            com.emendar(&cat);
+            assert_eq!(com.ja_nos_classicos(), sem.ja_nos_classicos());
+            pares += com.ja_nos_classicos().len();
+        }
+        assert!(pares > 100, "{pares}");
+    }
+
+    thread_local!(static SO: std::cell::Cell<f64> = const { std::cell::Cell::new(0.) });
+
     /// `VITRINE_PERFIL`: uma pasta com a cópia do `catalogo-pronto.bin`.
     #[test]
     #[ignore = "VITRINE_PERFIL"]
@@ -164,6 +199,13 @@ mod tests {
         let n = u64::from_le_bytes(b[8..16].try_into().unwrap()) as usize;
         let (_, titulos) = crate::catalogo_guardado::ler(&raiz, std::str::from_utf8(&b[16..16 + n]).unwrap()).unwrap();
         let peca = Peca::nova(&titulos);
+        for _ in 0..3 {
+            let mut so = library::Library::default();
+            peca.lib.copiar_os(&mut so, |_| true);
+            let t = std::time::Instant::now();
+            so.dar_chaves();
+            println!("MEDIDA dar as chaves, ao fundo, uma vez por catálogo: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+        }
         let mut lib = library::Library::default();
         for i in 0..60 { lib.push(["Hades", "Portal 2", "Celeste", "zzz", "Ábzu"][i % 5], library::Source::Steam, 0, 0); }
         lib.emendar(&peca.lib);
@@ -197,6 +239,23 @@ mod tests {
         medir("refazer a lista, antes", &mut || drop(std::hint::black_box(refazer(false))));
         medir("refazer a lista, agora", &mut || drop(std::hint::black_box(refazer(true))));
         medir("casar com o catálogo", &mut || { let mut l = library::Library::default(); l.emendar(&lib); let _ = std::hint::black_box(l.casar_com_o_catalogo()); });
+        // Com os clássicos da pessoa: um em cada tantos dos que o catálogo tem de console.
+        for quantos in [20usize, 200, 1000] {
+            let mut com = library::Library::default();
+            let de: Vec<usize> = (0..lib.len()).filter(|&i| !lib.plataforma[i].is_empty()).collect();
+            for k in 0..quantos { let i = de[k * de.len() / quantos]; let n = com.push(lib.title(i), library::Source::Classics, 0, 0); com.plataforma[n] = lib.plataforma[i]; com.set_target(n, "x"); }
+            com.emendar(&lib);
+            let pares = com.ja_nos_classicos().len();
+            // Sem as contas: como era.
+            let mut sem = library::Library::default();
+            for i in 0..com.len() { let n = sem.push(com.title(i), com.source[i], 0, 0); sem.plataforma[n] = com.plataforma[i]; if !com.outros_nomes(i).is_empty() { sem.por_outros_nomes(n, com.outros_nomes(i)); } }
+            let t = std::time::Instant::now();
+            let velho = sem.ja_nos_classicos().to_vec();
+            println!("       como era: {:.2} ms", t.elapsed().as_secs_f64() * 1e3);
+            assert!(velho == com.ja_nos_classicos());
+            medir(&format!("{quantos} clássicos: quais já estão ({pares} pares)"), &mut || { let mut n = library::Library::default(); com.copiar_os(&mut n, |_| true); let t = std::time::Instant::now(); let p = n.ja_nos_classicos().len(); SO.set(t.elapsed().as_secs_f64() * 1e3); assert_eq!(p, pares); });
+            println!("       só a conta: {:.2} ms", SO.get());
+        }
         medir("achar o cartão pelo nome", &mut || { let _ = std::hint::black_box((0..lib.len()).filter(|&i| lib.se_chama(i, "não existe")).count()); });
     }
 
