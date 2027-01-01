@@ -858,7 +858,7 @@ unsafe fn seta_do_atalho(lado: i32) -> Option<Vec<u8>> {
 }
 
 #[path = "area_janela.rs"]
-mod janela;
+pub(crate) mod janela;
 pub use janela::{processo, propriedades};
 
 #[path = "area_caixas.rs"]

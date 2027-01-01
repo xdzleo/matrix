@@ -95,6 +95,7 @@ mod indice_arquivos;
 mod indice_base;
 mod iniciar_apps;
 mod iniciar_vidro;
+mod barra_menu;
 mod barra_icones;
 mod barra_previa;
 mod barra_vidro;
@@ -5561,6 +5562,7 @@ unsafe fn run() -> windows::core::Result<()> {
                     foco_trava::liberar();
                     let _=std::thread::Builder::new().name("matrix-abrir".into()).spawn(move||launch::abrir_na_tela(&atalho.to_string_lossy(),tela));
                 }
+                barra_console::Acao::OutraTela(alvo)=>encaixe::adiante(alvo),
                 barra_console::Acao::Fechar(alvo)=>alternar::fechar(alvo),
                 barra_console::Acao::Forcar(alvo)=>alternar::forcar(alvo),
                 barra_console::Acao::Jogar(alvo)=>{
@@ -5898,6 +5900,10 @@ unsafe fn run() -> windows::core::Result<()> {
                     }
                 }
             }
+            /* COM O MATRIX NA TELA DELE, AS OUTRAS JÁ TÊM A BARRA, desde a abertura: antes ela só
+             * nascia no modo livre, e o outro monitor começava sem barra nenhuma nossa. */
+            let fora = ui.esconder_barra && outras && !livre && !IsIconic(hwnd).as_bool() && (ui.area_de_trabalho || !saida_da_pessoa::pelo_pc()) && !background_test && !console_test;
+            barra_console::FORA.store(fora, std::sync::atomic::Ordering::Release);
             barra_console::atualizar(tela_console, ui.esconder_barra && livre && !background_test && !console_test, outras);
             copiados_vidro::vigiar();
             executar_vidro::vigiar();
@@ -5934,6 +5940,8 @@ unsafe fn run() -> windows::core::Result<()> {
             let mut sem_barra: Vec<_> = if quer { vec![tela_console] } else { Vec::new() };
             if quer && outras && (livre || barra_console::focada()) {
                 sem_barra = encaixe::telas().iter().map(|t| t.monitor()).collect();
+            } else if fora {
+                sem_barra.extend(encaixe::telas().iter().map(|t| t.monitor()).filter(|m| *m != tela_console));
             }
             // A da TV, com um jogo cobrindo a tela e outra pessoa no monitor (`guarda_tv`).
             if let Some(tv) = guarda_tv::tela_sem_barra().filter(|_| !background_test && !console_test) {

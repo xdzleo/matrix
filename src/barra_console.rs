@@ -38,8 +38,11 @@
 //! todas as janelas da tela num arranjo (de novo, o próximo). Fora dele, com mais de uma tela,
 //! Menu junta todas as janelas nesta, e de novo devolve cada uma.
 //!
-//! O MOUSE: clique traz (no que já está na frente, minimiza), o botão direito manda a janela
-//! para a próxima tela, o do meio fecha.
+//! O MOUSE: clique traz (no que já está na frente, minimiza), o botão direito abre o menu
+//! (`barra_menu`: outra tela, fechar, encerrar), o do meio fecha.
+//!
+//! FORA DO MODO LIVRE, com o Matrix na tela dele, as OUTRAS telas já têm a barra (`FORA`): a
+//! área de trabalho delas é a nossa, e sem isto ficavam sem barra até a pessoa sair do Matrix.
 //!
 //! O CURSOR EM CIMA (o do controle ou o mouse): o ícone acende e cresce um pouco;
 //! apertado, afunda. O relógio da animação só existe enquanto ela anda:
@@ -88,6 +91,8 @@ pub enum Acao {
     /// Abrir o atalho fixado. O executável dele, para as janelas virem para a tela da barra.
     Abrir { atalho: PathBuf, exe: String, tela: isize },
     Minimizar(usize),
+    /// A janela para a próxima tela.
+    OutraTela(usize),
     /// O pedido de fechar (o X da janela).
     Fechar(usize),
     /// O segundo X: mata o programa.
@@ -317,7 +322,7 @@ impl Item {
         Item { nome, exe, recente: janelas.first().map_or(0, |j| j.0), janelas, jogo: Some(j), ..Default::default() }
     }
 
-    fn botao_iniciar() -> Item {
+    pub(crate) fn botao_iniciar() -> Item {
         Item { nome: "Iniciar".into(), iniciar: true, ..Default::default() }
     }
 
@@ -338,7 +343,7 @@ impl Item {
     }
 
     /// Um botão da barra, e não um programa: não há ícone para ler.
-    fn botao(&self) -> bool {
+    pub(crate) fn botao(&self) -> bool {
         self.iniciar || self.telas || self.arquivos || self.tarefas || self.rapido
     }
 
@@ -892,8 +897,11 @@ pub fn tecla_do_numero(n: u8) -> bool {
 }
 
 fn tecla(qual: usize) -> bool {
+    /* COM A BARRA SÓ NAS OUTRAS TELAS e a pessoa na do Matrix, a tecla segue o caminho de quando
+     * não há barra: senão o Iniciar abria no outro monitor. */
+    let aqui = FORA.load(std::sync::atomic::Ordering::Acquire).then(|| unsafe { crate::monitors::of_window(GetForegroundWindow()) });
     JANELAS.iter().map(|j| HWND(j.load(std::sync::atomic::Ordering::Acquire) as *mut _)).any(|h| unsafe {
-        !h.is_invalid() && IsWindowVisible(h).as_bool() && !IsHungAppWindow(h).as_bool() && PostMessageW(h, TECLA_WINDOWS, WPARAM(qual), LPARAM(0)).is_ok()
+        !h.is_invalid() && aqui.is_none_or(|a| crate::monitors::of_window(h) == a) && !h.is_invalid() && IsWindowVisible(h).as_bool() && !IsHungAppWindow(h).as_bool() && PostMessageW(h, TECLA_WINDOWS, WPARAM(qual), LPARAM(0)).is_ok()
     })
 }
 
@@ -901,6 +909,9 @@ fn tecla(qual: usize) -> bool {
 pub fn mudou() -> bool {
     crate::janelas_vivas::mudou()
 }
+
+/// Fora do modo livre, a barra fica nas telas que não são a do console (ver o topo).
+pub static FORA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A janela da barra e se ela está em foco, para a thread do mouse do controle (que não vê
 /// o estado daqui): com a barra na frente SEM foco, o mouse continua valendo.
@@ -1125,18 +1136,20 @@ fn agora_minuto() -> u16 {
 /// de qualquer jeito. `outras`: também nas telas que não são a do console.
 pub fn atualizar(console: HMONITOR, passiva: bool, outras: bool) {
     let focada = focada();
+    let fora = outras && FORA.load(std::sync::atomic::Ordering::Acquire);
+    let alguma = passiva || fora;
     let vazia = BARRAS.with(|b| b.borrow().is_empty());
-    if !passiva && !focada && vazia {
+    if !alguma && !focada && vazia {
         return;
     }
     unsafe {
         let frente = GetAncestor(GetForegroundWindow(), GA_ROOT);
         let telas = crate::encaixe::telas();
-        crate::janelas_vivas::ligar(crate::janelas_vivas::Dono::Barra, passiva || focada);
+        crate::janelas_vivas::ligar(crate::janelas_vivas::Dono::Barra, alguma || focada);
         if !passiva {
             CONHECIDAS.with(|c| *c.borrow_mut() = None);
         }
-        if !passiva && !focada {
+        if !alguma && !focada {
             // Nada à vista: esconde e devolve as faixas, sem ler janela nenhuma.
             BARRAS.with(|b| {
                 for b in b.borrow_mut().iter_mut() {
@@ -1162,7 +1175,7 @@ pub fn atualizar(console: HMONITOR, passiva: bool, outras: bool) {
             }
         }
         for (_, t) in &quero {
-            if BARRAS.with(|b| b.borrow().iter().any(|b| b.tela == t.alca)) {
+            if BARRAS.with(|b| b.borrow().iter().any(|b| b.tela == t.alca)) || t.alca == console.0 as isize && !passiva && !focada {
                 continue;
             }
             let Some((hwnd, vidro)) = criar() else { continue };
@@ -1201,6 +1214,7 @@ pub fn atualizar(console: HMONITOR, passiva: bool, outras: bool) {
             let mut todas = todas.borrow_mut();
             for b in todas.iter_mut() {
                 let Some((numero, t)) = quero.iter().find(|(_, t)| t.alca == b.tela).map(|(i, t)| (*i as u8 + 1, t)) else { continue };
+                let passiva = passiva || fora && t.alca != console.0 as isize;
                 let era_principal = std::mem::replace(&mut b.principal, t.alca == console.0 as isize);
                 let eram_varias = std::mem::replace(&mut b.varias_telas, telas.len() > 1);
                 if b.focada && frente == b.hwnd {
@@ -1238,7 +1252,7 @@ pub fn atualizar(console: HMONITOR, passiva: bool, outras: bool) {
                     continue;
                 }
                 let mut mudou = outro_perfil && b.principal || era_principal != b.principal || eram_varias != b.varias_telas;
-                if !focada && !e_barra(frente.0 as usize) && !crate::iniciar::e_ele(frente.0 as usize) && !crate::telas_painel::e_ele(frente.0 as usize) && !crate::arquivos::e_ele(frente.0 as usize) && !crate::tarefas_painel::e_ele(frente.0 as usize) && !crate::rapido::e_ele(frente.0 as usize) && !crate::calendario::e_ele(frente.0 as usize) && !crate::programas_painel::e_ele(frente.0 as usize) && !crate::central_avisos::e_ela(frente.0 as usize) && !crate::copiados_vidro::e_ele(frente.0 as usize) && !crate::executar_vidro::e_ele(frente.0 as usize) && !crate::arranjo_completar::e_ela(frente.0 as usize) && b.frente != frente.0 as usize {
+                if !focada && !e_barra(frente.0 as usize) && !crate::barra_menu::e_ele(frente.0 as usize) && !crate::iniciar::e_ele(frente.0 as usize) && !crate::telas_painel::e_ele(frente.0 as usize) && !crate::arquivos::e_ele(frente.0 as usize) && !crate::tarefas_painel::e_ele(frente.0 as usize) && !crate::rapido::e_ele(frente.0 as usize) && !crate::calendario::e_ele(frente.0 as usize) && !crate::programas_painel::e_ele(frente.0 as usize) && !crate::central_avisos::e_ela(frente.0 as usize) && !crate::copiados_vidro::e_ele(frente.0 as usize) && !crate::executar_vidro::e_ele(frente.0 as usize) && !crate::arranjo_completar::e_ela(frente.0 as usize) && b.frente != frente.0 as usize {
                     b.frente = frente.0 as usize;
                     mudou = true;
                 }
@@ -1536,7 +1550,7 @@ pub fn focar(console: HMONITOR, outras: bool) {
         }
         let passiva = BARRAS.with(|b| {
             let mut todas = b.borrow_mut();
-            let passiva = todas.iter().any(|b| b.passiva);
+            let passiva = todas.iter().any(|b| b.passiva && b.tela == console.0 as isize);
             if let Some(b) = todas.iter_mut().find(|b| b.tela == console.0 as isize) {
                 marcar_foco(b, true);
                 b.arrumando = None;
@@ -1868,7 +1882,7 @@ fn vizinha_na_previa(item: &Item, de: Option<usize>, seguinte: bool) -> Option<u
 }
 
 /// A janela que o Y arruma: a do programa que estava na frente, ou a mais recente dele.
-fn janela_a_arrumar(item: &Item, frente: usize) -> Option<usize> {
+pub(crate) fn janela_a_arrumar(item: &Item, frente: usize) -> Option<usize> {
     item.janelas.iter().find(|(h, _)| *h == frente).or(item.mais_recente()).map(|(h, _)| *h)
 }
 
@@ -1906,7 +1920,8 @@ fn arrumar(kind: crate::input::Kind) -> Option<Acao> {
 
 /// O que o mouse (ou o cursor do controle) pediu desde a última volta, na ordem.
 pub fn cliques() -> Vec<Acao> {
-    let v = PEDIDAS.take();
+    let mut v = PEDIDAS.take();
+    v.append(&mut DO_MENU.lock().unwrap_or_else(|e| e.into_inner()));
     if !v.is_empty() {
         PELO_CONTROLE.set(false);
     }
@@ -1919,17 +1934,19 @@ pub fn pedir_acao(a: Acao) {
     crate::wake::notify();
 }
 
-/// O que cada botão do mouse faz num ícone. O direito age na hora e não devolve nada.
+/// O escolhido no menu do botão direito, que mora em outra thread.
+static DO_MENU: std::sync::Mutex<Vec<Acao>> = std::sync::Mutex::new(Vec::new());
+pub fn pedir_do_menu(v: Vec<Acao>) {
+    DO_MENU.lock().unwrap_or_else(|e| e.into_inner()).extend(v);
+    crate::wake::notify();
+}
+
+/// O que cada botão do mouse faz num ícone. O direito, num programa, abre o menu (`barra_menu`).
 fn acao_do_mouse(item: &Item, frente: usize, tela: isize, botao: u32) -> Option<Acao> {
     let janela = janela_a_arrumar(item, frente);
     match botao {
         WM_RBUTTONUP if item.iniciar => Some(Acao::MenuDoIniciar),
-        WM_RBUTTONUP => {
-            if let Some(h) = janela {
-                crate::encaixe::adiante(h);
-            }
-            None
-        }
+        WM_RBUTTONUP => None,
         WM_MBUTTONUP => janela.map(Acao::Fechar),
         _ if item.janelas.len() == 1 && item.janelas[0].0 == frente => Some(Acao::Minimizar(frente)),
         _ => acao_de(item, frente, tela),
@@ -2104,6 +2121,18 @@ unsafe extern "system" fn procedimento(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
             cursor(h, Some((x, y)), |b| (icone_em(b, x), false));
             let _ = KillTimer(h, RELOGIO_DA_PREVIA);
             crate::barra_previa::fechar();
+            if m == WM_RBUTTONUP {
+                let menu = BARRAS.with(|b| {
+                    let b = b.try_borrow().ok()?;
+                    let b = b.iter().find(|b| b.hwnd == h)?;
+                    let item = b.itens.get(icone_em(b, x)?)?;
+                    let telas = if b.varias_telas { 2 } else { 1 };
+                    Some((crate::barra_menu::linhas(item, b.frente, b.tela, telas), b.faixa.left + x, b.faixa.top))
+                });
+                if let Some((linhas, x, y)) = menu {
+                    crate::barra_menu::abrir(linhas, x, y);
+                }
+            }
             let acao = BARRAS.with(|b| {
                 let b = b.try_borrow().ok()?;
                 let b = b.iter().find(|b| b.hwnd == h)?;

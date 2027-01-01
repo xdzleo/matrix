@@ -795,7 +795,7 @@ impl Area {
 }
 
 /// O menu do Windows escuro, como o resto do Matrix.
-unsafe fn menu_escuro() {
+pub(crate) unsafe fn menu_escuro() {
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
     static UMA: std::sync::Once = std::sync::Once::new();
     UMA.call_once(|| {
