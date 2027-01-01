@@ -756,7 +756,7 @@ impl Cache {
     }
 
     /// O número de que o nome é feito.
-    fn conta(key: &str) -> u64 {
+    pub(crate) fn conta(key: &str) -> u64 {
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         for byte in key.bytes() {
             hash ^= byte as u64;

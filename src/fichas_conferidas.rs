@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// Tamanho e data (em nanossegundos) do arquivo.
-type Selo = (u64, u64);
+pub(crate) type Selo = (u64, u64);
 
 pub struct Conferidas {
     arquivo: PathBuf,
@@ -21,7 +21,7 @@ fn selo(m: &std::fs::Metadata) -> Option<Selo> {
     Some((m.len(), m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos() as u64))
 }
 
-fn listar(pasta: &Path) -> HashMap<u32, Selo> {
+pub(crate) fn listar(pasta: &Path) -> HashMap<u32, Selo> {
     // No Windows o tamanho e a data vêm na própria listagem, sem voltar ao disco por arquivo.
     std::fs::read_dir(pasta).into_iter().flatten().flatten().filter_map(|e| {
         let nome = e.file_name();

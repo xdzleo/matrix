@@ -86,6 +86,11 @@ impl Blocos {
         self.0.get((onde >> Self::BITS) as usize).and_then(|b| b.get(onde as usize & ((1 << Self::BITS) - 1)..)).unwrap_or_default()
     }
 
+    /// Um byte de um trecho, para trocar no lugar.
+    pub fn byte(&mut self, onde: u32, qual: usize) -> Option<&mut u8> {
+        self.0.get_mut((onde >> Self::BITS) as usize)?.get_mut((onde as usize & ((1 << Self::BITS) - 1)) + qual)
+    }
+
     /// Os blocos como são, para o disco, e de volta.
     pub fn inteiros(&self) -> &[Vec<u8>] { &self.0 }
     pub fn de_inteiros(blocos: Vec<Vec<u8>>) -> Self { Self(blocos) }

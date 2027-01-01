@@ -3253,6 +3253,8 @@ fn decode_entities(text: &str) -> String {
 /// de rede devolve o que houver no disco, mesmo velho.
 /// Todas as fichas guardadas no disco, para a memória (ver `fichas` no laço).
 ///
+/// AS PRONTAS DE UM ARQUIVO SÓ (ver `fichas_prontas`), e da pasta só as que mudaram.
+///
 /// UMA DE CADA VEZ. Eram todos os arquivos lidos para a memória e só depois interpretados: com
 /// cinquenta mil fichas, cento e cinquenta megabytes só para passar, e o heap ficava com o buraco.
 pub fn fichas_guardadas() -> crate::fichas::Guardadas {
@@ -3260,22 +3262,14 @@ pub fn fichas_guardadas() -> crate::fichas::Guardadas {
 }
 
 fn fichas_de(raiz: &std::path::Path) -> crate::fichas::Guardadas {
-    use std::io::Read;
-    let mut prontas = crate::fichas::Guardadas::default();
     // Quais artes existem numa leitura só da pasta: perguntar por ficha eram duas idas ao disco.
-    let artes: std::collections::HashSet<std::ffi::OsString> = std::fs::read_dir(hero_cache(raiz).root())
-        .map(|e| e.flatten().map(|e| e.file_name()).collect()).unwrap_or_default();
-    let mut bytes = Vec::new();
-    for e in std::fs::read_dir(raiz.join("detalhes-v3")).into_iter().flatten().flatten() {
-        bytes.clear();
-        if std::fs::File::open(e.path()).and_then(|mut f| f.read_to_end(&mut bytes)).is_err() { continue; }
-        let Ok(mut info) = serde_json::from_slice::<GameInfo>(&bytes) else { continue };
-        let arte = crate::covers::Cache::file_name(&hero_key(info.appid));
-        info.hero = ["bc7g", "bc7"].iter().any(|x| artes.contains(std::ffi::OsStr::new(&format!("{arte}.{x}"))));
-        prontas.guardar(&info);
-    }
-    prontas.enxugar();
-    prontas
+    let artes: std::collections::HashSet<u64> = std::fs::read_dir(hero_cache(raiz).root()).into_iter().flatten().flatten()
+        .filter_map(|e| {
+            let nome = e.file_name();
+            let (numero, tipo) = nome.to_str()?.split_once('.')?;
+            (matches!(tipo, "bc7g" | "bc7") && numero.len() == 16).then(|| u64::from_str_radix(numero, 16).ok()).flatten()
+        }).collect();
+    crate::fichas_prontas::ler(raiz, |appid| artes.contains(&crate::covers::Cache::conta(&hero_key(appid))))
 }
 
 /// O que a leitura em lote guarda é o que a ficha aberta sozinha diz, com e sem arte no disco.
