@@ -74,7 +74,9 @@ impl Peca {
             if e.juntado { let outros = crate::mesmo_classico::outros_nomes(e); if !outros.is_empty() { lib.por_outros_nomes(i, &outros); } }
         }
         let capas = titulos.iter().map(|e| if e.cover_url.is_empty() { String::new() } else { crate::covers::Cache::file_name(&e.cover_url) }).collect();
-        Self { ordem: lib.sorted_by_title(), lib, capas }
+        let ordem = lib.sorted_by_title();
+        lib.dar_postos(&ordem);
+        Self { ordem, lib, capas }
     }
 }
 
@@ -84,6 +86,118 @@ mod tests {
 
     fn jogo((title, uri, platform): (&str, &str, &str), options: crate::opcoes::Opcoes) -> sources::Entry {
         sources::Entry { title: title.into(), options, platform: platform.into(), cover_url: format!("https://x/{title}"), appid: 7, ..Default::default() }
+    }
+
+    /// Tudo o que se pode perguntar de um jogo é igual nas duas.
+    fn iguais(a: &library::Library, b: &library::Library) {
+        assert_eq!(a.len(), b.len());
+        for i in 0..a.len() {
+            let t = |l: &library::Library| (l.title(i).to_string(), l.cover_key(i).to_string(), l.target(i).to_string(), l.outros_nomes(i).to_string());
+            assert_eq!(t(a), t(b), "{i}");
+            let n = |l: &library::Library| (l.source[i], l.minutes[i], l.last_played[i], l.favorite[i], l.unlocked[i], l.total[i], l.title_id[i], l.cover[i], l.baixando[i], l.plataforma[i]);
+            assert_eq!(n(a), n(b), "{i}");
+            assert!(a.completion[i] == b.completion[i] && (a.appid[i], a.peso[i], a.selo[i]) == (b.appid[i], b.peso[i], b.selo[i]), "{i}");
+        }
+    }
+
+    /// Copiar juntos é o mesmo que um por um, com textos trocados de lugar, vazios e outros nomes no meio.
+    #[test]
+    fn copiar_os_que_ficam_e_o_mesmo_que_um_por_um() {
+        let mut n = 0x9876_5432u32;
+        let mut sorte = |ate: u32| { n ^= n << 13; n ^= n >> 17; n ^= n << 5; n % ate };
+        for caso in 0..200 {
+            let mut lib = library::Library::default();
+            for k in 0..[0, 1, 5, 60][caso % 4] {
+                let i = lib.push(["Ação", "", "zelda", "Doom 3"][sorte(4) as usize], [library::Source::Catalogue, library::Source::Steam, library::Source::Classics][sorte(3) as usize], sorte(99), k as u64);
+                if sorte(3) > 0 { lib.set_target(i, &format!("alvo é {k}")); }
+                if sorte(3) > 0 { lib.set_cover_key(i, &format!("capa {k}")); }
+                if sorte(4) == 0 { lib.por_outros_nomes(i, &format!("outro {k}")); }
+                (lib.favorite[i], lib.last_played[i], lib.peso[i], lib.selo[i], lib.baixando[i]) = (sorte(2) == 0, k as _, sorte(9) as _, sorte(9) as _, sorte(200) as u8);
+            }
+            // Mudados depois: o texto novo fica no fim, fora da fila dos vizinhos.
+            for _ in 0..sorte(6).min(lib.len() as u32) { let i = sorte(lib.len() as u32) as usize; lib.set_target(i, "mudou"); let j = sorte(lib.len() as u32) as usize; lib.set_cover_key(j, ""); }
+            let quem: Vec<bool> = (0..lib.len()).map(|_| sorte(4) > 0).collect();
+            let (mut a, mut b) = (library::Library::default(), library::Library::default());
+            for l in [&mut a, &mut b] { let i = l.push("já estava", library::Source::Steam, 1, 1); l.set_target(i, "x"); }
+            for i in (0..lib.len()).filter(|&i| quem[i]) { lib.copy_entry(i, &mut a); }
+            lib.copiar_os(&mut b, |i| quem[i]);
+            iguais(&a, &b);
+            assert_eq!(a.sorted_by_title(), b.sorted_by_title());
+        }
+    }
+
+    /// A ordem nova é a de antes, em listas de todo jeito, com parte vinda de um catálogo que já sabe a ordem.
+    #[test]
+    fn a_ordem_e_a_de_antes_em_qualquer_lista() {
+        let mut n = 0x1234_5678u32;
+        let mut sorte = |ate: u32| { n ^= n << 13; n ^= n >> 17; n ^= n << 5; n % ate };
+        let nomes = ["a", "A", "ab", "AB ", "Árvore", "árvore", "zelda", "Zelda II", "zelda ii", "", "1942", "_x", "[x", "Éden", "b", "Ω", "ab\u{301}"];
+        for caso in 0..400 {
+            let quantos = [0, 1, 2, 3, 40, 300][caso % 6];
+            let mut v: Vec<String> = (0..quantos).map(|_| format!("{}{}", nomes[sorte(nomes.len() as u32) as usize], ["", " 2", "x"][sorte(3) as usize])).collect();
+            if caso % 3 > 0 { v.sort_by_cached_key(|t| t.to_lowercase()); }
+            if caso % 3 == 2 { for _ in 0..3.min(quantos) { let (a, b) = (sorte(quantos as u32) as usize, sorte(quantos as u32) as usize); v.swap(a, b); } }
+            if caso % 7 == 0 { v.reverse(); }
+            let mut cat = library::Library::default();
+            for t in &v { cat.push(t, library::Source::Catalogue, 0, 0); }
+            let ordem = cat.sorted_by_title();
+            assert_eq!(ordem, cat.ordenar_tudo());
+            cat.dar_postos(&ordem);
+            let mut lib = library::Library::default();
+            for _ in 0..sorte(5) { lib.push(nomes[sorte(nomes.len() as u32) as usize], library::Source::Steam, 0, 0); }
+            let fura = sorte(4) + 1;
+            cat.copiar_os(&mut lib, |i| i as u32 % 5 != fura);
+            for _ in 0..sorte(5) { lib.push(nomes[sorte(nomes.len() as u32) as usize], library::Source::Local, 0, 0); }
+            assert_eq!(lib.sorted_by_title(), lib.ordenar_tudo(), "{v:?}");
+            // Dois catálogos juntos: um não sabe a ordem do outro.
+            lib.emendar(&cat);
+            assert_eq!(lib.sorted_by_title(), lib.ordenar_tudo(), "{v:?}");
+        }
+    }
+
+    /// `VITRINE_PERFIL`: uma pasta com a cópia do `catalogo-pronto.bin`.
+    #[test]
+    #[ignore = "VITRINE_PERFIL"]
+    fn medir_a_tela_com_o_catalogo_inteiro() {
+        let raiz = std::path::PathBuf::from(std::env::var_os("VITRINE_PERFIL").unwrap());
+        let b = std::fs::read(raiz.join("catalogo-pronto.bin")).unwrap();
+        let n = u64::from_le_bytes(b[8..16].try_into().unwrap()) as usize;
+        let (_, titulos) = crate::catalogo_guardado::ler(&raiz, std::str::from_utf8(&b[16..16 + n]).unwrap()).unwrap();
+        let peca = Peca::nova(&titulos);
+        let mut lib = library::Library::default();
+        for i in 0..60 { lib.push(["Hades", "Portal 2", "Celeste", "zzz", "Ábzu"][i % 5], library::Source::Steam, 0, 0); }
+        lib.emendar(&peca.lib);
+        let medir = |nome: &str, f: &mut dyn FnMut()| {
+            let mut v: Vec<f64> = (0..11).map(|_| { let t = std::time::Instant::now(); f(); t.elapsed().as_secs_f64() * 1e3 }).collect();
+            v.sort_by(f64::total_cmp);
+            println!("MEDIDA {nome:<46} mediana {:>7.2}  pior {:>7.2} ms", v[5], v[10]);
+        };
+        println!("{} na lista", lib.len());
+        assert!(lib.sorted_by_title() == lib.ordenar_tudo());
+        medir("ordem, antes", &mut || drop(std::hint::black_box(lib.ordenar_tudo())));
+        medir("ordem, agora", &mut || drop(std::hint::black_box(lib.sorted_by_title())));
+        let order = lib.sorted_by_title();
+        for (q, fonte) in [("", None), ("", Some(library::Source::Catalogue)), ("z", Some(library::Source::Catalogue)), ("zelda", Some(library::Source::Catalogue)), ("", Some(library::Source::Classics)), ("mario", Some(library::Source::Classics))] {
+            medir(&format!("filtrar {q:?} em {fonte:?}"), &mut || drop(std::hint::black_box(lib.filtered(&order, q, library::Mode::All, fonte, None))));
+        }
+        // Um download da Steam que começa: saem os cartões dela, entra um, e tudo é ordenado.
+        let fica = |i: usize| lib.source[i] != library::Source::Steam || i % 7 > 0;
+        let refazer = |novo: bool| {
+            let mut n = library::Library::default();
+            if novo { lib.copiar_os(&mut n, fica); } else { for i in (0..lib.len()).filter(|&i| fica(i)) { lib.copy_entry(i, &mut n); } }
+            n.push("Meu Jogo Novo", library::Source::Steam, 0, 9);
+            let o = if novo { n.sorted_by_title() } else { n.ordenar_tudo() };
+            (n, o)
+        };
+        let ((a, oa), (b, ob)) = (refazer(false), refazer(true));
+        assert!(oa == ob);
+        iguais(&a, &b);
+        medir("só copiar, agora", &mut || { let mut n = library::Library::default(); lib.copiar_os(&mut n, fica); drop(std::hint::black_box(n)); });
+        medir("só soltar a memória de uma", &mut || drop(std::hint::black_box(vec![1u8; lib.len() * 200])));
+        medir("refazer a lista, antes", &mut || drop(std::hint::black_box(refazer(false))));
+        medir("refazer a lista, agora", &mut || drop(std::hint::black_box(refazer(true))));
+        medir("casar com o catálogo", &mut || { let mut l = library::Library::default(); l.emendar(&lib); let _ = std::hint::black_box(l.casar_com_o_catalogo()); });
+        medir("achar o cartão pelo nome", &mut || { let _ = std::hint::black_box((0..lib.len()).filter(|&i| lib.se_chama(i, "não existe")).count()); });
     }
 
     /// A biblioteca emendada é a mesma que a tela montava título por título, na mesma ordem.

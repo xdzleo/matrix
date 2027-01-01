@@ -115,6 +115,8 @@ pub struct Library {
     /// nela (a nota). Calculados em `ordenar_catalogo`, uma vez por troca.
     pub peso: Vec<u32>,
     pub selo: Vec<u8>,
+    /// O lugar na ordem do catálogo de onde veio (ver `dar_postos`).
+    posto: Vec<u32>,
     /// Os outros nomes de um jogo, um por linha, só de quem tem ("Biohazard 4" no "Resident Evil
     /// 4"): (posição, nomes), em ordem de posição. São poucos, e um intervalo por jogo pesaria em todos.
     outros: Vec<(u32, Box<str>)>,
@@ -208,6 +210,8 @@ pub fn console_de_agora(console: &str) -> bool {
 /// Nao ha download deste titulo. Escolhido fora da faixa 0..=100 de propósito:
 /// zero seria "baixando, 0%", que e um estado de verdade e diferente.
 pub const SEM_DOWNLOAD: u8 = 255;
+/// Não veio de um catálogo ordenado (ver `Library::dar_postos`).
+const SEM_POSTO: u32 = u32::MAX;
 /// Jogo da conta Microsoft que já está no disco (`xbox_loja`): o botão vira Jogar. Fica
 /// fora de 0..=100, então nada o desenha como progresso.
 pub const INSTALADO: u8 = 254;
@@ -225,6 +229,7 @@ impl Library {
         out.set_cover_key(n, self.cover_key(i)); out.set_target(n, self.target(i));
         out.plataforma[n] = self.plataforma[i];
         out.appid[n] = self.appid[i]; out.peso[n] = self.peso[i]; out.selo[n] = self.selo[i];
+        out.posto[n] = self.posto[i];
         let outros = self.outros_nomes(i);
         if !outros.is_empty() { out.por_outros_nomes(n, outros); }
     }
@@ -257,6 +262,7 @@ impl Library {
         self.appid.clear();
         self.peso.clear();
         self.selo.clear();
+        self.posto.clear();
         self.outros.clear();
         self.repetidos.take();
     }
@@ -283,6 +289,7 @@ impl Library {
         self.appid.push(if source == Source::Steam { title_id as u32 } else { 0 });
         self.peso.push(0);
         self.selo.push(0);
+        self.posto.push(SEM_POSTO);
         self.repetidos.take();
 
         self.title_span.len() - 1
@@ -397,7 +404,46 @@ impl Library {
     /// Ordem alfabética por título, que é o `SORT: TITLE` padrão do Omakade.
     /// Devolve os índices em vez de reordenar os arrays: reordenar invalidaria
     /// qualquer coisa que aponte para uma posição, e a ordem é só de exibição.
+    ///
+    /// O CATÁLOGO JÁ SABE A ORDEM DELE (`posto`, dado por `catalogo_pronto::Peca`): a lista é refeita no meio do uso
+    /// (um download que começa, a conta do Xbox), e ordenar cem mil nomes de novo custava quadros. Só os jogos da
+    /// pessoa são ordenados, e cada um entra no lugar dele.
     pub fn sorted_by_title(&self) -> Vec<u32> {
+        self.pelos_postos().unwrap_or_else(|| self.ordenar_tudo())
+    }
+
+    fn pelos_postos(&self) -> Option<Vec<u32>> {
+        let maior = self.posto.iter().copied().filter(|&p| p != SEM_POSTO).max()? as usize;
+        // Postos de uma lista muito maior que esta não compensam.
+        if maior / 4 > self.len() { return None; }
+        let mut do_catalogo = vec![SEM_POSTO; maior + 1];
+        let mut outros = Vec::new();
+        for (i, &p) in self.posto.iter().enumerate() {
+            if p == SEM_POSTO { outros.push(i as u32); continue; }
+            // Dois no mesmo posto: são de dois catálogos, e um não sabe do outro.
+            if std::mem::replace(&mut do_catalogo[p as usize], i as u32) != SEM_POSTO { return None; }
+        }
+        do_catalogo.retain(|&i| i != SEM_POSTO);
+        outros.sort_by_cached_key(|&i| self.title(i as usize).to_ascii_lowercase());
+        let nome = |i: u32| self.title(i as usize).bytes().map(|b| b.to_ascii_lowercase());
+        let (mut ordem, mut de) = (Vec::with_capacity(self.len()), 0);
+        for o in outros {
+            // No empate, o que está antes na lista: a ordenação é estável.
+            let ate = de + do_catalogo[de..].partition_point(|&c| nome(c).cmp(nome(o)).then(c.cmp(&o)).is_lt());
+            ordem.extend_from_slice(&do_catalogo[de..ate]);
+            ordem.push(o);
+            de = ate;
+        }
+        ordem.extend_from_slice(&do_catalogo[de..]);
+        Some(ordem)
+    }
+
+    /// Diz a cada um o posto dele, para a ordem não ser refeita. `ordem`: a de `sorted_by_title`.
+    pub fn dar_postos(&mut self, ordem: &[u32]) {
+        for (p, &i) in ordem.iter().enumerate() { self.posto[i as usize] = p as u32; }
+    }
+
+    pub(crate) fn ordenar_tudo(&self) -> Vec<u32> {
         let mut order: Vec<u32> = (0..self.len() as u32).collect();
         /* O NOME EM MINÚSCULAS É FEITO UMA VEZ POR JOGO, e não dentro da comparação. Lá
          * dentro eram duas cópias por comparação, e com o catálogo inteiro são dois milhões
@@ -410,31 +456,67 @@ impl Library {
     }
 
     /// Põe os jogos de `outra` no fim desta, de uma vez.
-    pub fn emendar(&mut self, outra: &Library) {
-        fn textos(de: &str, onde: &[(u32, u32)], para: &mut String, aonde: &mut Vec<(u32, u32)>) {
-            let base = para.len() as u32;
-            para.push_str(de);
-            aonde.extend(onde.iter().map(|&(a, b)| (a + base, b + base)));
+    pub fn emendar(&mut self, outra: &Library) { self.emendar_faixa(outra, 0..outra.len()); }
+
+    /// Copia para o fim de `para` os que ficam, na mesma ordem: o mesmo que `copy_entry` em cada um, mas os vizinhos
+    /// vão juntos. Com o catálogo inteiro na lista, um por um custava uns 20 ms no meio do desenho.
+    pub fn copiar_os(&self, para: &mut Library, fica: impl Fn(usize) -> bool) {
+        para.reservar(self);
+        let mut i = 0;
+        while i < self.len() {
+            let de = i;
+            while i < self.len() && fica(i) { i += 1; }
+            if i > de { para.emendar_faixa(self, de..i); }
+            i += 1;
         }
-        textos(&outra.names, &outra.title_span, &mut self.names, &mut self.title_span);
-        textos(&outra.cover_keys, &outra.cover_span, &mut self.cover_keys, &mut self.cover_span);
-        textos(&outra.target_keys, &outra.target_span, &mut self.target_keys, &mut self.target_span);
-        self.source.extend_from_slice(&outra.source);
-        self.minutes.extend_from_slice(&outra.minutes);
-        self.last_played.extend_from_slice(&outra.last_played);
-        self.favorite.extend_from_slice(&outra.favorite);
-        self.completion.extend_from_slice(&outra.completion);
-        self.unlocked.extend_from_slice(&outra.unlocked);
-        self.total.extend_from_slice(&outra.total);
-        self.title_id.extend_from_slice(&outra.title_id);
-        self.cover.extend_from_slice(&outra.cover);
-        self.baixando.extend_from_slice(&outra.baixando);
-        self.plataforma.extend_from_slice(&outra.plataforma);
-        self.appid.extend_from_slice(&outra.appid);
-        self.peso.extend_from_slice(&outra.peso);
-        self.selo.extend_from_slice(&outra.selo);
-        let base = self.title_span.len() - outra.len();
-        self.outros.extend(outra.outros.iter().map(|(i, nomes)| (i + base as u32, nomes.clone())));
+    }
+
+    /// Lugar para mais `outra` de uma vez: crescendo aos poucos, cada dobra copiava tudo de novo.
+    fn reservar(&mut self, outra: &Library) {
+        let n = outra.len();
+        for (t, o) in [(&mut self.names, &outra.names), (&mut self.cover_keys, &outra.cover_keys), (&mut self.target_keys, &outra.target_keys)] { t.reserve(o.len() + 4096); }
+        macro_rules! lugar { ($($v:ident)*) => { $(self.$v.reserve(n + 64);)* } }
+        lugar!(title_span cover_span target_span source minutes last_played favorite completion unlocked total title_id cover baixando plataforma appid peso selo posto);
+    }
+
+    fn emendar_faixa(&mut self, outra: &Library, r: std::ops::Range<usize>) {
+        /// Os textos que estão um atrás do outro vão num pedaço só.
+        fn textos(de: &str, onde: &[(u32, u32)], para: &mut String, aonde: &mut Vec<(u32, u32)>) {
+            let mut i = 0;
+            while i < onde.len() {
+                let (inicio, base) = (onde[i].0, para.len() as u32);
+                let (mut fim, mut j) = (inicio, i);
+                while j < onde.len() && (onde[j].0 == fim || onde[j].0 == onde[j].1) {
+                    let (a, b) = onde[j];
+                    aonde.push(if a == b { (0, 0) } else { (a - inicio + base, b - inicio + base) });
+                    if a != b { fim = b; }
+                    j += 1;
+                }
+                para.push_str(&de[inicio as usize..fim as usize]);
+                i = j;
+            }
+        }
+        let base = self.title_span.len();
+        textos(&outra.names, &outra.title_span[r.clone()], &mut self.names, &mut self.title_span);
+        textos(&outra.cover_keys, &outra.cover_span[r.clone()], &mut self.cover_keys, &mut self.cover_span);
+        textos(&outra.target_keys, &outra.target_span[r.clone()], &mut self.target_keys, &mut self.target_span);
+        self.source.extend_from_slice(&outra.source[r.clone()]);
+        self.minutes.extend_from_slice(&outra.minutes[r.clone()]);
+        self.last_played.extend_from_slice(&outra.last_played[r.clone()]);
+        self.favorite.extend_from_slice(&outra.favorite[r.clone()]);
+        self.completion.extend_from_slice(&outra.completion[r.clone()]);
+        self.unlocked.extend_from_slice(&outra.unlocked[r.clone()]);
+        self.total.extend_from_slice(&outra.total[r.clone()]);
+        self.title_id.extend_from_slice(&outra.title_id[r.clone()]);
+        self.cover.extend_from_slice(&outra.cover[r.clone()]);
+        self.baixando.extend_from_slice(&outra.baixando[r.clone()]);
+        self.plataforma.extend_from_slice(&outra.plataforma[r.clone()]);
+        self.appid.extend_from_slice(&outra.appid[r.clone()]);
+        self.peso.extend_from_slice(&outra.peso[r.clone()]);
+        self.selo.extend_from_slice(&outra.selo[r.clone()]);
+        self.posto.extend_from_slice(&outra.posto[r.clone()]);
+        let os = outra.outros.partition_point(|o| (o.0 as usize) < r.start)..outra.outros.partition_point(|o| (o.0 as usize) < r.end);
+        self.outros.extend(outra.outros[os].iter().map(|(i, nomes)| ((*i as usize - r.start + base) as u32, nomes.clone())));
         self.repetidos.take();
     }
 
