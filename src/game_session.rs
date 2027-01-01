@@ -982,15 +982,21 @@ const APIS_3D: &[&str] = &["d3d9.dll", "d3d10.dll", "d3d10_1.dll", "d3d11.dll", 
 const APIS_ANTIGAS: &[&str] = &["ddraw.dll", "d3d8.dll"];
 
 /// As pastas onde moram jogos (lidas uma vez por sessão do serviço).
-fn raizes_de_jogos() -> Vec<PathBuf> {
+///
+/// As de outro PC vêm à parte (`.1`) e só servem para um executável de lá: desligado, ele prenderia por uns 20 s quem
+/// só quer saber de um jogo daqui.
+fn raizes_de_jogos() -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut fora = Vec::new();
     let mut r = crate::download::pastas_nos_discos();
     if let Some(l) = std::env::var_os("LOCALAPPDATA") { r.push(PathBuf::from(l).join("Vitrine").join("Jogos")); }
     if let Some(root) = crate::installed::steam_root() {
-        r.extend(crate::installed::steam_libraries(&root).into_iter().map(|l| l.join("common")));
+        let (daqui, de_la) = crate::installed::steam_pastas_de_jogos(&root);
+        r.extend(daqui);
+        fora = de_la;
     }
     r.extend(crate::lojas_pc::jogos().into_iter().map(|g| g.install_dir));
     for letra in ['C', 'D', 'E', 'F'] { r.push(PathBuf::from(format!("{letra}:\\XboxGames"))); }
-    r
+    (r, fora)
 }
 
 /// O que se sabe para reconhecer um jogo aberto por fora: as pastas de jogos e a Biblioteca.
@@ -1003,7 +1009,7 @@ struct Sabe {
     xbox: bool,
     /// O nome na lista de jogos conhecidos (vazio: é um jogo, e não se sabe qual).
     conhecido: Option<String> }
-struct Onde { raizes: Vec<PathBuf>, jogos: Vec<(String, String)>, recebida: bool,
+struct Onde { raizes: (Vec<PathBuf>, Vec<PathBuf>), jogos: Vec<(String, String)>, recebida: bool,
     /// O que já se respondeu de cada executável (ler as pastas a cada 2 s seria à toa).
     vistos: std::collections::HashMap<PathBuf, Sabe>,
     /// Os executáveis que já tiveram a lista de conquistas conferida.
@@ -1248,7 +1254,8 @@ fn avaliar(hwnd: HWND, pid: u32, onde: &mut Onde, emuladores: &mut Vec<crate::em
         let na_biblioteca = pacote.as_ref().and_then(|a| onde.jogos.iter().position(|(b, _)| b.eq_ignore_ascii_case(a))).or(pelo_exe);
         // Aplicativo da Loja em tela cheia (um filme, um vídeo) desenha com a placa e não é jogo.
         if exe.to_string_lossy().to_ascii_lowercase().contains("\\windowsapps\\") && na_biblioteca.is_none() && !titulo_xbox { return None; }
-        let numa_pasta_de_jogos = na_biblioteca.is_some() || titulo_xbox || conhecido.is_some() || onde.raizes.iter().any(|r| owned_path(r, &exe));
+        let numa_pasta_de_jogos = na_biblioteca.is_some() || titulo_xbox || conhecido.is_some() || onde.raizes.0.iter().any(|r| owned_path(r, &exe))
+            || !onde.raizes.1.is_empty() && crate::jogos_no_disco::em_outro_pc(&exe) && onde.raizes.1.iter().any(|r| owned_path(r, &exe));
         /* UM EMULADOR: o jogo é a ROM dele. Com ela descoberta, vale até em janela, que é como a
          * maioria dos emuladores abre; só com o menu dele na tela, é como qualquer programa. */
         let e_emulador = crate::emulador_aberto::sistema(&exe).is_some();
@@ -1273,7 +1280,7 @@ fn avaliar(hwnd: HWND, pid: u32, onde: &mut Onde, emuladores: &mut Vec<crate::em
         c.tres_d = usa_3d(pid, numa_pasta_de_jogos).unwrap_or(numa_pasta_de_jogos);
         if !e_jogo(&c, eu) { return None; }
         // Jogo da Steam ou da Epic: pela pasta de instalação, para o tempo e as conquistas irem ao jogo certo.
-        let steam = crate::installed::steam_games().into_iter().chain(crate::lojas_pc::jogos()).find(|g| owned_path(&g.install_dir, &exe));
+        let steam = crate::installed::steam_game_do_exe(&exe, owned_path).or_else(|| crate::lojas_pc::jogos().into_iter().find(|g| owned_path(&g.install_dir, &exe)));
         let mut titulo = [0u16; 256];
         let n = unsafe { GetWindowTextW(hwnd, &mut titulo) }.max(0) as usize;
         let titulo = String::from_utf16_lossy(&titulo[..n]).trim().to_string();
@@ -1841,7 +1848,7 @@ mod tests {
 
     #[test]
     fn a_biblioteca_diz_de_quem_e_o_executavel() {
-        let mut o = Onde { raizes: Vec::new(), jogos: Vec::new(), recebida: false, vistos: Default::default(), conferidos: Default::default(), janelas: Default::default() };
+        let mut o = Onde { raizes: Default::default(), jogos: Vec::new(), recebida: false, vistos: Default::default(), conferidos: Default::default(), janelas: Default::default() };
         let exe = Path::new(r"D:\Coisas\Jogo\jogo.exe");
         assert_eq!(o.conhece(exe).na_biblioteca, None);
         o.receber(vec![("steam://rungameid/1".into(), "Outro".into()), (r"d:\coisas\jogo\JOGO.exe".into(), "Jogo".into()),

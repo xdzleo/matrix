@@ -398,8 +398,35 @@ pub fn steam_game_by_id(app_id: u32) -> Option<Game> {
 /// por ela (medido: é o prazo do Windows), e o jogo quase sempre está num disco deste. Ela só é
 /// consultada quando ele não está em nenhum.
 fn steam_game_nas(bibliotecas: Vec<PathBuf>, app_id: u32) -> Option<Game> {
-    let (fora, daqui): (Vec<_>, Vec<_>) = bibliotecas.into_iter().partition(|b| crate::jogos_no_disco::em_outro_pc(b));
+    let (fora, daqui) = separar(bibliotecas);
     steam_game_in(&daqui, app_id).or_else(|| steam_game_in(&fora, app_id))
+}
+
+/// O jogo da Steam de que este executável é. `dele`: o executável está nesta pasta de instalação?
+///
+/// O OUTRO PC SÓ É PERGUNTADO SE O JOGO ESTÁ NELE: um executável de um disco daqui não é de uma biblioteca de lá, e
+/// desligado ele prenderia esta resposta por uns 20 s.
+pub fn steam_game_do_exe(exe: &Path, dele: impl Fn(&Path, &Path) -> bool) -> Option<Game> {
+    steam_game_do_exe_nas(steam_bibliotecas_ditas(&steam_root()?), exe, dele)
+}
+
+fn steam_game_do_exe_nas(bibliotecas: Vec<PathBuf>, exe: &Path, dele: impl Fn(&Path, &Path) -> bool) -> Option<Game> {
+    let (fora, daqui) = separar(bibliotecas);
+    let achar = |b: &[PathBuf]| steam_games_em(b).into_iter().find(|g| dele(&g.install_dir, exe));
+    achar(&daqui).or_else(|| if !fora.is_empty() && crate::jogos_no_disco::em_outro_pc(exe) { achar(&fora) } else { None })
+}
+
+/// As que estão em outro PC e as dos discos daqui, sem perguntar a nenhuma.
+fn separar(bibliotecas: Vec<PathBuf>) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    bibliotecas.into_iter().partition(|b| crate::jogos_no_disco::em_outro_pc(b))
+}
+
+/// As pastas dos jogos da Steam, as de outro PC à parte: dessas, nem se existem foi perguntado.
+pub fn steam_pastas_de_jogos(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let (fora, mut daqui) = separar(steam_bibliotecas_ditas(root));
+    daqui.retain(|b| b.is_dir());
+    let jogos = |v: Vec<PathBuf>| v.into_iter().map(|b| b.join("common")).collect();
+    (jogos(daqui), jogos(fora))
 }
 
 /// A primeira biblioteca (na ordem de `steam_libraries`) com o jogo instalado.
@@ -826,6 +853,72 @@ mod tests {
             assert_eq!(steam_game_nas(b, 77).map(|g| g.name).as_deref(), Some("Daqui"));
             assert!(t.elapsed() < std::time::Duration::from_secs(2), "esperou a rede: {:?}", t.elapsed());
         }
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    fn com_biblioteca_la(nome: &str) -> (PathBuf, PathBuf) {
+        let raiz = std::env::temp_dir().join(format!("matrix-steam-{nome}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&raiz);
+        let apps = raiz.join("steamapps");
+        for (id, jogo) in [(77, "Daqui"), (78, "Outro")] {
+            std::fs::create_dir_all(apps.join("common").join(jogo)).unwrap();
+            std::fs::write(apps.join(format!("appmanifest_{id}.acf")), format!("\"AppState\"\n{{\n\"appid\" \"{id}\"\n\"name\" \"{jogo}\"\n\"installdir\" \"{jogo}\"\n\"StateFlags\" \"4\"\n}}\n")).unwrap();
+        }
+        std::fs::write(apps.join("libraryfolders.vdf"), "\"libraryfolders\"\n{\n\"0\"\n{\n\"path\" \"\\\\\\\\192.0.2.1\\\\jogos\"\n}\n}\n").unwrap();
+        (apps.join("common").join("Outro").join("bin").join("outro.exe"), raiz)
+    }
+
+    #[test]
+    fn o_pc_desligado_nao_atrasa_quem_reconhece_o_jogo_aberto() {
+        let (exe, raiz) = com_biblioteca_la("aberto");
+        let t = std::time::Instant::now();
+        let achado = |exe: &Path| steam_game_do_exe_nas(steam_bibliotecas_ditas(&raiz), exe, |p, e| e.starts_with(p));
+        assert_eq!(achado(&exe).map(|g| g.app_id), Some(78));
+        // Nem para o programa daqui que não é da Steam, que era quem mais esperava.
+        assert!(achado(Path::new(r"C:\Jogos\Solto\solto.exe")).is_none());
+        let (daqui, fora) = steam_pastas_de_jogos(&raiz);
+        assert_eq!((daqui, fora), (vec![raiz.join("steamapps").join("common")], vec![PathBuf::from(r"\\192.0.2.1\jogos\steamapps\common")]));
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "esperou a rede: {:?}", t.elapsed());
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    /// Com todas as bibliotecas respondendo, o jogo achado é o mesmo de antes, para cada um deste PC. Só lê.
+    #[test]
+    #[ignore = "a Steam deste PC"]
+    fn o_jogo_achado_e_o_mesmo_de_antes() {
+        let jogos = steam_games();
+        let dele = |p: &Path, e: &Path| e.starts_with(p);
+        for g in &jogos {
+            let exe = g.install_dir.join("jogo.exe");
+            assert_eq!(steam_game_do_exe(&exe, dele).map(|g| (g.app_id, g.install_dir)), Some((g.app_id, g.install_dir.clone())));
+        }
+        let fora = jogos.iter().filter(|g| crate::jogos_no_disco::em_outro_pc(&g.install_dir)).count();
+        println!("{} jogos iguais, {fora} deles em outro PC", jogos.len());
+    }
+
+    #[test]
+    #[ignore = "mede: espera a rede por uns 21 s"]
+    fn medir_o_jogo_aberto_com_o_pc_desligado() {
+        let (exe, raiz) = com_biblioteca_la("medida");
+        // Um endereço de cada vez: por uns segundos o Windows lembra do que não respondeu, e a conta sairia errada.
+        let fim = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() % 200 + 20;
+        let vdf = raiz.join("steamapps").join("libraryfolders.vdf");
+        std::fs::write(&vdf, std::fs::read_to_string(&vdf).unwrap().replace("192.0.2.1", &format!("192.0.2.{fim}"))).unwrap();
+        let ditas = steam_bibliotecas_ditas(&raiz);
+        let t = std::time::Instant::now();
+        println!("{:?}: {:?} em {} ms", ditas[1], std::fs::metadata(&ditas[1]).err(), t.elapsed().as_millis());
+        std::fs::write(&vdf, std::fs::read_to_string(&vdf).unwrap().replace(&format!("192.0.2.{fim}"), &format!("198.51.100.{fim}"))).unwrap();
+        let dele = |p: &Path, e: &Path| e.starts_with(p);
+        let t = std::time::Instant::now();
+        let velho = steam_games_em(&steam_libraries(&raiz)).into_iter().find(|g| dele(&g.install_dir, &exe));
+        let antes = t.elapsed().as_secs_f64() * 1e3;
+        let mut v: Vec<f64> = (0..9).map(|_| {
+            let t = std::time::Instant::now();
+            assert_eq!(steam_game_do_exe_nas(steam_bibliotecas_ditas(&raiz), &exe, dele).map(|g| g.app_id), velho.as_ref().map(|g| g.app_id));
+            t.elapsed().as_secs_f64() * 1e3
+        }).collect();
+        v.sort_by(f64::total_cmp);
+        println!("MEDIDA reconhecer o jogo: antes {antes:.0} ms, agora {:.2} ms (pior {:.2}), {:.0}x", v[4], v[8], antes / v[4]);
         let _ = std::fs::remove_dir_all(&raiz);
     }
 }

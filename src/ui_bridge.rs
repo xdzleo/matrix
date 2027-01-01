@@ -780,9 +780,7 @@ impl Worker {
                         let root = if target.starts_with(crate::emulators::PREFIX) {
                             crate::emulators::configured_executable(&target).and_then(|p|p.parent().map(|p|p.to_string_lossy().into_owned())).unwrap_or_default()
                         } else if steam_id != 0 {
-                            crate::installed::steam_games()
-                                .into_iter()
-                                .find(|g| g.app_id == steam_id)
+                            crate::installed::steam_game_by_id(steam_id)
                                 .map(|g| g.install_dir.to_string_lossy().to_string())
                                 .unwrap_or_default()
                         } else if let Some(folder) = crate::lojas_pc::pasta(&target) {
