@@ -4413,17 +4413,20 @@ pub(crate) fn detail_achievements(
         let (name, desc) = if hidden {
             ("Conquista secreta".to_string(), "Continue jogando para descobrir.".to_string())
         } else if !installed {
-            (a.name.clone(), "Destaque na loja Steam".to_string())
+            (a.name.clone(), if a.description.is_empty() { "Destaque na loja Steam".to_string() } else { a.description.clone() })
         } else {
             (a.name.clone(), a.description.clone())
         };
         // O texto centrado na altura do cartão.
         let dated = got && !a.unlocked_on.is_empty();
         let dw = col_w - (tx - ax) - right;
-        let desc_lines = micro.wrap(&desc, dw, if dated { 1 } else { 2 });
-        let block = name_font.line_height + s(2.0) + micro.line_height * desc_lines.len() as f32
-            + if dated { s(8.0) + micro_bold.line_height } else { 0.0 };
-        let mut ty = ay + ((row_h - block) * 0.5).max(s(16.0));
+        // As linhas que cabem no cartão, com a data da obtida embaixo.
+        let data_h = if dated { s(4.0) + micro_bold.line_height } else { 0.0 };
+        let cabem = ((row_h - s(16.0) - name_font.line_height - s(2.0) - data_h) / micro.line_height).floor().clamp(1.0, 3.0) as usize;
+        let desc_lines = micro.wrap(&desc, dw, cabem);
+        let block = name_font.line_height + s(2.0) + micro.line_height * desc_lines.len() as f32 + data_h;
+        let topo = ((row_h - block) * 0.5).clamp(s(8.0), s(40.0));
+        let mut ty = ay + topo;
         list.text(name_font, tx, ty, &name_font.elide(&name, tw), if got || !installed { text_c } else { soft });
         ty += name_font.line_height + s(2.0);
         for l in &desc_lines {
@@ -4431,7 +4434,7 @@ pub(crate) fn detail_achievements(
             ty += micro.line_height;
         }
         if dated {
-            list.text(micro_bold, tx, ty + s(8.0), &format!("Obtida em {}", a.unlocked_on), text_c);
+            list.text(micro_bold, tx, ty + s(4.0), &format!("Obtida em {}", a.unlocked_on), text_c);
         }
         // Em cascata, junto com o filamento.
         let p = m.conquistas_in.spring(local as f32 * 0.025, crate::motion::CONQUISTAS_IN - 0.35);
