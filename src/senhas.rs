@@ -25,7 +25,7 @@ pub fn candidatas(arquivo: &Path) -> Vec<String> {
 
 fn unicas(v: Vec<String>) -> Vec<String> {
     let mut vistas = std::collections::HashSet::new();
-    v.into_iter().filter(|s| (1..=64).contains(&s.chars().count()) && vistas.insert(s.clone())).take(MAXIMO).collect()
+    v.into_iter().filter(|s| (1..=64).contains(&s.chars().count()) && !s.chars().any(char::is_control) && vistas.insert(s.clone())).take(MAXIMO).collect()
 }
 
 fn do_download(arquivo: &Path) -> Vec<String> {
@@ -203,6 +203,11 @@ mod tests {
         assert!(do_texto("pass the compass: north").iter().all(|s| s != "compass"));
         assert!(do_texto("You need no password to play, and here is a long explanation about it: none").is_empty(), "frase comum");
         assert!(do_texto("compasso: 3/4").is_empty());
+    }
+
+    #[test]
+    fn o_que_nao_se_digita_nao_e_senha() {
+        assert_eq!(unicas(vec!["a\0b".into(), "boa".into(), String::new(), "x".repeat(65), "boa".into()]), ["boa"]);
     }
 
     #[test]

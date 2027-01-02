@@ -267,23 +267,29 @@ pub fn tem_diario(pasta: &Path) -> bool {
 /// COM SENHA, tenta a que a pessoa digitou e as que estão à vista (ver `senhas`). O HatchZip confere a
 /// senha num arquivo antes de cortar o pacote: a errada não estraga nada.
 pub fn extrair(primeira: &Path, destino: &Path, progresso: &Arc<Progresso>, digitada: Option<&str>) -> Fim {
+    let antes = tamanho(&partes(primeira));
     let fim = extrair_com(primeira, destino, progresso, None);
     if fim != Fim::Senha {
         return fim;
     }
-    let achadas = if digitada.is_some() { Vec::new() } else { crate::senhas::candidatas(primeira) };
-    for senha in digitada.map(str::to_string).into_iter().chain(achadas) {
+    // A digitada é de um arquivo da tarefa; o outro pode ter a dele à vista.
+    let mut senhas: Vec<String> = digitada.map(str::to_string).into_iter().collect();
+    senhas.extend(crate::senhas::candidatas(primeira).into_iter().filter(|s| Some(s.as_str()) != digitada));
+    let mut falha = None;
+    for senha in senhas {
         match extrair_com(primeira, destino, progresso, Some(&senha)) {
-            // O pacote já disse que tem senha: "danificado" aqui é o que sai da conta com a errada.
-            Fim::Senha | Fim::Danificado => continue,
-            fim => {
-                // Também quando parou no meio: retomar pede a senha outra vez.
+            // Medido com o HatchZip 0.1.8 em ZIP, 7z, RAR4 e RAR5: a senha errada sai sempre como "senha".
+            Fim::Senha => {}
+            Fim::Ok => {
                 crate::senhas::lembrar(&senha);
-                return fim;
+                return Fim::Ok;
             }
+            // Nem dá para dizer que a senha é esta: a próxima ainda pode abrir.
+            fim @ Fim::Falhou(_) if tamanho(&partes(primeira)) >= antes => falha = falha.or(Some(fim)),
+            fim => return fim,
         }
     }
-    Fim::Senha
+    falha.unwrap_or(Fim::Senha)
 }
 
 fn extrair_com(primeira: &Path, destino: &Path, progresso: &Arc<Progresso>, senha: Option<&str>) -> Fim {
@@ -402,6 +408,7 @@ fn rodar(
             texto
         })
     });
+    let mut guardada = false;
     let status = loop {
         match filho.try_wait() {
             Ok(Some(status)) => break Some(status),
@@ -417,6 +424,12 @@ fn rodar(
         }
         if !manter {
             let resta = tamanho(partes);
+            /* ENCOLHEU, ENTÃO A SENHA É A CERTA (ele confere antes de cortar). Guardada já: fechar o
+             * Matrix agora deixaria um pacote pela metade que só ela abre. */
+            if let Some(senha) = senha.filter(|_| resta < total && !guardada) {
+                crate::senhas::lembrar(senha);
+                guardada = true;
+            }
             let feito = 1.0 - resta as f64 / total as f64;
             progresso.milesimos.store((feito.clamp(0.0, 1.0) * 1000.0) as u32, Ordering::Relaxed);
         } else {
