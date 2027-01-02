@@ -638,7 +638,7 @@ impl Service {
                                         repetir_em = (!pendentes.is_empty()).then(tokio::time::Instant::now);
                                     }
                                     Err(error) => {
-                                        let rede = crate::xbox_windows::falha_de_rede(&error.to_string());
+                                        let rede = passageira(&error);
                                         // A recusa também é tentada de novo: a conta guardada já foi
                                         // recusada estando boa (o relógio do PC errado).
                                         if rede || !a_pessoa {
@@ -1125,7 +1125,7 @@ async fn connect(shared: &Arc<Shared>, a_pessoa: bool) -> Result<Session, xau_co
         /* A REDE NÃO RESPONDEU: a conta guardada continua boa. Abrir a janela do login
          * aqui pedia a senha de quem já estava conectado (e a janela também precisa da
          * rede); quem chamou tenta de novo sozinho. */
-        Err(error) if crate::xbox_windows::falha_de_rede(&error.to_string()) => return Err(error),
+        Err(error) if passageira(&error) => return Err(error),
         Err(error) if !a_pessoa => return Err(error),
         Err(error) => shared.publish(move |s| s.status = format!("a conta do Xbox não renovou ({}), entre de novo", short(&error))),
     }
@@ -1154,6 +1154,11 @@ async fn connect(shared: &Arc<Shared>, a_pessoa: bool) -> Result<Session, xau_co
     }
     // Por último, a reserva mais antiga: o token do app Xbox aberto. Não se renova.
     connect_pela_memoria(shared).await
+}
+
+/// A rede caiu, ou o Xbox está fora do ar ou pedindo calma (429, 5xx): a conta guardada continua boa.
+fn passageira(erro: &xau_core::Error) -> bool {
+    erro.is_transient_server_error() || crate::xbox_windows::falha_de_rede(&erro.to_string())
 }
 
 /// Uma sessão a partir de um token do Xbox Live já pronto.

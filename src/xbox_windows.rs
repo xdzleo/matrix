@@ -100,6 +100,11 @@ async fn http() -> Result<reqwest::Client> {
     Ok(cliente(achado)?)
 }
 
+/// Traz a hora do servidor para quem assina (ver `primeiro_que_responde`).
+pub async fn acertar_hora() {
+    let _ = http().await;
+}
+
 /// Testa os endereços ao mesmo tempo e devolve o primeiro que completa o aperto de mão.
 async fn primeiro_que_responde(enderecos: &[std::net::SocketAddr]) -> Option<std::net::SocketAddr> {
     let mut testes = tokio::task::JoinSet::new();

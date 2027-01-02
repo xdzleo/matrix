@@ -913,6 +913,12 @@ pub fn mudou() -> bool {
 /// Fora do modo livre, a barra fica nas telas que não são a do console (ver o topo).
 pub static FORA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Este pedido tira a pessoa do Matrix (e liga o modo livre)? O clique na barra do outro monitor, com o
+/// Matrix na tela dele, não: o controle continua sendo de quem está na TV. `tela`: a do pedido, quando há.
+pub fn sai_do_matrix(tela: Option<isize>, console: isize) -> bool {
+    !FORA.load(std::sync::atomic::Ordering::Acquire) || pelo_controle() || tela == Some(console)
+}
+
 /// A janela da barra e se ela está em foco, para a thread do mouse do controle (que não vê
 /// o estado daqui): com a barra na frente SEM foco, o mouse continua valendo.
 static JANELAS: [std::sync::atomic::AtomicUsize; 8] = [const { std::sync::atomic::AtomicUsize::new(0) }; 8];
@@ -2586,6 +2592,21 @@ mod tests {
         assert_eq!(acao_do_mouse(&t, 0, 7, WM_LBUTTONUP), Some(Acao::Rapido(7)));
         assert_eq!(acao_do_mouse(&t, 0, 7, WM_MBUTTONUP), None);
         assert_eq!(mesmo_item(&t, &[Item::botao_iniciar(), Item::botao_telas(), Item::botao_rapido()]), Some(2));
+    }
+
+    #[test]
+    fn o_clique_na_barra_do_outro_monitor_nao_tira_o_controle_da_tv() {
+        use std::sync::atomic::Ordering::Release;
+        PELO_CONTROLE.set(false);
+        FORA.store(false, Release);
+        assert!(sai_do_matrix(None, 1) && sai_do_matrix(Some(2), 1), "no modo livre é como sempre");
+        FORA.store(true, Release);
+        let (app, outra, console) = (sai_do_matrix(None, 1), sai_do_matrix(Some(2), 1), sai_do_matrix(Some(1), 1));
+        PELO_CONTROLE.set(true);
+        let controle = sai_do_matrix(Some(2), 1);
+        PELO_CONTROLE.set(false);
+        FORA.store(false, Release);
+        assert_eq!((app, outra, console, controle), (false, false, true, true));
     }
 
     #[test]

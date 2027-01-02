@@ -40,6 +40,8 @@ pub async fn renovar() -> Result<Option<String>, xau_core::Error> {
     let Some(caminho) = caminho() else { return Ok(None) };
     let Some(guardada) = AuthSession::load_from(&caminho)? else { return Ok(None) };
     let Some(refresh) = guardada.refresh_token.clone().filter(|r| !r.is_empty()) else { return Ok(None) };
+    // Esta conta não passa por `xbox_windows::http`, que é quem descobre a hora certa.
+    crate::xbox_windows::acertar_hora().await;
     let token = DeviceCodeFlow::xbox_app_pc()?.refresh(&refresh).await?;
     let mut nova = AuthSession::from_oauth(&token);
     // A Microsoft costuma girar o refresh token; quando não manda outro, o velho vale.
