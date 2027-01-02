@@ -54,31 +54,43 @@ pub struct Retrato {
     pub recado: String,
 }
 
-/// `Ler(true)`: com a letra da música.
-enum Pedido { Ler(bool), Fazer(DoGuia, String) }
+/// `Ler(true)`: com a letra da música. `Contados`: quantos controles há, quando a conta acaba.
+enum Pedido { Ler(bool), Fazer(DoGuia, String), Contados(usize) }
 
 pub struct Servico { tx: Sender<Pedido>, rx: Receiver<Retrato> }
 
 impl Servico {
-    pub fn iniciar() -> Servico {
+    pub fn iniciar() -> Servico { Self::contando_com(|| crate::input::controles().len()) }
+
+    /* A CONTA DOS CONTROLES ANDA À PARTE. Perguntar ao GameInput leva quase um segundo, sempre, e tudo esperava por
+     * ela: o microfone emudecido, a saída trocada e o verso da música só apareciam na tela um segundo depois. */
+    fn contando_com(contar: fn() -> usize) -> Servico {
         let (tx, pedidos) = mpsc::channel::<Pedido>();
+        let de_volta = tx.clone();
         let (saida, rx) = mpsc::channel::<Retrato>();
         let _ = std::thread::Builder::new().name("vitrine-guia-pc".into()).spawn(move || {
             unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
             let mut arte = (String::new(), String::new());
             let (mut letra, mut com_letra) = (crate::letra::Letra::default(), false);
+            let (mut controles, mut contando) = (0, false);
             while let Ok(primeiro) = pedidos.recv() {
-                let mut recado = String::new();
+                let (mut recado, mut recontar) = (String::new(), false);
                 // Os pedidos de leitura que se juntaram valem um só.
                 let resto: Vec<Pedido> = pedidos.try_iter().collect();
                 for pedido in std::iter::once(primeiro).chain(resto) {
                     match pedido {
-                        Pedido::Ler(sim) => com_letra = sim,
+                        Pedido::Ler(sim) => (com_letra, recontar) = (sim, true),
+                        Pedido::Contados(n) => (controles, contando) = (n, false),
                         Pedido::Fazer(o_que, id) => if let Err(e) = fazer(o_que, &id) { recado = e; },
                     }
                 }
+                if recontar && !contando {
+                    let de_volta = de_volta.clone();
+                    contando = std::thread::Builder::new().name("vitrine-guia-controles".into())
+                        .spawn(move || { let _ = de_volta.send(Pedido::Contados(contar())); }).is_ok();
+                }
                 if !com_letra { letra.largar(); }
-                if saida.send(Retrato { saidas: saidas(), mic: mic(), musica: musica(&mut arte, com_letra.then_some(&mut letra)), foto: ultima_foto(), controles: crate::input::controles().len(), recado }).is_err() { return; }
+                if saida.send(Retrato { saidas: saidas(), mic: mic(), musica: musica(&mut arte, com_letra.then_some(&mut letra)), foto: ultima_foto(), controles, recado }).is_err() { return; }
                 crate::wake::notify();
             }
         });
@@ -229,6 +241,49 @@ fn ultima_foto() -> Option<Foto> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_conta_dos_controles_nao_segura_o_resto() {
+        let s = Servico::contando_com(|| { std::thread::sleep(Duration::from_secs(3)); 2 });
+        let t = std::time::Instant::now();
+        s.ler(false);
+        let primeiro = s.rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        // Aqui há som, mídia e disco de verdade: o que importa é não ter esperado a conta.
+        assert!(t.elapsed() < Duration::from_millis(2800) && primeiro.controles == 0, "{:?}", t.elapsed());
+        s.ler(false);
+        assert_eq!(s.rx.recv_timeout(Duration::from_secs(20)).unwrap().controles, 0);
+        // O número chega sozinho, sem outro pedido da tela, e fica.
+        assert_eq!(s.rx.recv_timeout(Duration::from_secs(20)).unwrap().controles, 2);
+        s.ler(false);
+        assert_eq!(s.rx.recv_timeout(Duration::from_secs(20)).unwrap().controles, 2);
+    }
+
+    /// Só lê: o som, a mídia e os controles deste PC.
+    #[test]
+    #[ignore = "mede"]
+    fn medir_o_retrato() {
+        unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
+        let mut arte = Default::default();
+        let (mut antes, mut agora) = (Vec::new(), Vec::new());
+        let s = Servico::iniciar();
+        let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
+        for n in 0..11 {
+            let t = std::time::Instant::now();
+            let r = Retrato { saidas: saidas(), mic: mic(), musica: musica(&mut arte, None), foto: ultima_foto(), controles: crate::input::controles().len(), ..Default::default() };
+            if n > 0 { antes.push(ms(t)); }
+            let t = std::time::Instant::now();
+            s.ler(false);
+            let novo = s.rx.recv_timeout(Duration::from_secs(20)).unwrap();
+            if n > 0 { agora.push(ms(t)); }
+            std::thread::sleep(Duration::from_millis(1500));
+            let fim = s.chegou().unwrap_or(novo);
+            assert_eq!((fim.saidas, fim.mic, fim.controles), (r.saidas, r.mic, r.controles));
+        }
+        for (nome, mut v) in [("antes", antes), ("agora", agora)] {
+            v.sort_by(f64::total_cmp);
+            println!("MEDIDA {nome}: mediana {:.1} ms, pior {:.1} ms", v[v.len() / 2], v[v.len() - 1]);
+        }
+    }
 
     #[test]
     fn a_captura_do_cartao_e_a_mais_nova_e_so_imagem() {
