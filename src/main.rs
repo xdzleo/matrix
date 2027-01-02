@@ -13429,12 +13429,13 @@ unsafe fn run() -> windows::core::Result<()> {
         /* Os ícones das conquistas sobem pelo mesmo caminho, no mesmo teto de
          * quatro por quadro. A fila deles só tem alguma coisa nos segundos
          * seguintes a abrir uma ficha de jogo pela primeira vez. */
+        for nome in covers::icones_refeitos() { icon_array.trocar(nome); }
         let icones_subiram = icon_array.flush(&cmd_list);
         if let Some(b) = boot_array.as_mut() { b.flush(&cmd_list); }
         {
             // Um ícone que saiu da placa leva junto quem apontava para a vaga dele.
             // Lidas uma vez só: `tomadas` esvazia a lista.
-            let trocaram = icones_subiram > 0 && !icon_array.tomadas().is_empty();
+            let trocaram = icones_subiram > 0 && (!icon_array.tomadas().is_empty() | !icon_array.trocadas().is_empty());
             if trocaram {
                 for row in ui.achievements.iter_mut() {
                     row.icon = icon_array.slice_of(&row.icon_url);
