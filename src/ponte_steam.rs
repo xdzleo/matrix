@@ -109,7 +109,7 @@ pub(crate) fn appid_pelo_nome(jogo: &str) -> Option<u32> {
         return Some(g.app_id);
     }
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
-    rt.block_on(crate::sources::buscar_na_loja(jogo)).map(|(appid, _)| appid)
+    rt.block_on(crate::sources::buscar_na_loja(jogo)).ok().flatten().map(|(appid, _)| appid)
 }
 
 fn atender(

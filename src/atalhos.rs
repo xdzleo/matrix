@@ -209,7 +209,7 @@ async fn artes(cliente: &reqwest::Client, j: &Jogo) -> Artes {
         appid = j.exe.parent().and_then(|pasta| crate::saves::appid_da_pasta(&crate::saves::raiz_do_jogo(pasta))).unwrap_or(0);
     }
     if appid == 0 {
-        if let Some((id, _)) = crate::sources::buscar_na_loja(nome_base(&j.nome)).await { appid = id; }
+        if let Ok(Some((id, _))) = crate::sources::buscar_na_loja(nome_base(&j.nome)).await { appid = id; }
     }
     if appid != 0 {
         const BASE: &str = "https://shared.cloudflare.steamstatic.com/store_item_assets/";
