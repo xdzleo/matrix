@@ -60,7 +60,7 @@ mod centro;
 pub use centro::{andar_nos_ajustes as andar_nos_ajustes_do_jogo, passo as passo_da_ficha, passo_nas_conquistas, por_captura as ficha_por_captura};
 #[path = "xbox_perfil.rs"]
 mod conta;
-pub use conta::{capas as capas_do_perfil, entrada as entrada_do_perfil, perfil, vaga as vaga_da_capa};
+pub use conta::{capa_grande, capas as capas_do_perfil, entrada as entrada_do_perfil, perfil, vaga as vaga_da_capa};
 #[path = "xbox_sons.rs"]
 mod sons;
 pub use sons::ouvido;

@@ -373,8 +373,14 @@ fn selo(list: &mut QuadList, font: &crate::text::Font, x: f32, y: f32, d: f32, l
     list.text(font, x + (d - font.measure(letra)) * 0.5, y + (d - font.line_height) * 0.5, letra, dentro);
 }
 
-fn capa(list: &mut QuadList, x: f32, y: f32, d: f32, slot: i32, raio: f32, cor: Color) {
-    if slot >= 0 {
+/// A capa de um jogo. O ícone tem 128 pixels de lado, e na TV 4K o lugar dela passa de 300 (e de 900 com o jogo
+/// aberto): ele só aparece enquanto a grande não chega.
+#[allow(clippy::too_many_arguments)]
+fn capa(list: &mut QuadList, ui: &UiState, url: &str, x: f32, y: f32, d: f32, raio: f32, cor: Color) {
+    let slot = ui.perfil.slot(url);
+    if let Some(grande) = crate::xboxish::capa_grande(ui, url) {
+        list.cover_fill_em(x, y, d, d, grande, raio, 0.5);
+    } else if slot >= 0 {
         list.icon(x, y, d, d, slot as u32, raio);
     } else {
         list.rect(x, y, d, d, cor, raio);
@@ -501,7 +507,7 @@ pub fn draw(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui
     let at = list.mark();
     match t.jogo_aberto() {
         None if recentes => lista_recentes(list, theme, atlas, fonts, t, f.x, y0, f.w, foot_y - 20.0 * s - y0, s),
-        Some(j) => conquistas(list, theme, atlas, fonts, t, j, f.x, y0, f.w, foot_y - 20.0 * s - y0, s, ponto),
+        Some(j) => conquistas(list, theme, atlas, fonts, ui, j, f.x, y0, f.w, foot_y - 20.0 * s - y0, s, ponto),
         None => lista(list, atlas, fonts, ui, t, f.x, y0, f.w, foot_y - 20.0 * s - y0, s, accent, ponto, big),
     }
     let e = enter(1);
@@ -555,7 +561,7 @@ fn lista(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, t: &Te
         glass::panel(list, x, y, lw, row_h, r, s);
         glass::lens(list, x, y, lw, row_h, r, if foco { 1.0 } else { 0.0 });
         let tinta = glass::letra(glass::TEXT, if foco { 1.0 } else { 0.0 });
-        capa(list, x, y, row_h, t.slot(&j.imagem), r, crate::layout::cover_colors(&j.nome).0);
+        capa(list, ui, &j.imagem, x, y, row_h, r, crate::layout::cover_colors(&j.nome).0);
         let tx = x + row_h + 30.0 * s;
         let pct = j.porcento();
         let pct_txt = format!("{pct}%");
@@ -602,7 +608,8 @@ fn lista(list: &mut QuadList, atlas: &Atlas, fonts: &Fonts, ui: &UiState, t: &Te
 
 /// Um jogo aberto: o resumo à esquerda e a lista de conquistas à direita.
 #[allow(clippy::too_many_arguments)]
-fn conquistas(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, t: &Tela, j: &Jogo, x: f32, y0: f32, w: f32, h: f32, s: f32, ponto: &str) {
+fn conquistas(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, ui: &UiState, j: &Jogo, x: f32, y0: f32, w: f32, h: f32, s: f32, ponto: &str) {
+    let t = &ui.perfil;
     let body = atlas.font(fonts.sub);
     let micro = atlas.font(fonts.micro);
     let micro_bold = atlas.font(fonts.micro_bold);
@@ -615,7 +622,7 @@ fn conquistas(list: &mut QuadList, theme: &Theme, atlas: &Atlas, fonts: &Fonts, 
     // número caía em cima do rodapé.
     let texto_h = body.line_height * 2.0 + big.line_height + micro.line_height * 4.0 + 100.0 * s;
     let cd = (lw - 40.0 * s).min(h * 0.56).min(h - texto_h).max(120.0 * s);
-    capa(list, x, y0, cd, t.slot(&j.imagem), 20.0 * s, crate::layout::cover_colors(&j.nome).0);
+    capa(list, ui, &j.imagem, x, y0, cd, 20.0 * s, crate::layout::cover_colors(&j.nome).0);
     let mut y = y0 + cd + 22.0 * s;
     let tw = lw - 40.0 * s;
     let mut linhas = 0;

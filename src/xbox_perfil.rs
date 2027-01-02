@@ -110,17 +110,22 @@ pub fn vaga(url: &str) -> u32 {
 
 /// As capas dos cartões à vista e de um pouco em volta.
 pub fn capas(ui: &UiState) -> Vec<String> {
-    if ui.screen != Screen::Perfil || ui.tema != crate::temas::Tema::Xbox || ui.perfil.aba == ABA_RECENTES { return Vec::new(); }
+    if ui.screen != Screen::Perfil || !matches!(ui.tema, crate::temas::Tema::Xbox | crate::temas::Tema::Tungsten) || ui.perfil.aba == ABA_RECENTES { return Vec::new(); }
     let sel = ui.perfil.sel[ui.perfil.aba];
     let mut l: Vec<String> = ui.perfil.jogos().iter().skip(sel.saturating_sub(4)).take(12).filter(|j| !j.imagem.is_empty()).map(|j| grande(&j.imagem)).collect();
     l.dedup();
     l
 }
 
+/// A capa grande deste endereço, se já está na placa.
+pub fn capa_grande(ui: &UiState, url: &str) -> Option<u32> {
+    ui.ps5_capas.get(&vaga(&grande(url))).filter(|f| **f >= 0).map(|f| *f as u32)
+}
+
 /// A capa que já está na placa: a grande, ou o ícone enquanto ela não chega.
 fn capa_do(ui: &UiState, url: &str) -> Capa {
-    match (ui.ps5_capas.get(&vaga(&grande(url))), ui.perfil.slot(url)) {
-        (Some(&f), _) if f >= 0 => Capa::Quadrada(f as u32),
+    match (capa_grande(ui, url), ui.perfil.slot(url)) {
+        (Some(f), _) => Capa::Quadrada(f),
         (_, f) if f >= 0 => Capa::Icone(f as u32),
         _ => Capa::Nenhuma,
     }
