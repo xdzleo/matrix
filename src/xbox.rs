@@ -120,6 +120,8 @@ pub struct Snapshot {
     pub ficha: Option<Arc<crate::xbox_social::Ficha>>,
     /// O que "Sincronizar conquistas com o Xbox" faria agora, calculado sem destrancar.
     pub sync_plano: Option<(u64, PlanoSync)>,
+    /// O G do Xbox das conquistas de um jogo da Steam, pelo número dele lá (ver `g_da_steam`).
+    pub g_da_steam: Option<(u32, Arc<crate::g_da_steam::Mapa>)>,
 }
 
 /// O que a sincronização Steam → Xbox destrancaria, contado antes de destrancar.
@@ -241,6 +243,8 @@ pub enum Command {
     /// emuladores de PC: o mod guarda o número que o jogo mandaria). Sem nome para casar,
     /// sem como casar errado. Em silêncio: só a linha de estado e o diário.
     SyncIds { title_id: u64, ids: Vec<String> },
+    /// Quanto valem no Xbox as conquistas deste jogo da Steam (`Snapshot::g_da_steam`). Só lê.
+    GDaSteam { appid: u32, nome: String, title_id: Option<u64> },
     /// Calcula o que `SyncFromSteam` destrancaria, sem destrancar (`Snapshot::sync_plano`).
     PlanoSync { title_id: u64, unlocked_names: Vec<String>, app_id: u32, unlocked_ids: Vec<String> },
     /// Passa a dizer no perfil que a pessoa está jogando este título.
@@ -751,6 +755,17 @@ impl Service {
                                     refresh_profile(&worker, &session.client, &session.xuid).await;
                                     load(&worker, session, &mut index).await;
                                 }
+                            }
+                            // À parte: a fila não espera por uma consulta que só enfeita a ficha.
+                            Command::GDaSteam { appid, nome, title_id } => {
+                                let conta = session.as_ref().map(|s| (s.client.clone(), s.xuid.clone()));
+                                let worker = worker.clone();
+                                tokio::spawn(async move {
+                                    crate::g_da_steam::buscar(conta, appid, &nome, title_id, |g| {
+                                        let g = Arc::new(g);
+                                        worker.publish(move |s| s.g_da_steam = Some((appid, g)));
+                                    }).await;
+                                });
                             }
                             Command::PlanoSync { title_id, unlocked_names, app_id, unlocked_ids } => {
                                 let Some(session) = session.as_ref() else { continue };
@@ -1977,6 +1992,35 @@ async fn nomes_em_ingles(app_id: u32) -> std::collections::HashMap<String, crate
     m
 }
 
+/// O G de cada conquista da Steam, pelo par dela no Xbox: a chave é o nome, no idioma da Steam e em inglês. Vazio quando
+/// não é o mesmo jogo: menos de um terço da lista menor tem par (a regra de `conquistas_batem`).
+fn casar_o_g(pt: &std::collections::HashMap<String, crate::conquistas_extra::Info>, en: &std::collections::HashMap<String, crate::conquistas_extra::Info>, xbox: &[Achievement]) -> crate::g_da_steam::Mapa {
+    let por_nome = unique_achievement_names(xbox);
+    let ids: std::collections::HashSet<&String> = pt.keys().chain(en.keys()).collect();
+    let (mut g, mut pares) = (crate::g_da_steam::Mapa::new(), std::collections::HashSet::new());
+    for id in &ids {
+        let nomes = [pt.get(*id), en.get(*id)].map(|i| i.map(|i| i.title.as_str()).filter(|t| !t.is_empty()));
+        let Some(um) = nomes[0].or(nomes[1]) else { continue };
+        let Some(a) = achar_no_xbox(&por_nome, um, nomes[1]) else { continue };
+        pares.insert(a.id.as_str());
+        for n in nomes.into_iter().flatten() { g.insert(normalize(n), (a.gamerscore, a.raridade.unwrap_or(-1.0))); }
+    }
+    let menor = ids.len().min(xbox.len());
+    if menor == 0 || pares.len() * 3 < menor { Default::default() } else { g }
+}
+
+/// O G de um jogo da Steam. `None`: não deu para saber (rede, Xbox fora). Vazio: não há versão no Xbox, ou não é o mesmo.
+pub(crate) async fn g_de_um_jogo(client: &XboxClient, xuid: &str, appid: u32, nome: &str, titulo: Option<u64>) -> Option<crate::g_da_steam::Mapa> {
+    let titulo = match titulo { Some(t) => Some(t), None => procurar_titulo(nome).await.ok()? };
+    let Some(titulo) = titulo else { return Some(Default::default()) };
+    let xbox = do_titulo_lista(client.get_achievements_for_title(xuid, &titulo.to_string()).await.ok()?.achievements, titulo);
+    if xbox.is_empty() { return None; }
+    let en = nomes_em_ingles(appid).await;
+    let pt = tokio::task::spawn_blocking(move || crate::conquistas_extra::steam_schema(appid)).await.unwrap_or_default();
+    if en.is_empty() && pt.is_empty() { return None; }
+    Some(casar_o_g(&pt, &en, &xbox))
+}
+
 /// Leva UMA conquista ganha fora do Xbox para a conta, casada pelo nome; a
 /// notificação ganha o selo só depois da confirmação do servidor.
 async fn bridge_one(
@@ -3152,6 +3196,40 @@ mod casamento_por_idioma {
 #[cfg(test)]
 mod plano_de_sincronizar {
     use super::*;
+
+    /// As listas do perfil guardado (só lê) com as da Steam, públicas: VITRINE_PARES tem `appid;nome no Xbox` por linha.
+    #[test]
+    #[ignore = "usa a rede e o perfil guardado"]
+    fn medir_o_g_da_steam() {
+        let perfil: crate::perfil::Perfil = serde_json::from_slice(&std::fs::read(std::env::var("VITRINE_PERFIL_XBOX").unwrap()).unwrap()).unwrap();
+        for l in std::fs::read_to_string(std::env::var("VITRINE_PARES").unwrap()).unwrap().lines() {
+            let (appid, nome) = l.split_once(';').unwrap();
+            let appid: u32 = appid.parse().unwrap();
+            let Some(j) = perfil.jogos.iter().find(|j| j.nome == nome) else { continue };
+            let xbox: Vec<Achievement> = j.conquistas.iter().map(|c| Achievement { id: c.id.clone(), name: c.nome.clone(), gamerscore: c.gs, ..Default::default() }).collect();
+            let (pt, en) = (crate::conquistas_extra::steam_schema_lang(appid, "brazilian"), crate::conquistas_extra::steam_schema_lang(appid, "english"));
+            let g = casar_o_g(&pt, &en, &xbox);
+            let com = pt.values().filter(|i| g.contains_key(&normalize(&i.title))).count();
+            println!("PAR {appid:>8}: Steam {:>3}, Xbox {:>3}, com G {com:>3}", pt.len(), xbox.len());
+        }
+    }
+
+    #[test]
+    fn o_g_da_steam_e_o_do_par_e_so_do_mesmo_jogo() {
+        let a = |id: &str, nome: &str, g: u32| Achievement { id: id.into(), name: nome.into(), gamerscore: g, raridade: Some(4.0), ..Default::default() };
+        let i = |t: &str| crate::conquistas_extra::Info { title: t.into(), ..Default::default() };
+        let xbox = [a("1", "First Victory", 10), a("2", "Old Friend", 25), a("3", "Twice", 5), a("4", "Twice", 50)];
+        let pt = std::collections::HashMap::from([("A".to_string(), i("Primeira vitória")), ("B".to_string(), i("Velho amigo")), ("C".to_string(), i("Duas vezes")), ("D".to_string(), i("Só na Steam"))]);
+        let en = std::collections::HashMap::from([("A".to_string(), i("First Victory")), ("B".to_string(), i("Old Friend")), ("C".to_string(), i("Twice"))]);
+        let g = casar_o_g(&pt, &en, &xbox);
+        assert_eq!((g.get(&normalize("Primeira vitória")), g.get(&normalize("Old Friend"))), (Some(&(10, 4.0)), Some(&(25, 4.0))));
+        assert!(!g.contains_key(&normalize("Duas vezes")), "nome repetido no Xbox não diz qual é");
+        assert!(!g.contains_key(&normalize("Só na Steam")));
+        // Um nome comum em quatro: é outro jogo.
+        let outro = [a("1", "First Victory", 10), a("2", "x", 5), a("3", "y", 5), a("4", "z", 5)];
+        assert!(casar_o_g(&pt, &en, &outro).is_empty());
+        assert!(casar_o_g(&pt, &en, &[]).is_empty());
+    }
 
     #[test]
     fn conta_o_que_destranca_o_gamerscore_o_que_ja_esta_e_o_sem_par() {

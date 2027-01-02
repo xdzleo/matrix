@@ -1826,6 +1826,8 @@ pub struct UiState {
     pub sync_plano: Option<crate::xbox::PlanoSync>,
     /// O `apiname` de cada uma, na mesma ordem (para o nome em inglês).
     pub steam_unlocked_ids: Vec<String>,
+    /// O G nas conquistas da ficha é o que elas valem no Xbox, e não o que a pessoa fez lá.
+    pub g_so_no_xbox: bool,
     /// A pessoa pediu para entrar na conta do Xbox pelo cabecalho.
     pub wants_connect: bool,
     /// A pontuacao total da conta do Xbox. Vazia sem conta ligada.
@@ -2223,6 +2225,7 @@ impl Default for UiState {
             steam_unlocked: Vec::new(),
             sync_plano: None,
             steam_unlocked_ids: Vec::new(),
+            g_so_no_xbox: false,
             wants_connect: false,
             gamerscore: String::new(),
             avatar: -1,
@@ -3922,7 +3925,7 @@ fn achievements_panel(
     // O placar do Xbox, à direita, quando o jogo tem.
     let (tem, tudo) = ui.achievements.iter().fold((0, 0), |(t, s), a| (t + if a.unlocked { a.gamerscore } else { 0 }, s + a.gamerscore));
     if tudo > 0 {
-        let g = format!("{tem} de {tudo} G");
+        let g = if ui.g_so_no_xbox { format!("{tudo} G no Xbox") } else { format!("{tem} de {tudo} G") };
         let gw = bold.measure(&g);
         if x + w - gw > fim + s(16.0) { list.text(bold, x + w - gw, yy + value_font.ascent - bold.ascent, &g, white); }
     }
@@ -4302,7 +4305,9 @@ pub(crate) fn detail_achievements(
     } else if total > 0 {
         line(list, &mut ty, "Obtidas", &format!("{done} de {total}"), white);
         line(list, &mut ty, "Faltam", &(total - done).to_string(), white);
-        if gs_total > 0 {
+        if gs_total > 0 && ui.g_so_no_xbox {
+            line(list, &mut ty, "No Xbox", &format!("{gs_total} G"), white);
+        } else if gs_total > 0 {
             line(list, &mut ty, "Gamerscore", &format!("{gs_done} de {gs_total} G"), white);
         }
         if let Some(g) = crate::g_estimado::do_jogo(ui.achievements.iter().map(|a| (a.gamerscore, a.raridade))) {
