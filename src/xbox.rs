@@ -490,7 +490,7 @@ impl Service {
                                             diario(&format!("{} · {} · desisti depois de {} tentativas em 7 dias", p.earned.key, p.earned.title, p.tentativas));
                                             continue;
                                         }
-                                        if p.quando > agora { ficam.push(p); continue; }
+                                        if falta(&p, agora) > 0 { ficam.push(p); continue; }
                                         let fim = levar(&worker, session, &mut index, &mut p).await;
                                         if remarcar(&mut p, fim) { ficam.push(p); }
                                     }
@@ -1651,10 +1651,16 @@ fn acordar(pendentes: &mut [Pendente]) {
     for p in pendentes { p.quando = 0; }
 }
 
+/// Quantos segundos faltam para tentar esta. Mais de uma hora não é espera nossa: é a hora do PC que foi
+/// corrigida para trás depois de anotada, e aí é já.
+fn falta(p: &Pendente, agora: u64) -> u64 {
+    Some(p.quando.saturating_sub(agora)).filter(|s| *s <= 3600).unwrap_or(0)
+}
+
 /// O instante da tentativa mais próxima, ou nada com a fila vazia.
 fn proxima_tentativa(pendentes: &[Pendente]) -> Option<tokio::time::Instant> {
     let agora = agora_s();
-    pendentes.iter().map(|p| p.quando.saturating_sub(agora)).min()
+    pendentes.iter().map(|p| falta(p, agora)).min()
         .map(|s| tokio::time::Instant::now() + std::time::Duration::from_secs(s.max(1)))
 }
 

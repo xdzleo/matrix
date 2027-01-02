@@ -232,7 +232,8 @@ impl Service {
                         // O jogo morreu (fechou ou caiu): a tela volta para a
                         // dashboard ANTES da varredura de processos, que custa
                         // milissegundos com a tela sem dono.
-                        if active.as_ref().is_some_and(|s|s.started&&s.game_processes_ended()) {
+                        // Com o launcher aberto a sessão continua (a regra está na volta de baixo).
+                        if active.as_ref().is_some_and(|s|s.started&&s.game_processes_ended()&&s.launcher().is_none()) {
                             let _=events.send(Event::Ended);
                             if let Some(s)=active.take(){finish(&mut store,&s,&events);}
                         }
@@ -618,7 +619,7 @@ impl Service {
                         let _=events.send(Event::TimedOut(message));
                     } else if s.started&&checkpoint.elapsed()>=Duration::from_secs(15){
                         if let Some(store)=store.as_mut(){
-                            if let Err(e)=store.elapsed(s.identities(),now(),s.counted.elapsed().as_secs()){let _=events.send(Event::Notice(e.to_string()));}
+                            if let Err(e)=store.elapsed(s.identities(),now(),jogado(s.counted.elapsed())){let _=events.send(Event::Notice(e.to_string()));}
                             s.counted+=Duration::from_secs(s.counted.elapsed().as_secs());
                             let _=events.send(Event::History(store.history()));
                         }
@@ -639,7 +640,7 @@ impl Service {
             crate::guarda_tv::alvo(0, &[]);
             drop(sem_foco);
             if let (Some(store),Some(s))=(store.as_mut(),active.as_ref()){
-                if s.started{let _=store.elapsed(s.identities(),now(),s.counted.elapsed().as_secs());}
+                if s.started{let _=store.elapsed(s.identities(),now(),jogado(s.counted.elapsed()));}
             }
             // Exiting the dashboard never terminates a game. Handles simply close.
         }).expect("a linha da sessão");
@@ -656,11 +657,14 @@ impl Service {
     pub fn poll(&self) -> Option<Event> { self.rx.try_recv().ok() }
 }
 
+/// O tempo jogado desde a última conta, que é feita a cada 15 s. O PC DORMINDO CONTA NO RELÓGIO: uma noite
+/// suspenso com o jogo aberto virava oito horas jogadas.
+fn jogado(desde:Duration)->u64 { desde.as_secs().min(120) }
 fn finish(store:&mut Option<crate::session_store::Store>,s:&Session,events:&crate::wake::Sender<Event>){
     if let Some(store)=store.as_mut(){
         // Exclude the exit debounce; never count time after the observed game ended.
         let at=crate::session_store::now().saturating_sub(s.last_alive.elapsed().as_secs());
-        let result=if s.started{store.elapsed(s.identities(),at,s.last_alive.saturating_duration_since(s.counted).as_secs()).and_then(|_|store.end())}else{store.end()};
+        let result=if s.started{store.elapsed(s.identities(),at,jogado(s.last_alive.saturating_duration_since(s.counted))).and_then(|_|store.end())}else{store.end()};
         if let Err(e)=result{let _=events.send(Event::Notice(e.to_string()));}
         let _=events.send(Event::History(store.history()));
     }

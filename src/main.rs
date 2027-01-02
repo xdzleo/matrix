@@ -6734,8 +6734,9 @@ unsafe fn run() -> windows::core::Result<()> {
                     }
                     saves::abriu(&game.target);
                     // O Tungsten reiniciou com o jogo aberto: sem isto, o save desta partida não
-                    // era sincronizado ao fechar.
-                    if recovered && save_jogando.is_none() {
+                    // era sincronizado ao fechar. O mesmo para o aberto por fora, e para o que caiu e foi
+                    // reaberto sozinho: o fim da primeira vez já tinha gasto a anotação.
+                    if save_jogando.is_none() {
                         if let Some(i) = (0..lib.len()).find(|&i| lib.target(i) == game.target) {
                             save_jogando = Some((jogo_de_save(&lib, i, xbox_title_for(&lib, i, xbox_games.as_deref())), Vec::new()));
                         }
@@ -6856,7 +6857,12 @@ unsafe fn run() -> windows::core::Result<()> {
                     /* A FICHA ESQUECE O QUE SABIA DESTE JOGO. Ela guardava a lista e a escolha de
                      * antes da partida: com o save do Xbox marcado e a sincronização falhando, o
                      * Jogar seguinte punha o save antigo por cima do progresso que acabou de ser feito. */
-                    let save_dele = active_game.as_ref().and_then(|g| saves_de_fora.remove(&g.target)).or_else(|| save_jogando.take());
+                    let save_dele = active_game.as_ref().and_then(|g| saves_de_fora.remove(&g.target)).or_else(|| {
+                        /* O ANOTADO AGORA PODE SER DO JOGO QUE ACABOU DE SER PEDIDO, e quem fechou foi o
+                         * anterior: o fim deste gastava o save do outro, que fechava sem subir nada. */
+                        let mesmo = active_game.as_ref().map(|g| &g.target) == last_game.as_ref().map(|g| &g.target);
+                        if mesmo { save_jogando.take() } else { None }
+                    });
                     // Guardado, ele ainda tem os arquivos abertos: o save espera o jogo fechar de verdade.
                     if let Some(g) = &guardado {
                         if let Some(s) = save_dele { saves_de_fora.insert(g.target.clone(), s); }

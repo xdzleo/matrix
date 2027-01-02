@@ -537,7 +537,7 @@ pub fn vitrine_games(pasta: &std::path::Path) -> Vec<Game> {
             if let Some(certo) = crate::instalador::executavel(&dir) {
                 let certo = certo.to_string_lossy().to_string();
                 let novo = texto.replace(&format!("alvo={alvo}"), &format!("alvo={certo}"));
-                let _ = std::fs::write(dir.join("vitrine.jogo"), novo);
+                let _ = crate::update_store::atomic(&dir.join("vitrine.jogo"), novo.as_bytes());
                 alvo = certo;
             }
         }
@@ -550,7 +550,7 @@ pub fn vitrine_games(pasta: &std::path::Path) -> Vec<Game> {
                 texto = texto
                     .replace(&format!("alvo={alvo}"), &format!("alvo={certo}"))
                     .replace("estado=classico", &format!("estado={estado}"));
-                let _ = std::fs::write(dir.join("vitrine.jogo"), &texto);
+                let _ = crate::update_store::atomic(&dir.join("vitrine.jogo"), texto.as_bytes());
                 alvo = certo;
             }
         }
@@ -711,7 +711,8 @@ pub fn guardar_capa(alvo: &std::path::Path, capa: &str) {
     let Ok(texto) = std::fs::read_to_string(&marcador) else { return };
     if texto.lines().any(|l| l.trim_start().starts_with("capa=")) { return; }
     let fim = if texto.is_empty() || texto.ends_with('\n') { "" } else { "\n" };
-    let _ = std::fs::write(&marcador, format!("{texto}{fim}capa={capa}\n"));
+    // Com a luz caindo no meio, o arquivo cortado tirava o jogo da biblioteca.
+    let _ = crate::update_store::atomic(&marcador, format!("{texto}{fim}capa={capa}\n").as_bytes());
 }
 
 #[cfg(test)]

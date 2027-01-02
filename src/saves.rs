@@ -1519,7 +1519,7 @@ fn levantar_uma_vez(jogo_ficha: &Jogo, modo: ModoXbox, cancelar: &Option<Cancela
              * de conta do Xbox, o save da conta anterior aparecia como o desta e, com a nuvem
              * fora do ar, era o que ia para o PC. A cópia de outra conta não conta como cópia. */
             let de_outra_conta = nuvem.is_some_and(|n| !copia_da_conta(&dir, &n.conta));
-            let idade = std::fs::metadata(dir.join("index.json")).and_then(|m| m.modified()).ok().map(|m| m.elapsed().unwrap_or_default()).filter(|_| !de_outra_conta && copia_inteira(&dir));
+            let idade = std::fs::metadata(dir.join("index.json")).and_then(|m| m.modified()).ok().map(|m| m.elapsed().unwrap_or(COPIA_FRESCA)).filter(|_| !de_outra_conta && copia_inteira(&dir));
             let tem_copia = idade.is_some();
             let falhou_agora = falhou_ha_pouco(&t.scid);
             let consultar = match modo {

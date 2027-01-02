@@ -248,7 +248,11 @@ pub fn podar() {
     for g in fora {
         let vive = vivo(g.pid, g.nasceu);
         anotar(&format!("{}: {}", g.jogo.name, if vive { "voltou a andar sozinho" } else { "fechou guardado" }));
-        if !vive { esquecer(&g.jogo.target); }
+        if !vive {
+            // Do jeito leve, os outros processos dele (o launcher, o relator de erros) ainda estão pausados.
+            if g.leve.is_some() { matar(&g.jogo); }
+            esquecer(&g.jogo.target);
+        }
     }
     salvar();
 }
