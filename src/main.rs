@@ -305,6 +305,7 @@ mod arte_cheia;
 mod artes_loja;
 mod deep_link;
 mod hatch;
+mod senhas;
 mod etapa_final;
 mod freearc;
 mod instalador;
@@ -10792,6 +10793,11 @@ unsafe fn run() -> windows::core::Result<()> {
                 layout::DownloadAction::Cancelar(id) if loja_ids.contains_key(&id) => {
                     loja.send(xbox_loja::Comando::Cancelar(loja_ids[&id].clone()));
                 }
+                // Falta a senha do arquivo: o A abre o teclado.
+                layout::DownloadAction::Principal(id) if ui.downloads.iter().any(|l| l.id == id && download::pede_senha(&l.motivo)) => {
+                    ui.senha_do_arquivo = (id, String::new());
+                    ui.keyboard = Some(layout::Keyboard::new(layout::Typing::SenhaDoArquivo));
+                }
                 layout::DownloadAction::Principal(id) => {
                     /* `A` FAZ O QUE A LINHA PEDE, e o rótulo dela no rodapé diz
                      * o quê: pausar o que está andando, tentar de novo o que
@@ -11030,6 +11036,7 @@ unsafe fn run() -> windows::core::Result<()> {
             }
         }
 
+        if let Some((id, senha)) = ui.senha_confirmada.take() { downloads.send(download::Command::Senha(id, senha)); }
         let quer_entrar = std::mem::take(&mut ui.wants_connect) || pending.connect;
         // Já há um login aberto: o botão de novo traz a janela dele para a frente.
         if quer_entrar && ui.connecting { xbox_windows::mostrar_login(); }
@@ -15170,6 +15177,7 @@ fn apply_input(
             layout::Typing::RecompBusca => &mut ui.recomp_busca,
             layout::Typing::ModsBusca => &mut ui.mods.rascunho,
             layout::Typing::NexusChave => &mut ui.mods.chave,
+            layout::Typing::SenhaDoArquivo => &mut ui.senha_do_arquivo.1,
             layout::Typing::NuvemCampo => &mut ui.nuvem_form.texto,
             layout::Typing::FichaSteam => match ui.ficha_steam.as_mut() { Some(e) => &mut e.rascunho, None => { ui.keyboard = None; return; } },
         };
@@ -15223,6 +15231,7 @@ fn apply_input(
                     layout::Typing::RecompBusca => ui.recomp_busca.clear(),
                     layout::Typing::ModsBusca => ui.mods.rascunho.clear(),
                     layout::Typing::NexusChave => ui.mods.chave.clear(),
+                    layout::Typing::SenhaDoArquivo => ui.senha_do_arquivo.1.clear(),
                     layout::Typing::NuvemCampo => ui.nuvem_form.cancelar(),
                     layout::Typing::FichaSteam => if let Some(e) = ui.ficha_steam.as_mut() { e.campo = None; e.rascunho.clear(); },
                 }
@@ -15265,6 +15274,9 @@ fn apply_input(
             if confirm && target == layout::Typing::FichaSteam { ui.ficha_steam_faz = ui.ficha_steam.as_mut().map(|e| e.digitado()); }
             if confirm && target == layout::Typing::ModsBusca { ui.mods.buscar(); }
             if confirm && target == layout::Typing::NexusChave { ui.mods.confirmar_chave(); }
+            if confirm && target == layout::Typing::SenhaDoArquivo && !ui.senha_do_arquivo.1.is_empty() {
+                ui.senha_confirmada = Some(std::mem::take(&mut ui.senha_do_arquivo));
+            }
             if confirm && target==layout::Typing::SystemText {ui.system.submit=true;}
             if confirm && target==layout::Typing::BridgeText {ui.bridge.submit=true;}
             ui.keyboard = None;

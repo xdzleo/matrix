@@ -336,7 +336,7 @@ pub fn instalar(system: System, aviso: &dyn Fn(String)) -> Result<PathBuf, Strin
     aviso(format!("Baixando o {nome}…"));
     crate::download::baixar_uma_vez(&url, &pacote, 0).map_err(|e| format!("{nome}: {e}"))?;
     aviso(format!("Descompactando o {nome}…"));
-    let fim = crate::hatch::extrair(&pacote, &novo, &Arc::new(crate::hatch::Progresso::default()));
+    let fim = crate::hatch::extrair(&pacote, &novo, &Arc::new(crate::hatch::Progresso::default()), None);
     if fim != crate::hatch::Fim::Ok {
         let _ = std::fs::remove_dir_all(&novo);
         return Err(format!("{nome}: {}", fim.frase()));
@@ -506,7 +506,7 @@ mod tests {
         std::fs::create_dir_all(&raiz).unwrap();
         let zip = raiz.join(&arquivo);
         crate::download::baixar_uma_vez(&url, &zip, 0).unwrap();
-        let fim = crate::hatch::extrair(&zip, &raiz, &Arc::new(crate::hatch::Progresso::default()));
+        let fim = crate::hatch::extrair(&zip, &raiz, &Arc::new(crate::hatch::Progresso::default()), None);
         assert!(fim == crate::hatch::Fim::Ok);
         let exe = achar_executavel(&raiz, System::Switch2).expect("lichii.exe");
         println!("{}", exe.display());
@@ -674,7 +674,7 @@ pub fn instalar_retroarch(aviso: &dyn Fn(String)) -> Result<PathBuf, String> {
     )
     .map_err(|e| format!("RetroArch: {e}"))?;
     aviso("Descompactando o RetroArch…".into());
-    let fim = crate::hatch::extrair(&pacote, &novo, &Arc::new(crate::hatch::Progresso::default()));
+    let fim = crate::hatch::extrair(&pacote, &novo, &Arc::new(crate::hatch::Progresso::default()), None);
     if fim != crate::hatch::Fim::Ok {
         let _ = std::fs::remove_dir_all(&novo);
         return Err(format!("RetroArch: {}", fim.frase()));
@@ -735,7 +735,7 @@ fn dados_do_psp(cores_dir: &Path) -> Result<(), String> {
     std::fs::create_dir_all(&system).map_err(|e| e.to_string())?;
     let pacote = system.join("PPSSPP.zip");
     crate::download::baixar_uma_vez(&format!("{BUILDBOT}/assets/system/PPSSPP.zip"), &pacote, 0)?;
-    let fim = crate::hatch::extrair(&pacote, &system, &Arc::new(crate::hatch::Progresso::default()));
+    let fim = crate::hatch::extrair(&pacote, &system, &Arc::new(crate::hatch::Progresso::default()), None);
     let _ = std::fs::remove_file(&pacote);
     if fim == crate::hatch::Fim::Ok { Ok(()) } else { Err(fim.frase().to_string()) }
 }

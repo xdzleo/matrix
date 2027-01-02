@@ -180,6 +180,8 @@ pub enum Command {
     Retomar(u64),
     Cancelar(u64),
     TentarAgora(u64),
+    /// A senha que a pessoa digitou para o arquivo desta tarefa.
+    Senha(u64, String),
     /// Manda para outro programa. NUNCA automático.
     Entregar(u64),
     /// Tira uma pronta da lista.
@@ -1250,7 +1252,8 @@ fn montar_linhas(mundo: &Mundo) -> Vec<Linha> {
                 String::new(),
             )
         } else if let Some(erro) = mundo.extracao_erro.get(&id) {
-            let dica = if *erro == crate::hatch::Fim::Danificado.frase() { "A baixa de novo" } else { "A tenta de novo" };
+            let dica = if *erro == crate::hatch::Fim::Danificado.frase() { "A baixa de novo" }
+                else if pede_senha(erro) { "A digita a senha" } else { "A tenta de novo" };
             ("NÃO DESCOMPACTOU", 2u8, fracao, format!("{erro} · {dica}"), tamanho)
         } else {
             (rotulo, cor, fracao, motivo, tamanho)
@@ -1520,7 +1523,8 @@ async fn tratar(
         {
             baixar_de_novo(mundo, id, agora)
         }
-        Command::Retomar(id) | Command::TentarAgora(id) if mundo.extracao_erro.contains_key(&id) => iniciar_extracao(mundo, id),
+        Command::Retomar(id) | Command::TentarAgora(id) if mundo.extracao_erro.contains_key(&id) => iniciar_extracao(mundo, id, None),
+        Command::Senha(id, senha) => if mundo.extracao_erro.contains_key(&id) { iniciar_extracao(mundo, id, Some(senha)) },
         /* PAUSAR SÓ O QUE ANDA. A tela decide pelo rótulo do último retrato, que pode
          * ter meio segundo: a tarefa que terminou nesse intervalo virava "PAUSADA" já
          * pronta, e retomada ficava "NA FILA" para sempre, na frente das outras. */
@@ -1828,7 +1832,7 @@ fn concluir(mundo: &mut Mundo, id: u64) {
     let conjuntos = crate::hatch::conjuntos(&job.pasta);
     if !conjuntos.is_empty() && !crate::hatch::jogo_solto(&job.pasta, &conjuntos) {
         crate::notificacoes::de_jogo("Download concluído", &format!("{} · descompactando agora", job.titulo));
-        iniciar_extracao(mundo, id);
+        iniciar_extracao(mundo, id, None);
         return;
     }
     let pronto = escrever_marcador(&job);
@@ -3265,7 +3269,12 @@ fn baixar_de_novo(mundo: &mut Mundo, id: u64, agora: u64) {
     mundo.status = format!("{}: baixando de novo", job.titulo);
 }
 
-fn iniciar_extracao(mundo: &mut Mundo, id: u64) {
+/// Esta linha parou esperando a senha do arquivo?
+pub fn pede_senha(motivo: &str) -> bool {
+    motivo.starts_with(&crate::hatch::Fim::Senha.frase())
+}
+
+fn iniciar_extracao(mundo: &mut Mundo, id: u64, senha: Option<String>) {
     let Some(job) = mundo.fila.get(id) else { return };
     if mundo.extracoes.contains_key(&id) {
         return;
@@ -3285,7 +3294,7 @@ fn iniciar_extracao(mundo: &mut Mundo, id: u64) {
             progresso.milesimos.store(0, Ordering::Relaxed);
             progresso.conjunto.store(i as u32, Ordering::Relaxed);
             // Ao lado do compactado: na raiz da tarefa, ou na pasta que o torrent trouxe.
-            fim = crate::hatch::extrair(&conjunto, conjunto.parent().unwrap_or(&pasta), &progresso);
+            fim = crate::hatch::extrair(&conjunto, conjunto.parent().unwrap_or(&pasta), &progresso, senha.as_deref());
             if fim != crate::hatch::Fim::Ok {
                 break;
             }
@@ -3344,7 +3353,7 @@ fn retomar_extracoes(mundo: &mut Mundo) {
         .collect();
     for job in pendentes {
         if crate::hatch::tem_diario(&job.pasta) || !crate::hatch::conjuntos(&job.pasta).is_empty() {
-            iniciar_extracao(mundo, job.id);
+            iniciar_extracao(mundo, job.id, None);
         } else {
             let pronto = escrever_marcador(&job);
             instalar_sozinho(mundo, &pronto);

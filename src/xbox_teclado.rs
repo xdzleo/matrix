@@ -119,6 +119,7 @@ fn pedido(ui: &UiState, alvo: Typing) -> &'static str {
         Typing::DownloadFolder => "Digite a pasta em que os jogos ficam",
         Typing::DebridToken => "Digite a chave da sua conta",
         Typing::NexusChave => "Digite a chave da sua conta, da aba API do site",
+        Typing::SenhaDoArquivo => "Digite a senha que o site publicou",
         Typing::BuscarAmigo => "Digite o gamertag da pessoa",
         Typing::RecompCaminho => "Digite o caminho do arquivo ou da pasta",
         Typing::RecompBusca => "Digite o nome do port ou do jogo",
@@ -352,7 +353,7 @@ mod tests {
     fn os_titulos_estao_no_atlas() {
         let mut ui = UiState::default();
         for alvo in [Typing::SystemText, Typing::BridgeText, Typing::Search, Typing::AjustesBusca, Typing::SourceUrl, Typing::DownloadFolder, Typing::DebridToken,
-            Typing::BuscarAmigo, Typing::RecompCaminho, Typing::RecompBusca, Typing::ModsBusca, Typing::NexusChave] {
+            Typing::BuscarAmigo, Typing::RecompCaminho, Typing::RecompBusca, Typing::ModsBusca, Typing::NexusChave, Typing::SenhaDoArquivo] {
             for passo in 0..3 {
                 ui.system.ra_step = passo;
                 for c in teclado_titulo(&ui, alvo).chars() { assert!(DO_TITULO.contains(c), "{c} fora do atlas"); }
