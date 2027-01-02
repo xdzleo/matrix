@@ -83,13 +83,15 @@ fn so_letras(t: &str) -> String {
     t.chars().map(crate::sources::sem_acento).filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 
-/// "9,4" horas → "9½ h" (o HowLongToBeat mostra de meia em meia hora).
+/// O tempo exato, até o minuto: "23 h 37 min". O site guarda em segundos e só na tela dele arredonda para meia hora.
 pub fn horas(segundos: u64) -> String {
     if segundos == 0 { return String::new(); }
-    let meias = ((segundos as f64) / 1800.0).round() as u64;
-    if meias == 0 { return format!("{} min", (segundos / 60).max(1)); }
-    let (h, meia) = (meias / 2, meias % 2 == 1);
-    match (h, meia) { (0, _) => "½ h".into(), (h, true) => format!("{h}½ h"), (h, false) => format!("{h} h") }
+    horas_e_minutos(((segundos + 30) / 60).max(1))
+}
+
+/// "45 min", "10 h", "10 h 32 min".
+pub fn horas_e_minutos(minutos: u64) -> String {
+    match (minutos / 60, minutos % 60) { (0, m) => format!("{m} min"), (h, 0) => format!("{h} h"), (h, m) => format!("{h} h {m} min") }
 }
 
 /* ------------------------------ HowLongToBeat ------------------------------ */
@@ -107,13 +109,52 @@ pub fn escolher_hltb(corpo: &[u8], nome: &str, plataformas: &[&str]) -> Vec<(Str
         plataformas.iter().any(|x| p.split(',').any(|y| y.trim().eq_ignore_ascii_case(x)))
     };
     let g = lista.iter().find(|g| mesmo_nome(g) && da_plataforma(g)).or_else(|| lista.iter().find(|g| mesmo_nome(g)));
-    let Some(g) = g else { return Vec::new() };
-    [("História", "comp_main"), ("Com extras", "comp_plus"), ("100%", "comp_100")].iter()
-        .filter_map(|(rotulo, campo)| {
-            let t = horas(g[*campo].as_u64().unwrap_or(0));
-            (!t.is_empty()).then(|| (rotulo.to_string(), t))
-        })
-        .collect()
+    g.map(tempos).unwrap_or_default()
+}
+
+const CAMPANHA: [(&str, &str); 3] = [("História", "comp_main"), ("Com extras", "comp_plus"), ("100%", "comp_100")];
+
+/// Os tempos de um jogo da busca. Sem campanha, os do jogo em grupo.
+fn tempos(g: &serde_json::Value) -> Vec<(String, String)> {
+    let ler = |campos: &[(&str, &str)]| -> Vec<(String, String)> {
+        campos.iter().map(|(rotulo, campo)| (rotulo.to_string(), horas(g[*campo].as_u64().unwrap_or(0)))).filter(|(_, t)| !t.is_empty()).collect()
+    };
+    let campanha = ler(&CAMPANHA);
+    if campanha.is_empty() { ler(&[("Co-op", "invested_co"), ("Versus", "invested_mp")]) } else { campanha }
+}
+
+/// Os segundos de "10½ h" ou "45 min", como o serviço do número da Steam os dá.
+fn segundos(texto: &str) -> Option<u64> {
+    let (n, unidade) = texto.rsplit_once(' ')?;
+    let (n, meia) = n.strip_suffix('½').map_or((n, 0), |n| (n, 1800));
+    let n: u64 = if n.is_empty() && meia > 0 { 0 } else { n.parse().ok()? };
+    Some(match unidade { "h" => n * 3600 + meia, "min" => n * 60, _ => return None })
+}
+
+/// O mesmo jogo na busca do site, com os tempos exatos. `redondos` são os do serviço que acha pelo número da Steam: é
+/// por eles que se sabe QUAL dos de nome parecido é (o Resident Evil 4 de 2005 e o de 2023). Sem eles, só o de nome
+/// igual, e do mesmo ano quando os dois dizem o ano.
+pub fn exatos(corpo: &[u8], nome: &str, ano: &str, redondos: &[(String, String)]) -> Vec<(String, String)> {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(corpo) else { return Vec::new() };
+    let alvo = so_letras(nome);
+    let igual = |g: &serde_json::Value| so_letras(g["game_name"].as_str().unwrap_or("")) == alvo;
+    let sabidos: Vec<(&str, u64)> = redondos.iter()
+        .filter_map(|(rotulo, t)| Some((CAMPANHA.iter().find(|c| c.0 == rotulo)?.1, segundos(t)?))).collect();
+    // Meia hora é o arredondamento; o resto é o tempo que andou desde que o serviço copiou.
+    let bate = |g: &serde_json::Value| sabidos.iter().all(|(campo, s)| g[*campo].as_u64().unwrap_or(0).abs_diff(*s) <= 1800 + s / 20);
+    let do_ano = |g: &serde_json::Value| match (ano.parse::<i64>(), g["release_world"].as_i64().filter(|a| *a > 0)) {
+        (Ok(a), Some(b)) => (a - b).abs() <= 1,
+        _ => true,
+    };
+    let lista = v["data"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let g = if sabidos.is_empty() { lista.iter().find(|g| redondos.is_empty() && igual(g) && do_ano(g)) }
+        else { lista.iter().find(|g| igual(g) && bate(g)).or_else(|| lista.iter().find(|g| sabidos.len() > 1 && bate(g))) };
+    g.map(tempos).unwrap_or_default()
+}
+
+/// O nome sem o que a busca do site não entende: "DARK SOULS™ III" não achava nada.
+pub fn para_buscar(nome: &str) -> String {
+    nome.replace(['™', '®', '©'], "").split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// O cliente do HowLongToBeat, SEMPRE no rustls: as dependências do Xbox ligam o
@@ -125,7 +166,8 @@ fn cliente_hltb() -> Option<&'static reqwest::Client> {
     CLIENTE.get_or_init(|| reqwest::Client::builder().use_rustls_tls().timeout(std::time::Duration::from_secs(12)).build().ok()).as_ref()
 }
 
-pub async fn hltb(client: &reqwest::Client, nome: &str, plataformas: &[&str]) -> Vec<(String, String)> {
+/// A resposta da busca do site. `None`: ele não respondeu.
+pub async fn buscar_hltb(client: &reqwest::Client, nome: &str) -> Option<Vec<u8>> {
     let client = cliente_hltb().unwrap_or(client);
     let token = async {
         let r = client.get(format!("https://howlongtobeat.com/api/search/site/init?t={}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_millis()))
@@ -133,7 +175,8 @@ pub async fn hltb(client: &reqwest::Client, nome: &str, plataformas: &[&str]) ->
         let v: serde_json::Value = r.json().await.ok()?;
         v["token"].as_str().map(str::to_string)
     }.await;
-    let Some(token) = token else { return Vec::new() };
+    let token = token?;
+    let nome = para_buscar(nome);
     let termos: Vec<&str> = nome.split_whitespace().collect();
     let corpo = serde_json::json!({
         "searchType": "games", "searchTerms": termos, "searchPage": 1, "size": 20,
@@ -146,12 +189,11 @@ pub async fn hltb(client: &reqwest::Client, nome: &str, plataformas: &[&str]) ->
         },
         "useCache": true
     });
-    let Ok(r) = client.post("https://howlongtobeat.com/api/search/site").header("User-Agent", NAVEGADOR)
+    let r = client.post("https://howlongtobeat.com/api/search/site").header("User-Agent", NAVEGADOR)
         .header("Referer", "https://howlongtobeat.com/").header("Origin", "https://howlongtobeat.com")
-        .header("x-auth-token", token).json(&corpo).send().await else { return Vec::new() };
-    if !r.status().is_success() { return Vec::new(); }
-    let Ok(b) = r.bytes().await else { return Vec::new() };
-    escolher_hltb(&b, nome, plataformas)
+        .header("x-auth-token", token).json(&corpo).send().await.ok()?;
+    if !r.status().is_success() { return None; }
+    r.bytes().await.ok().map(|b| b.to_vec())
 }
 
 /* ------------------------------ Exophase ------------------------------ */
@@ -277,9 +319,11 @@ mod tests {
     }
 
     #[test]
-    fn horas_de_meia_em_meia() {
-        assert_eq!(horas(33840), "9½ h", "9,4 h");
+    fn horas_ate_o_minuto() {
+        assert_eq!(horas(33840), "9 h 24 min");
+        assert_eq!(horas(85048), "23 h 37 min");
         assert_eq!(horas(36000), "10 h");
+        assert_eq!(horas(20), "1 min");
         assert_eq!(horas(600), "10 min");
         assert_eq!(horas(0), "");
     }
@@ -291,9 +335,30 @@ mod tests {
             {"game_name":"Shadow of the Colossus","profile_platform":"PlayStation 2, PlayStation 3","comp_main":33840,"comp_plus":41400,"comp_100":80280},
             {"game_name":"The Ico & Shadow of the Colossus Collection","profile_platform":"PlayStation 3","comp_main":53280}]}"#;
         assert_eq!(escolher_hltb(corpo, "Shadow of the Colossus", &["PlayStation 2"]),
-            vec![("História".into(), "9½ h".into()), ("Com extras".into(), "11½ h".into()), ("100%".into(), "22½ h".into())]);
-        assert_eq!(escolher_hltb(corpo, "Shadow of the Colossus", &["Dreamcast"])[0].1, "7 h", "sem a plataforma, o de nome igual");
+            vec![("História".into(), "9 h 24 min".into()), ("Com extras".into(), "11 h 30 min".into()), ("100%".into(), "22 h 18 min".into())]);
+        assert_eq!(escolher_hltb(corpo, "Shadow of the Colossus", &["Dreamcast"])[0].1, "7 h 12 min", "sem a plataforma, o de nome igual");
         assert!(escolher_hltb(corpo, "Outro Jogo", &[]).is_empty());
+    }
+
+    #[test]
+    fn o_tempo_exato_e_o_do_mesmo_jogo() {
+        let corpo = br#"{"data":[
+            {"game_name":"Resident Evil 4","release_world":2005,"comp_main":57600,"comp_plus":72000,"comp_100":115200},
+            {"game_name":"Resident Evil 4 (2023)","release_world":2023,"comp_main":58260,"comp_plus":86500,"comp_100":230000},
+            {"game_name":"Arena","release_world":2020,"comp_main":0,"comp_plus":0,"comp_100":0,"invested_mp":7260}]}"#;
+        let t = |v: &[(&str, &str)]| v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+        // Os redondos dizem qual dos dois é, e o nome igual sozinho não basta.
+        let novo = t(&[("História", "16 h"), ("Com extras", "24 h"), ("100%", "64 h")]);
+        assert_eq!(exatos(corpo, "Resident Evil 4", "2023", &novo), t(&[("História", "16 h 11 min"), ("Com extras", "24 h 2 min"), ("100%", "63 h 53 min")]));
+        let velho = t(&[("História", "16 h"), ("Com extras", "20 h"), ("100%", "32½ h")]);
+        assert_eq!(exatos(corpo, "resident evil 4", "2005", &velho)[1].1, "20 h");
+        // Nenhum bate, ou é de outro ano: fica o que já se tinha.
+        assert!(exatos(corpo, "Resident Evil 4", "2005", &t(&[("História", "3 h")])).is_empty());
+        assert!(exatos(corpo, "Resident Evil 4", "2023", &[]).is_empty());
+        assert_eq!(exatos(corpo, "Resident Evil 4", "", &[])[0].1, "16 h");
+        assert_eq!(exatos(corpo, "Arena™", "2020", &[]), t(&[("Versus", "2 h 1 min")]));
+        assert_eq!((segundos("10½ h"), segundos("½ h"), segundos("45 min"), segundos("4 - 4½ h")), (Some(37800), Some(1800), Some(2700), None));
+        assert_eq!(para_buscar("DARK SOULS™ III"), "DARK SOULS III");
     }
 
     #[test]
@@ -326,7 +391,7 @@ mod hltb_ao_vivo {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
             let client = reqwest::Client::new();
-            let v = super::hltb(&client, "Super Mario World", &["Super Nintendo"]).await;
+            let v = super::escolher_hltb(&super::buscar_hltb(&client, "Super Mario World").await.unwrap(), "Super Mario World", &["Super Nintendo"]);
             println!("tempos {v:?}");
             assert!(!v.is_empty(), "o HowLongToBeat respondeu vazio");
         });

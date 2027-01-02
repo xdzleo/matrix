@@ -2937,7 +2937,9 @@ fn so_letras(texto: &str) -> String {
 /// não for duração ("--") vira vazio.
 fn duracao_curta(texto: &str) -> String {
     let mut partes = texto.split_whitespace();
-    let (Some(numero), Some(unidade)) = (partes.next(), partes.next()) else { return String::new() };
+    let Some(unidade) = partes.next_back() else { return String::new() };
+    // "4 - 4½ Hours": de uma medida a outra.
+    let numero = partes.collect::<Vec<_>>().join(" ");
     if !numero.chars().next().is_some_and(|c| c.is_ascii_digit() || c == '½') {
         return String::new();
     }
@@ -3040,14 +3042,15 @@ pub(crate) async fn extras_de_console(client: &reqwest::Client, info: &mut GameI
     let (jogo, usuarios, hltb, conquistas) = tokio::join!(
         jogo,
         usuarios,
-        crate::extras_console::hltb(client, &nome, nomes.hltb),
+        crate::extras_console::buscar_hltb(client, &nome),
         crate::extras_console::conquistas(&nome, nomes.exophase),
     );
     // A nota da plataforma do jogo; sem ela, nada (a de outra plataforma enganaria).
     if !nomes.metacritic.is_empty() {
         aplicar_metacritic_em(info, jogo.as_deref(), usuarios.as_deref(), Some(&nome), nomes.metacritic);
     }
-    info.hltb = hltb;
+    info.horas_exatas = hltb.is_some();
+    info.hltb = hltb.map(|b| crate::extras_console::escolher_hltb(&b, &nome, nomes.hltb)).unwrap_or_default();
     info.conquistas_vistas = conquistas.is_some();
     let conquistas = conquistas.unwrap_or_default();
     info.achievements_total = conquistas.len() as u32;
@@ -3082,9 +3085,21 @@ async fn buscar_extras(client: &reqwest::Client, info: &mut GameInfo) {
         if !tem_meta { return Some(None); }
         pedir(format!("https://backend.metacritic.com/reviews/metacritic/user/games/{slug}/stats/web?apiKey={METACRITIC_CHAVE}")).await
     };
-    let (hltb, jogo, usuarios) = tokio::join!(hltb, jogo, usuarios);
+    let (hltb, jogo, usuarios, no_site) = tokio::join!(hltb, jogo, usuarios, crate::extras_console::buscar_hltb(client, &info.name));
+    /* DOIS LUGARES PARA O TEMPO: o serviço acha pelo número da Steam, e arredonda para meia hora; o site tem os
+     * minutos, e só acha pelo nome. O primeiro diz qual jogo é, o segundo diz quanto. */
     if let Some(corpo) = hltb.as_ref().and_then(|c| c.as_ref()) {
-        info.hltb = parse_hltb(corpo);
+        let redondos = parse_hltb(corpo);
+        let mut certos = no_site.as_deref().map(|b| crate::extras_console::exatos(b, &info.name, &info.year, &redondos)).unwrap_or_default();
+        info.horas_exatas = no_site.is_some();
+        // "Nome - GOTY Edition": o site só tem o jogo.
+        let curto = crate::steam::candidatos(&info.name).pop().filter(|c| !c.eq_ignore_ascii_case(&info.name));
+        if let Some(curto) = curto.filter(|_| no_site.is_some() && certos.is_empty() && !redondos.is_empty()) {
+            let b = crate::extras_console::buscar_hltb(client, &curto).await;
+            info.horas_exatas = b.is_some();
+            certos = b.map(|b| crate::extras_console::exatos(&b, &curto, &info.year, &redondos)).unwrap_or_default();
+        }
+        info.hltb = if certos.is_empty() { redondos } else { certos };
     }
     let nome = info.name.clone();
     aplicar_metacritic(info, jogo.as_ref().and_then(|c| c.as_deref()), usuarios.as_ref().and_then(|c| c.as_deref()), adivinhado.then_some(nome.as_str()));
@@ -3708,7 +3723,7 @@ async fn game_info(catalogue: &Catalogue, appid: u32, mostrar: &(dyn Fn(GameInfo
         let guardada = pasta.join(format!("{appid}.json"));
         let idade = std::fs::metadata(&guardada).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map_or(u64::MAX, |i| i.as_secs());
         if idade < 7 * 24 * 3600 {
-            if let Some(info) = std::fs::read(&guardada).ok().and_then(|b| serde_json::from_slice::<GameInfo>(&b).ok()).filter(|i| i.extras && i.rev_lb >= REV_LB)
+            if let Some(info) = std::fs::read(&guardada).ok().and_then(|b| serde_json::from_slice::<GameInfo>(&b).ok()).filter(|i| i.extras && i.horas_exatas && i.rev_lb >= REV_LB)
                 .filter(|i| i.conquistas_vistas || i.achievements_total > 0 || idade < 3600 || crate::extras_console::nomes(&i.plataforma).exophase.is_empty()) {
                 return Some(info);
             }
@@ -3718,6 +3733,12 @@ async fn game_info(catalogue: &Catalogue, appid: u32, mostrar: &(dyn Fn(GameInfo
         if idade == u64::MAX { mostrar(info.clone()); }
         if let Ok(client) = reqwest::Client::builder().timeout(std::time::Duration::from_secs(12)).user_agent(concat!("Vitrine/", env!("CARGO_PKG_VERSION"))).build() {
             extras_de_console(&client, &mut info).await;
+        }
+        // Só faltavam os minutos, e o site não respondeu: a guardada continua valendo.
+        if idade < 7 * 24 * 3600 && !info.horas_exatas {
+            if let Some(velha) = std::fs::read(&guardada).ok().and_then(|b| serde_json::from_slice::<GameInfo>(&b).ok()).filter(|i| i.extras && i.rev_lb >= REV_LB) {
+                return Some(velha);
+            }
         }
         let _ = std::fs::write(&guardada, serde_json::to_vec(&info).unwrap_or_default());
         return Some(info);
@@ -3733,7 +3754,7 @@ async fn game_info(catalogue: &Catalogue, appid: u32, mostrar: &(dyn Fn(GameInfo
         .ok()
         .and_then(|t| t.elapsed().ok())
         .is_some_and(|age| age.as_secs() < 7 * 24 * 3600);
-    if fresh && cached.as_ref().is_some_and(|c| !c.parcial && c.extras) {
+    if fresh && cached.as_ref().is_some_and(|c| !c.parcial && c.extras && c.horas_exatas) {
         return cached;
     }
     let client = reqwest::Client::builder()
@@ -3761,6 +3782,29 @@ async fn game_info(catalogue: &Catalogue, appid: u32, mostrar: &(dyn Fn(GameInfo
         }
         Baixada::NaoExiste | Baixada::Falhou => cached,
     }
+}
+
+/// Fichas de verdade, baixadas para uma pasta vazia: `-- --ignored horas_exatas_ao_vivo --nocapture`.
+#[cfg(test)]
+#[test]
+#[ignore = "usa a rede"]
+fn horas_exatas_ao_vivo() {
+    let raiz = std::env::temp_dir().join(format!("vitrine-teste-horas-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(raiz.join("detalhes-v3"));
+    let catalogue = Catalogue { root: raiz.clone() };
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    for appid in [1145360u32, 1245620, 814380, 374320, 2050650, 254700, 1091500, 1086940, 466630, 1551360, 730] {
+        let velha = GameInfo { appid, extras: true, hltb: vec![("História".into(), "9½ h".into())], ..Default::default() };
+        // A de antes, com os tempos de meia em meia hora, é completada.
+        std::fs::write(raiz.join("detalhes-v3").join(format!("{appid}.json")), serde_json::to_vec(&velha).unwrap()).unwrap();
+        let t = std::time::Instant::now();
+        let f = rt.block_on(game_info(&catalogue, appid, &|_| {})).unwrap();
+        println!("{:<34} {:?} exatas={} {:.1} s", f.name, f.hltb, f.horas_exatas, t.elapsed().as_secs_f32());
+        let t = std::time::Instant::now();
+        assert_eq!(rt.block_on(game_info(&catalogue, appid, &|_| {})).unwrap(), f);
+        assert!(!f.horas_exatas || t.elapsed().as_millis() < 100, "a segunda vez é do disco");
+    }
+    let _ = std::fs::remove_dir_all(&raiz);
 }
 
 #[cfg(test)]

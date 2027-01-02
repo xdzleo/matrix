@@ -45,6 +45,8 @@ pub struct GameInfo {
     /// Quanto tempo leva para terminar, do HowLongToBeat: (rótulo, duração), até três.
     /// "História", "12½ h".
     pub hltb: Vec<(String, String)>,
+    /// Os tempos de `hltb` já foram pedidos até o minuto. As fichas de antes os têm de meia em meia hora.
+    pub horas_exatas: bool,
     /// O nome do jogo no endereço do Metacritic, tirado do link que a loja dá.
     pub meta_slug: String,
     /// Quantas críticas formam a nota do Metacritic.
