@@ -83,6 +83,22 @@ fn estragado_ou_de_outro_programa_vale_como_nenhum() {
     let _ = std::fs::remove_dir_all(&r);
 }
 
+/// Campo novo, ou com outro tipo, mora em `game_info.rs`, que entra na conta. Esta é a garantia de que a definição não
+/// volta para um arquivo que ninguém confere, e de que a versão do programa ficou de fora.
+#[test]
+fn a_marca_e_do_jeito_de_guardar() {
+    assert!(include_str!("game_info.rs").contains("pub struct GameInfo {"));
+    assert!(!include_str!("sources.rs").contains("struct GameInfo"));
+    assert_eq!(marca(), format!("fichas prontas {FORMATO} {JEITO:016x}"));
+    let r = raiz("atualizou");
+    for id in 1..=50 { por(&r, id, &format!("Jogo {id}")); }
+    ler(&r, |_| false);
+    let (g, n) = ler_com(&r, Some(&marca()), |_| false);
+    assert_eq!(n, 0);
+    iguais(&g, &do_jeito_antigo(&r, |_| false));
+    let _ = std::fs::remove_dir_all(&r);
+}
+
 /// Só lê a pasta dada; o arquivo pronto vai para uma pasta temporária, com um atalho para ela.
 #[test]
 #[ignore = "medição: MATRIX_FICHAS com a pasta das fichas"]
