@@ -3577,6 +3577,20 @@ fn retomar_instalacoes(mundo: &mut Mundo) {
         if mundo.instalacoes.iter().any(|i| i.fim.is_none() && i.setup == setup) {
             continue;
         }
+        /* O JOGO JÁ ESTAVA PRONTO, e o Matrix fechou antes de registrá-lo (baixando um runtime, por
+         * exemplo). Sem as partes e sem o log, parecia uma instalação que não terminou. */
+        if !destino.as_os_str().is_empty() && crate::etapa_final::conferido(&destino) {
+            let tarefa = mundo.fila.jobs().iter().find(|j| j.pasta == pasta).map(|j| j.id);
+            let progresso = Arc::new(crate::instalador::Progresso::default());
+            let n = registrar_instalacao(mundo, &valor("titulo"), &setup, tarefa, &valor("uri"), &destino, progresso.clone());
+            let eu = mundo.eu.clone();
+            let _ = std::thread::Builder::new().name("vitrine-instalador".into()).spawn(move || {
+                let mut resultado = crate::instalador::Resultado { ok: true, codigo: Some(0), pasta: Some(destino), ..Default::default() };
+                crate::instalador::depois_de_instalar(&mut resultado, &setup, &progresso);
+                let _ = eu.send(Command::InstalacaoFim { n, resultado });
+            });
+            continue;
+        }
         /* O CAMINHO DIRETO (DODI, FitGirl) NÃO DEIXA LOG: quem desempacota é a
          * Vitrine. As partes que já saíram estão inteiras no destino; continua
          * das que restam. */
@@ -3694,6 +3708,9 @@ fn instalacao_terminou(mundo: &mut Mundo, n: u64, resultado: crate::instalador::
     let tarefa = mundo.instalacoes[idx].tarefa;
     let baixado = tarefa.and_then(|id| mundo.fila.get(id)).map(|j| j.pasta.clone()).or(repack);
     let pasta = resultado.pasta.clone();
+    if let Some(p) = &pasta {
+        let _ = std::fs::remove_file(p.join(crate::etapa_final::CONFERIDO));
+    }
     let do_atalho = resultado.exe.clone().filter(|e| e.is_file());
 
     /* SEM ACHAR O JOGO, NADA MUDA E NADA SAI. Apagar o repack de um jogo que

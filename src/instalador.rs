@@ -541,7 +541,8 @@ fn serie_inteira(nomes: &[String]) -> bool {
         return false;
     }
     if partes.len() == 1 {
-        return true;
+        // `data2` sozinho é o resto de uma série.
+        return partes[0].2.is_none_or(|n| n <= 1);
     }
     let mut numeros: Vec<u32> = partes.iter().filter(|p| &p.0 == comeco && &p.1 == extensao).filter_map(|p| p.2).collect();
     numeros.sort_unstable();
@@ -1001,7 +1002,7 @@ pub fn instalar_direto(setup: &Path, destino: &Path, apagar_partes: bool, progre
                 progresso.liberados.fetch_add(bytes, Ordering::Relaxed);
             }
         }
-        let _ = std::fs::remove_file(destino.join(crate::etapa_final::CONFERIDO));
+        // A marca fica: quem a tira é quem registra o jogo (`download::instalacao_terminou`).
         progresso.fase.store(1, Ordering::Release);
         return Resultado { ok: true, codigo: Some(0), pasta: Some(destino.to_path_buf()), ..Default::default() };
     }
@@ -1026,7 +1027,8 @@ pub fn instalar_direto(setup: &Path, destino: &Path, apagar_partes: bool, progre
     let de_antes = desempacotador_de_antes(&std::env::temp_dir(), &arquivos);
     // Desempacotado, mas parado no meio da última etapa: não é um jogo pronto.
     let por_terminar = crate::etapa_final::por_terminar(destino);
-    let ja_terminou = !por_terminar && de_antes.iter().any(|(_, fim)| *fim) && executavel(destino).is_some();
+    // Nos outros repacks falta conferir e pôr os soltos do setup: o fim do desempacotador não basta.
+    let ja_terminou = !por_terminar && !e_de_outro_repack(setup) && de_antes.iter().any(|(_, fim)| *fim) && executavel(destino).is_some();
     for (pasta, _) in &de_antes {
         let _ = std::fs::remove_dir_all(pasta);
     }
@@ -1070,7 +1072,18 @@ pub fn instalar_direto(setup: &Path, destino: &Path, apagar_partes: bool, progre
         let fitgirl = e_fitgirl(setup);
         let soltos = if fitgirl || e_dodi(setup) { None } else {
             if traz_etapa_final(&trabalho.join("tmp")) { return Err(POR_FAZER.into()); }
-            Some(soltos_do_setup(&innoextract, setup, &trabalho.join("setup"), &indices)?)
+            let soltos = soltos_do_setup(&innoextract, setup, &trabalho.join("setup"), &indices)?;
+            if era_de_outro {
+                return Err("a pasta do jogo já tinha outras coisas".into());
+            }
+            // O repack fica inteiro até o fim: sem lugar para os dois, o instalador dele, que gasta as partes.
+            let aberto: u64 = indices.iter().flatten().map(|i| i.aberto()).sum();
+            if livre < aberto.saturating_add(APERTADO) {
+                return Err("não há disco para o jogo com o repack inteiro ao lado".into());
+            }
+            // Parado no meio, recomeça do zero: enquanto a marca estiver ali, isto não é um jogo.
+            std::fs::write(destino.join(crate::etapa_final::MARCA), b"").map_err(|e| e.to_string())?;
+            Some(soltos)
         };
         let mut obra = None;
         if indices.iter().flatten().any(|i| etapa_no_indice(i, fitgirl).is_some()) {
@@ -1314,8 +1327,12 @@ pub fn instalar_direto(setup: &Path, destino: &Path, apagar_partes: bool, progre
             fechar_de_outro(&indices, soltos, destino)?;
         }
         let conferido = destino.join(crate::etapa_final::CONFERIDO);
+        /* DITO ANTES DE A ÚLTIMA PARTE SAIR, e só tirado quando o jogo entra na biblioteca: entre um e outro
+         * ainda há runtimes a baixar, e fechar o Matrix ali dava o jogo pronto por não instalado. */
         if crate::etapa_final::por_terminar(destino) {
             std::fs::rename(destino.join(crate::etapa_final::MARCA), &conferido).map_err(|e| e.to_string())?;
+        } else {
+            let _ = std::fs::write(&conferido, b"");
         }
         pronto.set(true);
         for i in 0..arquivos.len() {
@@ -1323,7 +1340,6 @@ pub fn instalar_direto(setup: &Path, destino: &Path, apagar_partes: bool, progre
                 apagar(i, &liberado);
             }
         }
-        let _ = std::fs::remove_file(conferido);
         Ok(())
     })();
     apagar_pasta(&trabalho);
@@ -2254,6 +2270,9 @@ fn instalar_aqui(setup: &Path, destino: &Path, log: &Path, apagar_partes: bool, 
     progresso.fase.store(if ok { 1 } else { 2 }, Ordering::Release);
     // O log fica quando deu errado: é o único rastro de onde o instalador parou.
     if ok {
+        if pasta.as_deref() == Some(destino) {
+            let _ = std::fs::write(destino.join(crate::etapa_final::CONFERIDO), b"");
+        }
         let _ = std::fs::remove_file(&log);
         let _ = std::fs::remove_file(log.with_extension("inf"));
     }
@@ -3257,7 +3276,7 @@ mod tests {
         let s = |v: &[&str]| serie_inteira(&v.iter().map(|n| n.to_string()).collect::<Vec<_>>());
         assert!(s(&["data1.arc", "data2.arc"]) && s(&["Game-02.bin", "Game-01.bin", "Game-03.bin"]) && s(&["jogo.arc"]) && s(&["p0.bin", "p1.bin"]));
         assert!(!s(&["data1.arc", "data3.arc"]), "falta uma parte");
-        assert!(!s(&["data2.arc", "data3.arc"]), "falta a primeira");
+        assert!(!s(&["data2.arc", "data3.arc"]) && !s(&["data2.arc"]), "falta a primeira");
         assert!(!s(&["data1.arc", "data2.bin"]) && !s(&["data1.arc", "russian.arc"]) && !s(&["bonus1.arc"]) && !s(&[]));
     }
 
