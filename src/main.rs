@@ -2801,6 +2801,7 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut open_sheet = false;
     // Captura do menu com a conta: só vale junto de --shot.
     let mut simulate_debrid = false;
+    let mut steam_de_exemplo: Option<steam_loja::Retrato> = None;
     let mut preview_game: Option<u32> = None;
     let mut preview_nome: Option<String> = None;
     let mut open_downloads = false;
@@ -3022,6 +3023,9 @@ unsafe fn run() -> windows::core::Result<()> {
             // Abre a ficha e, dela, a tela de mods do Nexus (para capturas).
             "--mods" => { open_detail = true; open_mods = true; }
             "--simular-debrid" => simulate_debrid = true,
+            // Um jogo na conta Steam, sem conta nenhuma (para capturas): o número e o nome.
+            "--simular-steam" => steam_de_exemplo = args.next().zip(args.next()).and_then(|(a, titulo)| Some(steam_loja::Retrato {
+                jogos: vec![steam_loja::Jogo { appid: a.parse().ok()?, titulo, familia: false }], ..Default::default() })),
             "--preview-game" => { preview_game = args.next().and_then(|v|v.parse().ok()); open_detail = true; }
             "--tab" => open_tab = args.next(),
             // Abre os Clássicos já filtrados num console, pelo código da fonte ("ps2", "ns"): para capturas.
@@ -8117,7 +8121,7 @@ unsafe fn run() -> windows::core::Result<()> {
                 dirty = true;
             }
         }
-        if let Some(r) = steam.poll(&mut steam_versao) {
+        if let Some(r) = steam.poll(&mut steam_versao).filter(|_| steam_de_exemplo.is_none()).or_else(|| steam_de_exemplo.clone().filter(|e| shot.is_some() && e.jogos != steam_jogos)) {
             dirty = true;
             ui.steam_conta = r.conta.clone().unwrap_or_default();
             ui.steam_ocupada = r.ocupado;
