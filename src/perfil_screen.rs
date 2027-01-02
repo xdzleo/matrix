@@ -984,7 +984,7 @@ mod tests {
             ui.perfil.estimados = Arc::new((1..1_177).map(|id| (id, 8_765)).collect());
             // Os números de uma conta grande, para o topo.
             ui.perfil.dados = ui.perfil.dados.take().map(|p| { let mut p = (*p).clone(); p.gamerscore = "485899".into(); p.jogos[7].obtidas = 23_456;
-                let curto = Jogo { total: 1, obtidas: 1, gs: 400, conquistas: Vec::new(), ..p.jogos[0].clone() };
+                let curto = Jogo { total: 1, obtidas: 1, gs: 400, conquistas: Default::default(), ..p.jogos[0].clone() };
                 p.jogos.extend((9..1_177).map(|id| Jogo { title_id: id, ..curto.clone() })); Arc::new(p) });
             let theme = Theme::tungsten();
             let mut quads = vec![crate::layout::Quad::default(); 16_384];

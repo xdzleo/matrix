@@ -717,11 +717,13 @@ impl Service {
                                 if let Some(atual) = atual {
                                     let mut novo = (*atual).clone();
                                     if let Some(j) = novo.jogos.iter_mut().find(|j| j.title_id == title_id) {
-                                        j.conquistas = lista;
+                                        j.conquistas = lista.into();
                                     }
-                                    crate::perfil::guardar(&novo);
+                                    // A tela primeiro: o arquivo inteiro leva mais que a lista para chegar.
                                     let novo = Arc::new(novo);
-                                    worker.publish(move |s| s.perfil = Some(novo));
+                                    let mostra = novo.clone();
+                                    worker.publish(move |s| s.perfil = Some(mostra));
+                                    crate::perfil::guardar(&novo);
                                 }
                                 let root = crate::covers::Cache::icons().root().to_path_buf();
                                 crate::covers::fetch_and_store(&icones, root, crate::covers::ICON_SIDE, crate::covers::ICON_SIDE, |_, _| {}).await;

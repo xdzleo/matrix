@@ -1608,7 +1608,7 @@ mod tests {
     #[test]
     fn do_perfil_para_as_conquistas_e_de_volta() {
         let mut ui = UiState { tema: Tema::Xbox360, screen: Screen::Perfil, ..Default::default() };
-        let jogo = |n: usize| Jogo { title_id: n as u64, nome: format!("Jogo {n}"), conquistas: vec![C::default(); 30], ..Default::default() };
+        let jogo = |n: usize| Jogo { title_id: n as u64, nome: format!("Jogo {n}"), conquistas: vec![C::default(); 30].into(), ..Default::default() };
         ui.perfil.dados = Some(Arc::new(Perfil { jogos: (0..40).map(jogo).collect(), ..Default::default() }));
         abrir_perfil(&mut ui, true);
         assert_eq!(qual(&ui), Some(Qual::Eu));
