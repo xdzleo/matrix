@@ -4456,6 +4456,8 @@ unsafe fn run() -> windows::core::Result<()> {
     if bench_entrada == 0 && (xbox_windows::tem_conta() || xbox_conta::tem_conta()) && !std::env::args().any(|a| a == "--background-test") {
         service.send(xbox::Command::ConnectGuardada);
     }
+    // O "Entrar" apertado no meio da tentativa calada (ver `ConnectGuardada`).
+    let mut entrar_depois: Option<xbox::Command> = None;
     let mut xbox_version = 0u64;
     // As artes do painel do perfil já pedidas à thread do Xbox (as que a tela mostra).
     let mut perfil_artes: Vec<String> = Vec::new();
@@ -5539,11 +5541,11 @@ unsafe fn run() -> windows::core::Result<()> {
                         sessions.send(game_session::Command::Resume);
                     } else {
                         jogo_sem_foco::menu(false);
-                        mouse_controle::LIVRE.store(true,std::sync::atomic::Ordering::Release);
-                        mouse_controle::abrindo();
+                        let sai=barra_console::sai_do_matrix(None,monitors::of_window(hwnd).0 as isize);
+                        if sai{mouse_controle::LIVRE.store(true,std::sync::atomic::Ordering::Release);mouse_controle::abrindo();}
                         let veio=alternar::trazer(alvo,hwnd);
                         // O Windows pode recusar, ou desfazer a troca um instante depois: o pedido segue até o app ficar lá.
-                        alternar::garantir(alternar::Esperado::Janela(alvo),hwnd);
+                        if sai{alternar::garantir(alternar::Esperado::Janela(alvo),hwnd);}
                         if veio&&barra_console::pelo_controle()&&!$dividida{encaixe::cursor_junto(alvo);}
                     }
                 }
@@ -5554,10 +5556,10 @@ unsafe fn run() -> windows::core::Result<()> {
                 }
                 barra_console::Acao::Abrir{atalho,exe,tela}=>{
                     barra_console::soltar(false);
-                    mouse_controle::abrindo();
-                    mouse_controle::LIVRE.store(true,std::sync::atomic::Ordering::Release);
+                    let sai=barra_console::sai_do_matrix(Some(tela),monitors::of_window(hwnd).0 as isize);
+                    if sai{mouse_controle::abrindo();mouse_controle::LIVRE.store(true,std::sync::atomic::Ordering::Release);}
                     nascer::pedir(&exe,tela,barra_console::pelo_controle()&&!$dividida);
-                    alternar::garantir(alternar::Esperado::App{exe,nome:atalho.file_stem().map(|n|n.to_string_lossy().into_owned()).unwrap_or_default()},hwnd);
+                    if sai{alternar::garantir(alternar::Esperado::App{exe,nome:atalho.file_stem().map(|n|n.to_string_lossy().into_owned()).unwrap_or_default()},hwnd);}
                     // Quem abre é o Explorer, e ele demora a responder: o laço não espera.
                     foco_trava::liberar();
                     let _=std::thread::Builder::new().name("matrix-abrir".into()).spawn(move||launch::abrir_na_tela(&atalho.to_string_lossy(),tela));
@@ -5615,12 +5617,12 @@ unsafe fn run() -> windows::core::Result<()> {
                     }
                 }
                 barra_console::Acao::AbrirArquivo{caminho,tela}=>{
-                    mouse_controle::abrindo();
-                    mouse_controle::LIVRE.store(true,std::sync::atomic::Ordering::Release);
+                    let sai=barra_console::sai_do_matrix(Some(tela),monitors::of_window(hwnd).0 as isize);
+                    if sai{mouse_controle::abrindo();mouse_controle::LIVRE.store(true,std::sync::atomic::Ordering::Release);}
                     let exe=caminho.extension().filter(|e|e.eq_ignore_ascii_case("exe")).map_or(String::new(),|_|caminho.to_string_lossy().to_lowercase());
                     let nome=caminho.file_stem().map(|n|n.to_string_lossy().into_owned()).unwrap_or_default();
                     nascer::pedir(&exe,tela,barra_console::pelo_controle()&&!$dividida);
-                    alternar::garantir(alternar::Esperado::App{exe,nome},hwnd);
+                    if sai{alternar::garantir(alternar::Esperado::App{exe,nome},hwnd);}
                     foco_trava::liberar();
                     let _=std::thread::Builder::new().name("matrix-abrir".into()).spawn(move||launch::abrir_arquivo(&caminho,tela));
                 }
@@ -5690,10 +5692,10 @@ unsafe fn run() -> windows::core::Result<()> {
                     mouse_controle::abrir_iniciar(true);
                 }
                 barra_console::Acao::AbrirApp{id,nome,exe,tela}=>{
-                    mouse_controle::abrindo();
-                    mouse_controle::LIVRE.store(true,std::sync::atomic::Ordering::Release);
+                    let sai=barra_console::sai_do_matrix(Some(tela),monitors::of_window(hwnd).0 as isize);
+                    if sai{mouse_controle::abrindo();mouse_controle::LIVRE.store(true,std::sync::atomic::Ordering::Release);}
                     nascer::pedir(&exe,tela,barra_console::pelo_controle()&&!$dividida);
-                    alternar::garantir(alternar::Esperado::App{exe,nome},hwnd);
+                    if sai{alternar::garantir(alternar::Esperado::App{exe,nome},hwnd);}
                     foco_trava::liberar();
                     let _=std::thread::Builder::new().name("matrix-abrir".into()).spawn(move||launch::abrir_na_tela(&format!(r"shell:AppsFolder\{id}"),tela));
                 }
@@ -5902,7 +5904,9 @@ unsafe fn run() -> windows::core::Result<()> {
             }
             /* COM O MATRIX NA TELA DELE, AS OUTRAS JÁ TÊM A BARRA, desde a abertura: antes ela só
              * nascia no modo livre, e o outro monitor começava sem barra nenhuma nossa. */
-            let fora = ui.esconder_barra && outras && !livre && !IsIconic(hwnd).as_bool() && (ui.area_de_trabalho || !saida_da_pessoa::pelo_pc()) && !background_test && !console_test;
+            let fora = ui.esconder_barra && outras && !livre && !IsIconic(hwnd).as_bool()
+                // Escondido (aberto com o Windows, sem aparecer), só se a área de trabalho também é a nossa.
+                && (ui.area_de_trabalho || !saida_da_pessoa::pelo_pc() && !ESCONDIDA.with(std::cell::Cell::get)) && !background_test && !console_test;
             barra_console::FORA.store(fora, std::sync::atomic::Ordering::Release);
             barra_console::atualizar(tela_console, ui.esconder_barra && livre && !background_test && !console_test, outras);
             copiados_vidro::vigiar();
@@ -11032,7 +11036,16 @@ unsafe fn run() -> windows::core::Result<()> {
 
         let quer_entrar = std::mem::take(&mut ui.wants_connect) || pending.connect;
         // Já há um login aberto: o botão de novo traz a janela dele para a frente.
-        if quer_entrar && ui.connecting { xbox_windows::mostrar_login(); }
+        // Ou é a tentativa calada: o pedido espera por ela, em vez de se perder.
+        if quer_entrar && ui.connecting && !xbox_windows::mostrar_login() { entrar_depois = Some(xbox::Command::Connect); }
+        if !ui.connecting {
+            match entrar_depois.take() {
+                // Ela entrou: não há mais o que pedir.
+                Some(xbox::Command::Connect) if !ui.xbox_xuid.is_empty() && !ui.xbox_session.needs_login() => {}
+                Some(pedido) => { ui.connecting = true; service.send(pedido); }
+                None => {}
+            }
+        }
         if quer_entrar && !ui.connecting {
             ui.connecting = true;
             service.send(if ui.xbox_xuid.is_empty() || ui.xbox_session.needs_login() { xbox::Command::Connect } else { xbox::Command::Refresh });
@@ -11335,8 +11348,8 @@ unsafe fn run() -> windows::core::Result<()> {
                             ui.xbox_session.checking = true;
                             ui.connecting = true;
                             service.send(xbox::Command::AddAccount);
-                        } else {
-                            xbox_windows::mostrar_login();
+                        } else if !xbox_windows::mostrar_login() {
+                            entrar_depois = Some(xbox::Command::AddAccount);
                         }
                     }
                     (layout::SettingsSection::Xbox, i) if i == settings_screen::XBOX_SAVES_TODOS => {
@@ -11380,8 +11393,8 @@ unsafe fn run() -> windows::core::Result<()> {
                             ui.xbox_session.checking = true;
                             if reconnect { ui.connecting = true; }
                             service.send(if reconnect { xbox::Command::Connect } else { xbox::Command::CheckSession });
-                        } else {
-                            xbox_windows::mostrar_login();
+                        } else if ui.connecting && !xbox_windows::mostrar_login() {
+                            entrar_depois = Some(xbox::Command::Connect);
                         }
                     }
                     (layout::SettingsSection::Nuvem, i) if i < settings_screen::NUVEM_AUTOMATICO => {

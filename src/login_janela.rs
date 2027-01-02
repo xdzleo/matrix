@@ -122,6 +122,12 @@ pub fn run() -> ! {
         xbox_windows::erguer_login(windows::Win32::Foundation::HWND(window.hwnd() as *mut _));
     }
 
+    // O mesmo prazo do login pelo Chrome.
+    let prazo = proxy.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(600));
+        let _ = prazo.send_event(Pedido::Fim(1, String::new()));
+    });
     event_loop.run(move |event, _, control| {
         *control = ControlFlow::Wait;
         let _ = &rt;
