@@ -3986,6 +3986,9 @@ pub fn sheet_via_debrid(ui: &UiState) -> bool {
 
 /// Como uma opção baixa sem o Real-Debrid: (nome, explicação, ícone, cor).
 pub(crate) fn plain_route(uri: &str) -> (&'static str, &'static str, char, Color) {
+    if let Some((nome, quem, _)) = crate::da_conta::loja(uri) {
+        return (nome, quem, crate::system_icons::DOWNLOAD, rgb_of(0x6fca8a));
+    }
     match crate::queue::route_of(uri) {
         crate::queue::Route::Torrent => ("Torrent", "Motor embutido · sem conta", crate::system_icons::DOWNLOAD, rgb_of(0x6fca8a)),
         crate::queue::Route::Direct | crate::queue::Route::Native => {
@@ -4206,7 +4209,9 @@ fn download_sheet(
     let at = list.mark();
     let button_w = store_button(list, atlas, fonts, 0.0, button_y, button_h, crate::system_icons::DOWNLOAD, &label, true, true, pop);
     list.shift_fade(at, lx + lw - button_w, 0.0, 1.0);
-    let place = if ui.download_pasta.is_empty() {
+    let place = if let Some((_, _, onde)) = chosen.and_then(|o| crate::da_conta::loja(&o.uri)) {
+        onde.to_string()
+    } else if ui.download_pasta.is_empty() {
         "Salvar na pasta de downloads".to_string()
     } else if ui.download_livre.is_empty() {
         format!("Salvar em {}", ui.download_pasta)

@@ -444,6 +444,7 @@ pub(super) fn baixar(t: &mut Tela, lib: &Library, jogo: usize, p: f32) {
     if let Some(o) = opcoes.get(sel).filter(|_| cx + cw <= t.r.w) {
         let nome = t.quebra(S26, &o.title, cw - 64.0, 5);
         let pasta = match (ui.download_pasta.is_empty(), ui.download_livre.is_empty()) {
+            _ if crate::da_conta::loja(&o.uri).is_some() => crate::da_conta::loja(&o.uri).unwrap_or_default().2.to_string(),
             (true, _) => "Na pasta de downloads".to_string(),
             (_, true) => ui.download_pasta.clone(),
             _ => format!("{} ({})", ui.download_pasta, ui.download_livre),

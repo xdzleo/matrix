@@ -854,7 +854,10 @@ fn baixar(p: &mut Pano, nome: &str, sel: usize, n: usize, w: f32, h: f32) {
         p.t.list.alvo_agir(r[0], r[1], r[2], r[3], |ui, i| ui.download_via_debrid = i == 0, k);
     }
     let pasta = if ui.download_pasta.is_empty() { "na pasta de downloads" } else { ui.download_pasta.as_str() };
-    let t = p.corta_dash(CORPO, &juntar(&[&format!("Salvar em {pasta}").replace("em na", "na"), &ui.download_livre]), DW);
+    let t = match crate::da_conta::loja(&o.uri) {
+        Some((_, _, onde)) => onde.to_string(),
+        None => p.corta_dash(CORPO, &juntar(&[&format!("Salvar em {pasta}").replace("em na", "na"), &ui.download_livre]), DW),
+    };
     p.dash(CORPO, DX, DFIM - 4.0, &t, CINZA);
     let mut l = Lado::novo();
     l.cabeca(p, &o.source, CINZA);
