@@ -2,9 +2,11 @@
 //! encher a memória (`fichas::Guardadas`). Aqui vai para o disco o que já ficou pronto, e a listagem da pasta diz o
 //! tamanho e a data de cada ficha: só a que mudou é aberta de novo.
 //!
-//! O ARQUIVO NUNCA É A VERDADE. Leva a marca do programa que o fez e uma conta de cada pedaço: outra versão, cortado
-//! ou com um byte trocado, vale como nenhum, e as fichas são lidas uma a uma, como sempre foi.
-use crate::catalogo_guardado::{programa, Escrita, Leitura};
+//! O ARQUIVO NUNCA É A VERDADE. Leva a marca do código que o fez e uma conta de cada pedaço: feito de outro jeito,
+//! cortado ou com um byte trocado, vale como nenhum, e as fichas são lidas uma a uma, como sempre foi.
+//!
+//! A marca é do JEITO DE GUARDAR, e não do programa: quem atualiza o Matrix sem que a ficha mude aproveita o arquivo.
+use crate::catalogo_guardado::{Escrita, Leitura};
 use crate::fichas::Guardadas;
 use crate::fichas_conferidas::{listar, Selo};
 use crate::mapa_junto::{por_tamanho, tirar_tamanho};
@@ -15,7 +17,25 @@ use std::path::Path;
 
 const COMECO: &[u8; 8] = b"MTXFICHA";
 /// Mudou o jeito de escrever: some um.
-const FORMATO: u32 = 1;
+const FORMATO: u32 = 2;
+/// A conta de todo o código de que os bytes guardados dependem: a ficha, como ela vira trecho e como o arquivo é
+/// escrito. Mudou uma letra de um deles, e o que outra versão guardou não é lido.
+const JEITO: u64 = {
+    let codigo: [&[u8]; 6] = [
+        include_bytes!("game_info.rs"), include_bytes!("fichas.rs"), include_bytes!("mapa_junto.rs"),
+        include_bytes!("fichas_prontas.rs"), include_bytes!("fichas_conferidas.rs"), include_bytes!("catalogo_guardado.rs"),
+    ];
+    let (mut h, mut q) = (0xcbf2_9ce4_8422_2325_u64, 0);
+    while q < codigo.len() {
+        let mut i = 0;
+        while i < codigo[q].len() {
+            h = (h ^ codigo[q][i] as u64).wrapping_mul(0x0000_0100_0000_01b3);
+            i += 1;
+        }
+        q += 1;
+    }
+    h
+};
 /// Com menos mudanças do que isto o arquivo não é refeito: abrir estas de novo custa menos do que gravar todas.
 const MUDANCAS: usize = 400;
 /// Com menos do que isto livre no disco, não é escrito: o espaço é da pessoa.
@@ -24,7 +44,7 @@ const LIVRE: u64 = 1 << 30;
 /// Uma ficha do disco. `onde` é `None` na que não se deixa ler: enquanto não mudar, nem se tenta.
 struct Uma { appid: u32, selo: Selo, onde: Option<u32> }
 
-fn marca(programa: &str) -> String { format!("fichas prontas {FORMATO} {programa}") }
+fn marca() -> String { format!("fichas prontas {FORMATO} {JEITO:016x}") }
 
 fn ler_uma(arquivo: &Path, bytes: &mut Vec<u8>) -> Option<GameInfo> {
     use std::io::Read;
@@ -87,7 +107,7 @@ fn gravar(arquivo: &Path, marca: &str, todas: &HashMap<u32, Uma>, blocos: &[Vec<
 
 /// As fichas da pasta, na memória. `tem_arte`: a arte desta ficha está no disco agora?
 pub fn ler(raiz: &Path, tem_arte: impl Fn(u32) -> bool) -> Guardadas {
-    ler_com(raiz, programa().map(|p| marca(&p)).as_deref(), tem_arte).0
+    ler_com(raiz, Some(&marca()), tem_arte).0
 }
 
 /// Também diz quantas foram abertas. Sem `marca` não se usa o arquivo nem se grava.

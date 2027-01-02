@@ -344,6 +344,7 @@ mod matrix;
 mod catalogo_guardado;
 mod fichas_conferidas;
 mod fichas_prontas;
+mod game_info;
 mod catalogo_pronto;
 mod medida_ajustes;
 mod bancada;
