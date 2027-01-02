@@ -344,6 +344,7 @@ mod matrix;
 mod catalogo_guardado;
 mod fichas_conferidas;
 mod fichas_prontas;
+mod g_da_steam;
 mod catalogo_pronto;
 mod medida_ajustes;
 mod bancada;
@@ -5123,6 +5124,9 @@ unsafe fn run() -> windows::core::Result<()> {
     let mut presenca_do_jogo: Option<u64> = None;
     // O título do Xbox do último plano de sincronização pedido (ver `xbox::PlanoSync`).
     let mut sync_plano_de = 0u64;
+    // O G do Xbox do jogo da Steam na ficha: (o que foi pedido, com a conta ligada ou não) e o que chegou.
+    let mut g_pedido = (0u32, false);
+    let mut g_do_xbox: Option<(u32, std::sync::Arc<g_da_steam::Mapa>)> = None;
     // Quantos titulos de catalogo ja entraram. Comparar o numero e o que evita
     // remontar a biblioteca em todo retrato que so mudou o texto de estado.
     let mut catalogue_titles = (usize::MAX, 0usize);
@@ -12097,6 +12101,7 @@ unsafe fn run() -> windows::core::Result<()> {
             if let Some((tid, plano)) = snapshot.sync_plano {
                 if sync_plano_de == tid && !ui.steam_unlocked.is_empty() { ui.sync_plano = Some(plano); }
             }
+            if snapshot.g_da_steam.as_ref().is_some_and(|(a, _)| *a == g_pedido.0) { g_do_xbox = snapshot.g_da_steam.clone(); }
             let same_account = ui.xbox_xuid == snapshot.xuid;
             ui.xbox_xuid = snapshot.xuid.clone();
             // Outra conta do Xbox: os saves da ficha e a lista de jogos guardada eram da anterior.
@@ -12723,6 +12728,24 @@ unsafe fn run() -> windows::core::Result<()> {
         if let Some(nome) = preview_nome.as_deref().filter(|_| shot.is_some() && ui.screen == layout::Screen::Detail) {
             if let Some(at) = visible.iter().position(|&i| lib.title(i as usize).eq_ignore_ascii_case(nome)) {
                 if ui.detail != at { ui.selected = at; ui.detail = at; dirty = true; }
+            }
+        }
+        /* O JOGO DA STEAM QUE TAMBÉM É DO XBOX MOSTRA O G: cada conquista com o que ela vale lá. Os outros ficam sem. */
+        if ui.screen == layout::Screen::Detail && !sample_library {
+            let appid = appid_de(ui.detail);
+            let da_steam = visible.get(ui.detail).map(|&g| g as usize).filter(|&g| g < lib.len()
+                && matches!(lib.source[g], library::Source::Steam | library::Source::Catalogue) && lib.plataforma[g].is_empty()
+                && appid > 0 && !launchbox_fichas::fora_da_steam(appid));
+            ui.g_so_no_xbox = da_steam.is_some();
+            if let Some(g) = da_steam.filter(|_| !ui.achievements.is_empty()) {
+                let pedido = (appid, !ui.xbox_xuid.is_empty());
+                if g_pedido != pedido {
+                    g_pedido = pedido;
+                    service.send(xbox::Command::GDaSteam { appid, nome: lib.title(g).to_string(), title_id: xbox_title_for(&lib, g, xbox_games.as_deref()) });
+                }
+                if let Some((_, mapa)) = g_do_xbox.as_ref().filter(|(a, m)| *a == appid && !m.is_empty()) {
+                    if ui.achievements.iter().all(|a| a.gamerscore == 0) && g_da_steam::por(&mut ui.achievements, mapa) { dirty = true; }
+                }
             }
         }
         if ui.screen == layout::Screen::Detail {

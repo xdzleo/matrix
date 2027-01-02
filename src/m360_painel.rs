@@ -921,7 +921,8 @@ fn conquistas(p: &mut Pano, nome: &str, meu: bool, sel: usize, n: usize, w: f32,
         l.dado(p, "Obtidas", &format!("{feitas} de {n}"));
         l.barra(p, feitas as f32 / n as f32, VERDE_TEXTO);
         let (tem, tudo) = todas.iter().fold((0, 0), |(t, s), a| (t + if a.unlocked { a.gamerscore } else { 0 }, s + a.gamerscore));
-        if tudo > 0 { l.dado(p, "Gamerscore", &format!("{tem} de {tudo} G")); }
+        if tudo > 0 && ui.g_so_no_xbox { l.dado(p, "No Xbox", &format!("{tudo} G")); }
+        else if tudo > 0 { l.dado(p, "Gamerscore", &format!("{tem} de {tudo} G")); }
         else if let Some(g) = crate::g_estimado::do_jogo(todas.iter().map(|a| (a.gamerscore, a.raridade))) { l.dado(p, "G estimado", &format!("{g} G")); }
     } else { l.dado(p, "Conquistas", &n.to_string()); }
     acende(p, de);
