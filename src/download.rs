@@ -5914,6 +5914,40 @@ mod testes_download_e_instalacao {
         let _ = std::fs::remove_dir_all(&raiz);
     }
 
+    /// O Matrix fechou com o jogo conferido e as partes já fora, antes de registrá-lo (baixando um
+    /// runtime): a abertura seguinte o põe na biblioteca, em vez de dizer "baixe de novo".
+    #[test]
+    fn jogo_conferido_antes_de_fechar_entra_na_biblioteca() {
+        let raiz = temp("conferido-antes");
+        let jogos = raiz.join("Jogos");
+        let (repack, destino) = (jogos.join("Jogo [x]"), jogos.join("Jogo"));
+        std::fs::create_dir_all(&repack).unwrap();
+        std::fs::create_dir_all(&destino).unwrap();
+        let setup = repack.join("setup.exe");
+        std::fs::write(&setup, b"o que sobrou do repack").unwrap();
+        std::fs::write(destino.join("Jogo.exe"), [b"MZ".as_slice(), &[7u8; 1024 * 1024]].concat()).unwrap();
+        std::fs::write(destino.join(crate::etapa_final::CONFERIDO), b"").unwrap();
+        std::fs::write(repack.join("vitrine.jogo"), format!("titulo=Jogo\nuri=\nalvo={}\nestado=instalar\n{TENTOU}\n", setup.display())).unwrap();
+        std::fs::write(repack.join(BILHETE), format!("titulo=Jogo\nuri=\nsetup={}\ndestino={}\nlog=\npartes=2\n", setup.display(), destino.display())).unwrap();
+        let servico = Service::start(raiz.clone());
+        servico.send(Command::Carregar);
+        servico.send(Command::Olhando(true));
+        let (mut visto, mut fim) = (0u64, None);
+        let comeco = std::time::Instant::now();
+        while comeco.elapsed().as_secs() < 60 && fim.is_none() {
+            if let Some(r) = servico.poll(&mut visto) {
+                fim = r.linhas.iter().find(|l| l.titulo == "Jogo" && l.rotulo != "INSTALANDO").map(|l| (l.rotulo.clone(), l.motivo.clone()));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let (rotulo, motivo) = fim.expect("a instalação nunca terminou na tela");
+        assert_eq!(rotulo, "INSTALADO", "{motivo}");
+        assert!(std::fs::read_to_string(destino.join("vitrine.jogo")).unwrap_or_default().contains("estado=jogavel"));
+        assert!(!destino.join(crate::etapa_final::CONFERIDO).exists(), "a marca sai quando o jogo entra");
+        drop(servico);
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
     /* O CÓDIGO DO REAL-DEBRID VENCE: antes ele ficava na tela para sempre, com o relógio
      * perguntando ao Real-Debrid a cada poucos segundos. Vencido, sai sem ir à rede. */
     #[test]
