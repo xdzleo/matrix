@@ -112,6 +112,7 @@ mod capa_ps5;
 mod cartao_360;
 mod teclado_flutuante;
 mod tecla_windows;
+mod fio_que_acaba;
 mod recorte;
 mod recorte_imagem;
 mod recorte_modelo;
