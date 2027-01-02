@@ -2091,8 +2091,7 @@ pub(crate) fn tempo(minutos: u32) -> String {
     match minutos {
         0 => "Não jogado".into(),
         m if m < 60 => format!("{m} min"),
-        m if m < 6000 => format!("{} h {} min", m / 60, m % 60),
-        m => format!("{} h", m / 60),
+        m => format!("{} h {} min", m / 60, m % 60),
     }
 }
 

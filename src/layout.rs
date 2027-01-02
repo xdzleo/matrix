@@ -3722,7 +3722,7 @@ fn overview_cards(
     let mut cards: Vec<(Color, &str, String, String)> = Vec::new();
     if installed {
         let minutes = library.minutes[game];
-        let valor = if minutes >= 60 { format!("{} h", minutes / 60) } else { format!("{minutes} min") };
+        let valor = crate::extras_console::horas_e_minutos(minutes as u64);
         let baixo = match ui.play_history.get(library.target(game)) {
             Some(p) => format!("{} · {} {}", p.label, p.sessions, if p.sessions == 1 { "sessão" } else { "sessões" }),
             None if minutes == 0 => "Ainda não jogado".into(),
@@ -3912,7 +3912,15 @@ fn achievements_panel(
     // A lista de fora da Steam (console, pelo Exophase) não é "na Steam".
     let fora = crate::launchbox_fichas::fora_da_steam(ui.detail_appid);
     let resto = if installed { "obtidas" } else if fora { "troféus e conquistas" } else { "na Steam" };
-    list.text(micro, x + nw + s(10.0), yy + value_font.ascent - micro.ascent, resto, soft);
+    let base = yy + value_font.ascent - micro.ascent;
+    let fim = x + nw + s(10.0) + list.text(micro, x + nw + s(10.0), base, resto, soft);
+    // O placar do Xbox, à direita, quando o jogo tem.
+    let (tem, tudo) = ui.achievements.iter().fold((0, 0), |(t, s), a| (t + if a.unlocked { a.gamerscore } else { 0 }, s + a.gamerscore));
+    if tudo > 0 {
+        let g = format!("{tem} de {tudo} G");
+        let gw = bold.measure(&g);
+        if x + w - gw > fim + s(16.0) { list.text(bold, x + w - gw, yy + value_font.ascent - bold.ascent, &g, white); }
+    }
     yy += value_font.line_height + s(8.0);
     if installed {
         crate::glass::filamento(list, x, yy, w, s(6.0), done as f32 / total.max(1) as f32);
@@ -4381,17 +4389,19 @@ pub(crate) fn detail_achievements(
             crate::settings_screen::symbol(list, icons, if hidden { crate::system_icons::CLOSE } else { crate::system_icons::CHECK },
                 bx + (badge - gsz) * 0.5, by + (badge - gsz) * 0.5, gsz, alpha(white, 0.35));
         }
-        // O selo à direita: obtida (com o traço de luz) ou o gamerscore.
+        // O selo à direita: obtida (com o traço de luz) e o gamerscore.
         let right = s(16.0);
         let mut tw = col_w - (badge + s(32.0)) - right;
         if got {
             let d = s(24.0);
             crate::settings_screen::symbol(list, icons, crate::system_icons::CHECK, ax + col_w - right - d, ay + s(16.0), d, light);
             tw -= d + s(8.0);
-        } else if a.gamerscore > 0 {
+        }
+        // O G vale para as duas: o da obtida é o que ela deu.
+        if a.gamerscore > 0 {
             let g = format!("{} G", a.gamerscore);
             let gwid = micro_bold.measure(&g);
-            list.text(micro_bold, ax + col_w - right - gwid, ay + s(16.0), &g, soft);
+            list.text(micro_bold, ax + tw + badge + s(32.0) - gwid, ay + s(16.0), &g, if got { white } else { soft });
             tw -= gwid + s(8.0);
         }
         let tx = bx + badge + s(16.0);

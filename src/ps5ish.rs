@@ -1208,9 +1208,9 @@ pub(crate) fn tamanho(bytes: u64) -> String {
     let gb = bytes as f64 / 1e9;
     if gb >= 1000.0 { format!("{:.2} TB", gb / 1000.0) } else { format!("{gb:.1} GB") }.replace('.', ",")
 }
-/// "164h" ou "35min".
+/// "164h 20min" ou "35min".
 pub(crate) fn horas(minutos: u32) -> String {
-    if minutos >= 60 { format!("{}h", minutos / 60) } else { format!("{minutos}min") }
+    match (minutos / 60, minutos % 60) { (0, m) => format!("{m}min"), (h, 0) => format!("{h}h"), (h, m) => format!("{h}h {m}min") }
 }
 
 /// O fundo do jogo na tela inteira, com a vinheta do tema. É o que o Playnite dá ao tema

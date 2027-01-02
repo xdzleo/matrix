@@ -51,7 +51,7 @@ pub fn legenda_da_capa(list: &mut QuadList, atlas: &crate::text::Atlas, fonts: &
     let mut fatos = library.origem(game).to_string();
     let minutos = library.minutes[game];
     if minutos >= 60 {
-        fatos += &format!("   {} h jogadas", minutos / 60);
+        fatos += &format!("   {} jogadas", crate::extras_console::horas_e_minutos(minutos as u64));
     } else if minutos > 0 {
         fatos += &format!("   {minutos} min jogados");
     }

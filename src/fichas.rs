@@ -200,13 +200,13 @@ fn escrever(info: &GameInfo, b: &mut Vec<u8>) {
     // SEM `..`: campo novo na ficha não compila até ganhar lugar aqui e em `ler`.
     let GameInfo {
         parcial, appid, name, description, developers, publishers, release, year, genres, metacritic, reviews, reviews_pct,
-        reviews_total, controller, achievements_total, achievements, hero, screenshots, trailer, extras, hltb, meta_slug,
+        reviews_total, controller, achievements_total, achievements, hero, screenshots, trailer, extras, hltb, horas_exatas, meta_slug,
         meta_criticas, meta_usuarios, meta_avaliacoes, meta_frase, meta_must, fundo, plataforma, lista_conquistas,
         conquistas_vistas, fonte_avaliacoes, jogadores, rev_lb,
     } = info;
     b.extend_from_slice(&appid.to_le_bytes());
     let jogo = appid.to_string();
-    b.push([parcial, hero, extras, meta_must, conquistas_vistas].iter().enumerate().fold(0, |s, (i, v)| s | u8::from(**v) << i));
+    b.push([parcial, hero, extras, meta_must, conquistas_vistas, horas_exatas].iter().enumerate().fold(0, |s, (i, v)| s | u8::from(**v) << i));
     b.extend_from_slice(&[*metacritic, *reviews_pct, *controller, *meta_usuarios, *rev_lb]);
     for n in [reviews_total, achievements_total, meta_criticas, meta_avaliacoes] { por_tamanho(b, *n as usize); }
     for t in [name, description, developers, publishers, release, year, genres, reviews, meta_slug, meta_frase, plataforma, fonte_avaliacoes, jogadores] { por_texto(b, t); }
@@ -253,7 +253,7 @@ fn ler(b: &[u8]) -> GameInfo {
         .collect();
     GameInfo {
         parcial: marca(0), appid, name, description, developers, publishers, release, year, genres, metacritic, reviews, reviews_pct,
-        reviews_total, controller, achievements_total, achievements, hero: marca(1), screenshots, trailer, extras: marca(2), hltb, meta_slug,
+        reviews_total, controller, achievements_total, achievements, hero: marca(1), screenshots, trailer, extras: marca(2), hltb, horas_exatas: marca(5), meta_slug,
         meta_criticas, meta_usuarios, meta_avaliacoes, meta_frase, meta_must: marca(3), fundo, plataforma, lista_conquistas,
         conquistas_vistas: marca(4), fonte_avaliacoes, jogadores, rev_lb,
     }
@@ -281,7 +281,7 @@ mod tests {
                 "ss_/ss_https://https://.jpg.jpg10050501005050".into(),
             ],
             trailer: "https://video.akamai.steamstatic.com/store_trailers/1005050/204958/8a870276230d0e68fecb77e7bf69db41386003fd/1751175145/dash_h264.mpd?t=1547724662".into(),
-            extras: true, hltb: vec![("História".into(), "12½ h".into())], meta_slug: "x-y".into(), meta_criticas: 300, meta_usuarios: 85,
+            extras: true, hltb: vec![("História".into(), "12 h 31 min".into())], horas_exatas: true, meta_slug: "x-y".into(), meta_criticas: 300, meta_usuarios: 85,
             meta_avaliacoes: u32::MAX, meta_frase: "Aclamação universal".into(), meta_must: true, fundo: "https://images.launchbox-app.com/a-b.jpg".into(),
             plataforma: "Sony Playstation 2".into(), lista_conquistas: vec![("n".into(), "d".into(), "https://i.exemplo/é.png".into(), 12.5)],
             conquistas_vistas: true, fonte_avaliacoes: "LaunchBox".into(), jogadores: "1-2".into(), rev_lb: 1,
