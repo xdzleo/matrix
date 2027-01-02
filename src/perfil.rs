@@ -385,9 +385,10 @@ pub async fn baixar_tudo(
 ) -> Result<Perfil, String> {
     let xuid = xbox.as_ref().map(|x| x.1.clone()).unwrap_or_default();
     let mut perfil = carregar(&xuid).unwrap_or_default();
-    let retro_antes = perfil.retro.clone();
     let mut erro = None;
     let ra = crate::conquistas_extra::ra_session();
+    // De outra conta não se aproveita nada: a mesma contagem pode ser de outras conquistas.
+    let retro_antes = if ra.as_ref().is_some_and(|s| s.user.eq_ignore_ascii_case(&perfil.retro_usuario)) { perfil.retro.clone() } else { Vec::new() };
     // Com as duas contas, o Xbox vai de 0 a 80% e o RetroAchievements de 80 a 100.
     let teto = if ra.is_some() { 80u8 } else { 100 };
     if let Some((client, xuid)) = xbox {
@@ -403,7 +404,7 @@ pub async fn baixar_tudo(
     match ra {
         Some(sessao) => {
             let p = progresso.clone();
-            match baixar_retro(&sessao, retro_antes, move |pct, etapa| p(teto + (pct as u32 * (100 - teto) as u32 / 100) as u8, etapa)).await {
+            match baixar_retro(&sessao, retro_antes, dia_de_hoje(), move |pct, etapa| p(teto + (pct as u32 * (100 - teto) as u32 / 100) as u8, etapa)).await {
                 Ok(jogos) => {
                     perfil.retro_usuario = sessao.user.clone();
                     perfil.retro = jogos;
@@ -630,6 +631,8 @@ fn ra_url(s: &crate::conquistas_extra::RaSession, pedido: &str) -> String {
 }
 
 async fn ra_json(http: &reqwest::Client, url: &str) -> Result<serde_json::Value, String> {
+    #[cfg(test)]
+    let url = &retro_testes::no_servidor(url);
     let mut ultima = String::new();
     // O servidor recusa quem pede rápido demais (429): espera e tenta de novo.
     for tentativa in 0..4u64 {
@@ -728,9 +731,18 @@ fn jogo_retro(patch: Option<serde_json::Value>, unlocks: [Option<serde_json::Val
     Some(ra_jogo(&patch, &obtidas, plataforma))
 }
 
+/// A lista guardada ainda vale: o total e as obtidas que o primeiro pedido trouxe são os dela. Nome, texto e ícone
+/// podem mudar sem a contagem mudar: cada jogo é baixado de novo num dia fixo de cada trinta.
+fn retro_igual(antes: &Jogo, total: u32, obtidas: u32, dia: u64) -> bool {
+    !antes.conquistas.is_empty() && antes.total == total && antes.obtidas == obtidas && antes.title_id % 30 != dia % 30
+}
+
+/// Só são pedidas as listas dos jogos que mudaram desde o perfil de `antes`. ERAM TRÊS PEDIDOS POR JOGO da conta a
+/// cada atualização, quatro de cada vez, para quase sempre receber o que já estava no disco.
 async fn baixar_retro(
     sessao: &crate::conquistas_extra::RaSession,
     antes: Vec<Jogo>,
+    dia: u64,
     progresso: impl Fn(u8, &str) + Send + Sync + Clone + 'static,
 ) -> Result<Vec<Jogo>, String> {
     use std::sync::Arc;
@@ -752,12 +764,18 @@ async fn baixar_retro(
             (nome, ra_json(&http, &url).await)
         });
     }
+    let mut jogos = Vec::new();
     let mut jogados: Vec<(u32, &'static str)> = Vec::new();
     while let Some(r) = tarefas.join_next().await {
         let Ok((nome, r)) = r else { continue };
         // Conta recusada: o mesmo erro em todo console; para no primeiro.
         let j = r?;
-        jogados.extend(ra_progresso(&j).into_iter().map(|(id, ..)| (id, nome)));
+        for (id, total, normal, hardcore) in ra_progresso(&j) {
+            match antes.get(&(id as u64)).filter(|a| retro_igual(a, total, normal.max(hardcore), dia)) {
+                Some(a) => jogos.push(a.clone()),
+                None => jogados.push((id, nome)),
+            }
+        }
     }
     let total = jogados.len().max(1);
     let feitos = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -775,7 +793,6 @@ async fn baixar_retro(
             jogo_retro(patch, [normal, hardcore], plataforma, antes.get(&(id as u64)))
         });
     }
-    let mut jogos = Vec::new();
     while let Some(r) = tarefas.join_next().await {
         if let Ok(Some(j)) = r {
             if j.total > 0 {
@@ -787,6 +804,11 @@ async fn baixar_retro(
     jogos.sort_by(|a, b| b.porcento().cmp(&a.porcento()).then(b.obtidas.cmp(&a.obtidas)).then_with(|| a.nome.cmp(&b.nome)));
     progresso(100, "RetroAchievements: pronto");
     Ok(jogos)
+}
+
+/// Dias desde 1970.
+fn dia_de_hoje() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() / 86_400)
 }
 
 fn agora() -> String {
@@ -1020,3 +1042,7 @@ mod tests {
         });
     }
 }
+
+#[cfg(test)]
+#[path = "perfil_retro_testes.rs"]
+mod retro_testes;
