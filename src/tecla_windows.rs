@@ -241,7 +241,7 @@ impl Drop for Gancho {
             let _ = unsafe { PostThreadMessageW(self.0, WM_QUIT, WPARAM(0), LPARAM(0)) };
         }
         if let Some(t) = self.1.take() {
-            let _ = t.join();
+            crate::fio_que_acaba::esperar(t);
         }
     }
 }

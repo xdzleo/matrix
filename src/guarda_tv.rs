@@ -374,7 +374,7 @@ impl Ganchos {
 impl Drop for Ganchos {
     fn drop(&mut self) {
         if self.0 != 0 { let _ = unsafe { PostThreadMessageW(self.0, WM_QUIT, WPARAM(0), LPARAM(0)) }; }
-        if let Some(t) = self.1.take() { let _ = t.join(); }
+        if let Some(t) = self.1.take() { crate::fio_que_acaba::esperar(t); }
     }
 }
 
