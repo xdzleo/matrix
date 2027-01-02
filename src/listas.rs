@@ -21,6 +21,8 @@ pub enum Ordem {
     /// Quantas avaliações o jogo tem na Steam: o retrato mais estável de quanta gente o comprou.
     #[default]
     Populares,
+    /// Os lançamentos dos últimos meses de que mais gente gostou.
+    Destaques,
     Jogados,
     Metacritic,
     Avaliacoes,
@@ -29,11 +31,12 @@ pub enum Ordem {
 }
 
 impl Ordem {
-    pub const TODAS: [Ordem; 6] = [Ordem::Populares, Ordem::Jogados, Ordem::Metacritic, Ordem::Avaliacoes, Ordem::Lancamentos, Ordem::Alfabetica];
+    pub const TODAS: [Ordem; 7] = [Ordem::Destaques, Ordem::Populares, Ordem::Jogados, Ordem::Metacritic, Ordem::Avaliacoes, Ordem::Lancamentos, Ordem::Alfabetica];
 
     pub fn nome(self) -> &'static str {
         match self {
             Ordem::Populares => "Mais populares",
+            Ordem::Destaques => "Destaques recentes",
             Ordem::Jogados => "Mais jogados agora",
             Ordem::Metacritic => "Nota do Metacritic",
             Ordem::Avaliacoes => "Avaliação na Steam",
@@ -46,6 +49,7 @@ impl Ordem {
     pub fn explica(self) -> &'static str {
         match self {
             Ordem::Populares => "mais avaliados na Steam",
+            Ordem::Destaques => "os melhores dos últimos meses",
             Ordem::Jogados => "jogadores neste momento",
             Ordem::Metacritic => "nota da crítica",
             Ordem::Avaliacoes => "% de positivas",
@@ -57,6 +61,7 @@ impl Ordem {
     pub fn chave(self) -> &'static str {
         match self {
             Ordem::Populares => "populares",
+            Ordem::Destaques => "destaques",
             Ordem::Jogados => "jogados",
             Ordem::Metacritic => "metacritic",
             Ordem::Avaliacoes => "avaliacoes",
@@ -109,6 +114,34 @@ pub struct Nota {
     pub data: u32,
     /// Conteúdo sexual explícito, segundo a loja: fica no Catálogo, mas não sobe ao Início.
     pub adulto: bool,
+}
+
+/// Até quando um lançamento é destaque, de quantas avaliações precisa e quantas delas têm de ser boas.
+const DESTAQUE_DIAS: i64 = 180;
+const DESTAQUE_TOTAL: u32 = 50;
+const DESTAQUE_PCT: u8 = 70;
+/// A cada tantos dias o mesmo jogo vale metade: o de ontem passa o de quatro meses atrás com mais gente.
+const DESTAQUE_MEIA: f64 = 60.0;
+const FORA_DOS_DESTAQUES: u32 = 1 << 30;
+
+impl Nota {
+    /// Quanto o jogo se destaca hoje (AAAAMMDD); `None` se não é um lançamento de que gostaram.
+    fn destaque(&self, hoje: u32) -> Option<u32> {
+        if self.adulto || self.data == 0 || self.total < DESTAQUE_TOTAL || self.pct < DESTAQUE_PCT { return None; }
+        let dias = dia_do_calendario(hoje) - dia_do_calendario(self.data);
+        if !(0..=DESTAQUE_DIAS).contains(&dias) { return None; }
+        // A raiz: dez vezes mais gente pesa três vezes mais, e um sucesso antigo não esconde os novos.
+        let v = (self.total as f64).sqrt() * self.pct as f64 / 100.0 * 0.5f64.powf(dias as f64 / DESTAQUE_MEIA);
+        Some((v * 1000.0) as u32)
+    }
+}
+
+/// AAAAMMDD em dias corridos, para a distância entre duas datas.
+fn dia_do_calendario(d: u32) -> i64 {
+    let (a, m, d) = ((d / 10_000) as i64, (d / 100 % 100) as i64, (d % 100) as i64);
+    // O ano começa em março: o dia a mais do bissexto fica no fim.
+    let (a, m) = if m <= 2 { (a - 1, m + 9) } else { (a, m - 3) };
+    365 * a + a / 4 - a / 100 + a / 400 + (153 * m + 2) / 5 + d - 1
 }
 
 #[derive(Clone, Debug, Default)]
@@ -175,6 +208,8 @@ impl Dados {
         match ordem {
             Ordem::Alfabetica => 0,
             Ordem::Populares => nota.total,
+            // Depois dos destaques, os mais populares de sempre: a lista não acaba neles.
+            Ordem::Destaques => nota.destaque(hoje).map_or(nota.total.min(FORA_DOS_DESTAQUES), |v| (FORA_DOS_DESTAQUES + 1).saturating_add(v)),
             // Quem não está entre os cem vem depois, do mais popular para o menos.
             Ordem::Jogados => self.jogando.get(&appid).map_or(nota.total.min(u32::MAX / 2), |lugar| u32::MAX - lugar),
             Ordem::Metacritic if nota.meta == 0 => 0,
@@ -616,6 +651,23 @@ mod tests {
         let mut v: Vec<u32> = (1..=7).collect();
         v.sort_by_key(|a| std::cmp::Reverse(d.valor(o, *a, aaaammdd(HOJE))));
         v
+    }
+
+    #[test]
+    fn os_destaques_sao_os_bons_lancamentos() {
+        let n = |total, pct, data| Nota { total, pct, data, ..Default::default() };
+        let d = Dados { notas: HashMap::from([
+            (1, n(900_000, 97, 20150101)), (2, n(40_000, 95, 20261028)), (3, n(40_000, 95, 20260801)), (4, n(300_000, 55, 20261220)),
+            (5, n(20, 100, 20261230)), (6, n(5_000, 90, 20270301)), (7, Nota { adulto: true, ..n(60_000, 95, 20261210) }), (8, n(3_000, 92, 20261228)),
+        ]), ..Default::default() };
+        let mut v: Vec<u32> = (1..=8).collect();
+        v.sort_by_key(|a| std::cmp::Reverse(d.valor(Ordem::Destaques, *a, 20270102)));
+        // O novo e querido, o mesmo mais velho, e só então os outros, do mais popular para o menos.
+        assert_eq!(v, [2, 8, 3, 1, 4, 7, 6, 5]);
+        assert_eq!(dia_do_calendario(20270102) - dia_do_calendario(20261231), 2);
+        assert_eq!(dia_do_calendario(20240301) - dia_do_calendario(20240228), 2);
+        assert!(Ordem::TODAS.iter().all(|o| Ordem::de_chave(o.chave()) == *o));
+        assert_eq!(Ordem::default(), Ordem::Populares, "quem nunca escolheu continua como estava");
     }
 
     #[test]
