@@ -1057,17 +1057,21 @@ impl Service {
                                         } else if !loja {
                                             // Sem a loja agora: fica sem resposta, e a ficha aberta pede de novo.
                                             continue;
-                                        } else if let Some((id, achado)) = {
-                                            tokio::time::sleep(INTERVALO_BUSCA).await;
-                                            buscar_na_loja(&nome).await
-                                        } {
-                                            appid = id;
-                                            if let Some(i) = steam.as_mut() { i.aprender(&nome, id, &achado); }
-                                            buscas.insert(nome.clone(), serde_json::json!([id, achado]));
-                                            gravar_buscas(catalogue.root(), &buscas);
                                         } else {
-                                            buscas.insert(nome.clone(), serde_json::json!([0, ""]));
-                                            gravar_buscas(catalogue.root(), &buscas);
+                                            NA_LOJA.esperar().await;
+                                            match buscar_na_loja(&nome).await {
+                                                Ok(Some((id, achado))) => {
+                                                    appid = id;
+                                                    if let Some(i) = steam.as_mut() { i.aprender(&nome, id, &achado); }
+                                                    buscas.insert(nome.clone(), serde_json::json!([id, achado]));
+                                                    gravar_buscas(catalogue.root(), &buscas);
+                                                }
+                                                Ok(None) => {
+                                                    buscas.insert(nome.clone(), serde_json::json!([0, ""]));
+                                                    gravar_buscas(catalogue.root(), &buscas);
+                                                }
+                                                Err(SemResposta) => {}
+                                            }
                                         }
                                     }
                                     worker.publish(move |s| { s.nomes_steam.insert(nome, appid); });
@@ -1108,15 +1112,16 @@ impl Service {
                                             if guardado != 0 { *id = guardado; }
                                             continue;
                                         }
-                                        tokio::time::sleep(INTERVALO_BUSCA).await;
+                                        NA_LOJA.esperar().await;
                                         match steam_pelo_apelido(nome, indice, catalogue.root()).await {
-                                            Some((steam_id, achado)) => {
+                                            Ok(Some((steam_id, achado))) => {
                                                 *id = steam_id;
                                                 if let Some(i) = steam.as_mut() { i.aprender(nome, steam_id, &achado); }
                                                 buscas.insert(nome.clone(), serde_json::json!([steam_id, achado]));
                                                 buscas.insert(marca, serde_json::json!([steam_id, achado]));
                                             }
-                                            None => { buscas.insert(marca, serde_json::json!([0, ""])); }
+                                            Ok(None) => { buscas.insert(marca, serde_json::json!([0, ""])); }
+                                            Err(SemResposta) => continue,
                                         }
                                         gravar_buscas(catalogue.root(), &buscas);
                                     }
@@ -1783,6 +1788,33 @@ const BUSCA_VERSAO: u64 = 2;
 /// Uma pergunta a cada 1,6 s: a busca da loja aceita cerca de 200 a cada 5 minutos.
 const INTERVALO_BUSCA: std::time::Duration = std::time::Duration::from_millis(1600);
 
+/* O INTERVALO É ENTRE UMA PERGUNTA E OUTRA. Ele era dormido antes de cada uma, e quem abria a ficha de um jogo
+ * esperava 1,6 s por uma resposta de um quarto de segundo, sem ninguém ter perguntado nada antes. */
+struct Vez(std::sync::Mutex<Option<std::time::Instant>>);
+static NA_LOJA: Vez = Vez(std::sync::Mutex::new(None));
+
+impl Vez {
+    /// Volta quando já se pode perguntar, e conta esta pergunta. Largada no meio da espera, não gasta a vez de ninguém.
+    async fn esperar(&self) {
+        loop {
+            let falta = {
+                let mut ultima = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let falta = ultima.map_or(std::time::Duration::ZERO, |u| INTERVALO_BUSCA.saturating_sub(u.elapsed()));
+                if falta.is_zero() {
+                    *ultima = Some(std::time::Instant::now());
+                    return;
+                }
+                falta
+            };
+            tokio::time::sleep(falta).await;
+        }
+    }
+}
+
+/// A loja não respondeu (rede fora, limite): não é "não achei", e não se guarda.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SemResposta;
+
 /* OS JOGOS QUE A LISTA NÃO TEM. A lista espelhada está incompleta (DiRT Rally, Blood
  * Bowl 3, Ravenlok, Trash Sailors): quem sobrou sem casar pergunta à busca pública da
  * loja, uma vez na vida. Só vale resposta com o MESMO nome: capa de outro jogo é pior
@@ -1835,6 +1867,7 @@ async fn procurar_na_loja(
             shared.publish(move |s| s.status = format!("procurando capas na loja {feitos} de {total}"));
         }
         let termo = crate::steam::candidatos(&titulo).pop().unwrap_or_else(|| titulo.clone());
+        NA_LOJA.esperar().await;
         let resposta = client
             .get("https://store.steampowered.com/api/storesearch/")
             .query(&[("l", "english"), ("cc", "US"), ("term", termo.as_str())])
@@ -1860,7 +1893,6 @@ async fn procurar_na_loja(
         if achados == 25 {
             break;
         }
-        tokio::time::sleep(INTERVALO_BUSCA).await;
     }
     buscas.gravar();
     shared.publish(|s| s.status.clear());
@@ -1889,6 +1921,48 @@ impl BuscasAGravar {
         if std::mem::take(&mut self.novas) > 0 { gravar_buscas(&self.raiz, &self.buscas); }
         self.desde = std::time::Instant::now();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn so_se_espera_entre_uma_pergunta_e_outra() {
+    let vez = Vez(std::sync::Mutex::new(None));
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let t = std::time::Instant::now();
+        vez.esperar().await;
+        assert!(t.elapsed().as_millis() < 200, "a primeira não espera");
+        // A que desistiu no meio não conta como pergunta.
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(300), vez.esperar()).await.is_err());
+        vez.esperar().await;
+        let segunda = t.elapsed();
+        assert!(segunda >= INTERVALO_BUSCA && segunda.as_millis() < 2400, "{segunda:?}");
+        // Duas ao mesmo tempo: uma de cada vez.
+        tokio::join!(vez.esperar(), vez.esperar());
+        assert!(t.elapsed() >= INTERVALO_BUSCA * 3);
+    });
+}
+
+/// Vai à loja de verdade, duas perguntas: o tempo que a pessoa espera com a ficha aberta.
+#[cfg(test)]
+#[test]
+#[ignore = "medição: pergunta à loja da Steam"]
+fn medir_a_busca_da_ficha() {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        for nome in ["Trash Sailors", "Ravenlok", "Blood Bowl 3", "DiRT Rally", "Hades"] {
+            let t = std::time::Instant::now();
+            tokio::time::sleep(INTERVALO_BUSCA).await;
+            let a = buscar_na_loja(nome).await;
+            let antes = t.elapsed();
+            // A pessoa chega à ficha com a loja parada há mais do que o intervalo.
+            tokio::time::sleep(INTERVALO_BUSCA).await;
+            let t = std::time::Instant::now();
+            NA_LOJA.esperar().await;
+            let b = buscar_na_loja(nome).await;
+            println!("MEDIDA antes {:.0} ms, agora {:.0} ms, {}", antes.as_secs_f64() * 1e3, t.elapsed().as_secs_f64() * 1e3, a == b);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -1937,33 +2011,33 @@ impl Drop for BuscasAGravar {
 ///    continua a do LaunchBox. Errar para o lado de não casar é o combinado.
 ///
 /// "Attack on Titan - Episode 2" não passa por nenhuma das duas para "Attack on Titan".
-pub(crate) async fn steam_pelo_apelido(titulo: &str, lb: &crate::launchbox_fichas::Indice, raiz: &std::path::Path) -> Option<(u32, String)> {
-    let lb_id = lb.achar(titulo, Some("Windows"))?;
+pub(crate) async fn steam_pelo_apelido(titulo: &str, lb: &crate::launchbox_fichas::Indice, raiz: &std::path::Path) -> Result<Option<(u32, String)>, SemResposta> {
+    let Some(lb_id) = lb.achar(titulo, Some("Windows")) else { return Ok(None) };
     let raiz = raiz.to_path_buf();
-    let ficha = tokio::task::spawn_blocking(move || crate::launchbox_fichas::ficha(&raiz, lb_id)).await.ok().flatten()?;
+    let Some(ficha) = tokio::task::spawn_blocking(move || crate::launchbox_fichas::ficha(&raiz, lb_id)).await.ok().flatten() else { return Ok(None) };
     if ficha.plataforma != "Windows" {
-        return None;
+        return Ok(None);
     }
     let ano = ficha.lancamento.get(..4).filter(|a| a.len() == 4 && a.bytes().all(|b| b.is_ascii_digit())).map(str::to_string);
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
         .user_agent(concat!("Vitrine/", env!("CARGO_PKG_VERSION")))
         .build()
-        .ok()?;
+        .map_err(|_| SemResposta)?;
     let termo = crate::steam::candidatos(titulo).pop().unwrap_or_else(|| titulo.to_string());
     let resposta = client
         .get("https://store.steampowered.com/api/storesearch/")
         .query(&[("l", "english"), ("cc", "US"), ("term", termo.as_str())])
         .send()
         .await
-        .ok()?;
+        .map_err(|_| SemResposta)?;
     if !resposta.status().is_success() {
-        return None;
+        return Err(SemResposta);
     }
-    let corpo = resposta.bytes().await.ok()?;
+    let corpo = resposta.bytes().await.map_err(|_| SemResposta)?;
     for (id, nome, apelido) in crate::steam::com_apelido_na_busca(&corpo, titulo) {
         if lb.e_o_mesmo(&apelido, lb_id) {
-            return Some((id, nome));
+            return Ok(Some((id, nome)));
         }
         let Some(ano) = ano.as_deref() else { continue };
         let detalhes = client
@@ -1971,34 +2045,34 @@ pub(crate) async fn steam_pelo_apelido(titulo: &str, lb: &crate::launchbox_ficha
             .query(&[("appids", id.to_string().as_str()), ("filters", "basic,release_date")])
             .send()
             .await
-            .ok()?;
-        let v: serde_json::Value = detalhes.json().await.ok()?;
+            .map_err(|_| SemResposta)?;
+        let v: serde_json::Value = detalhes.json().await.map_err(|_| SemResposta)?;
         let d = &v[id.to_string()]["data"];
         if d["type"].as_str() == Some("game") && d["release_date"]["date"].as_str().is_some_and(|data| data.contains(ano)) {
-            return Some((id, nome));
+            return Ok(Some((id, nome)));
         }
     }
-    None
+    Ok(None)
 }
 
 /// Uma busca só na loja da Steam, pelo nome de um jogo.
-pub(crate) async fn buscar_na_loja(titulo: &str) -> Option<(u32, String)> {
+pub(crate) async fn buscar_na_loja(titulo: &str) -> Result<Option<(u32, String)>, SemResposta> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
         .user_agent(concat!("Vitrine/", env!("CARGO_PKG_VERSION")))
         .build()
-        .ok()?;
+        .map_err(|_| SemResposta)?;
     let termo = crate::steam::candidatos(titulo).pop().unwrap_or_else(|| titulo.to_string());
     let resposta = client
         .get("https://store.steampowered.com/api/storesearch/")
         .query(&[("l", "english"), ("cc", "US"), ("term", termo.as_str())])
         .send()
         .await
-        .ok()?;
+        .map_err(|_| SemResposta)?;
     if !resposta.status().is_success() {
-        return None;
+        return Err(SemResposta);
     }
-    crate::steam::achado_na_busca(&resposta.bytes().await.ok()?, titulo)
+    Ok(crate::steam::achado_na_busca(&resposta.bytes().await.map_err(|_| SemResposta)?, titulo))
 }
 
 /// As capas, e depois a busca dos que ficaram sem casar, até não achar mais nada.
@@ -3948,7 +4022,7 @@ mod testes_nome_xbox {
         assert!(std::env::var_os("VITRINE_REDE").is_some());
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         for nome in ["Saints Row The Third Remastered", "Cuphead", "Forza Horizon 5", "Hollow Knight"] {
-            let steam = rt.block_on(super::buscar_na_loja(nome));
+            let steam = rt.block_on(super::buscar_na_loja(nome)).expect("a loja não respondeu");
             let xbox = rt.block_on(crate::xbox::resolve_title(nome));
             eprintln!("{nome}: steam {steam:?} xbox {xbox:?}");
             assert!(steam.is_some(), "{nome} sem appid");
@@ -4013,7 +4087,7 @@ mod apelido_ao_vivo {
             ("Attack on Titan", None),
             ("Attack on Titan: Wings of Freedom", None),
         ] {
-            let achado = rt.block_on(super::steam_pelo_apelido(titulo, &lb, &raiz));
+            let achado = rt.block_on(super::steam_pelo_apelido(titulo, &lb, &raiz)).expect("a loja não respondeu");
             println!("{titulo} -> {achado:?}");
             assert_eq!(achado.map(|(id, _)| id), esperado, "{titulo}");
             std::thread::sleep(std::time::Duration::from_millis(1600));
