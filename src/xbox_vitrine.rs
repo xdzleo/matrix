@@ -438,9 +438,9 @@ pub fn por_captura(ui: &mut UiState, onde: &str) -> Option<u32> {
     let l = &mut ui.xbox.loja;
     match v(0) {
         0 => { l.linha = v(1); if v(1) == 0 { l.bloco = v(2); } else { l.colunas[(v(1) - 1).min(PRATELEIRAS.len() - 1)] = v(2); } arrumar(l); }
-        1 => { abrir_lista(ui, Ordem::TODAS[v(1).min(5)]); ui.selected = v(2); }
+        1 => { abrir_lista(ui, Ordem::TODAS[v(1).min(Ordem::TODAS.len() - 1)]); ui.selected = v(2); }
         2 => (l.zona, l.lateral) = (Zona::Lateral, v(1).min(LATERAL.len() - 1)),
-        3 => (l.zona, l.lateral, l.menu) = (Zona::Menu, 2, v(1).min(5)),
+        3 => (l.zona, l.lateral, l.menu) = (Zona::Menu, 2, v(1).min(Ordem::TODAS.len() - 1)),
         _ => return l.blocos.get(v(3)).or(l.destaques.first()).copied(),
     }
     None
