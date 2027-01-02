@@ -344,6 +344,7 @@ mod matrix;
 mod catalogo_guardado;
 mod fichas_conferidas;
 mod fichas_prontas;
+mod da_conta;
 mod catalogo_pronto;
 mod medida_ajustes;
 mod bancada;
@@ -4447,6 +4448,8 @@ unsafe fn run() -> windows::core::Result<()> {
     // (alvo, a pasta existe): o que a ficha aberta já olhou no disco.
     let mut pasta_vista: Option<(String, bool)> = None;
     let mut loja_produtos: Vec<xbox_loja::Produto> = Vec::new();
+    // Quantos jogos das contas as opções da ficha aberta já levam em conta.
+    let mut opcoes_de = (0, 0);
     let mut loja_atualizacoes: std::collections::HashMap<String, (String, String)> = Default::default();
     let mut loja_sem_conta: std::collections::HashMap<String, bool> = Default::default();
     let sem_conta_exemplo = std::env::args().skip_while(|a| a != "--sem-conta-exemplo").nth(1).map(|e| e == "sim");
@@ -10666,7 +10669,25 @@ unsafe fn run() -> windows::core::Result<()> {
                         }
                     }
                     layout::DetailAction::ConfirmDownload => {
-                        if let Some(option) = ui.detail_options.get(ui.detail_option).cloned() {
+                        let option = ui.detail_options.get(ui.detail_option).cloned();
+                        if let Some(alvo) = option.as_ref().map(|o| o.uri.as_str()).filter(|u| da_conta::loja(u).is_some()) {
+                            // O mesmo pedido do botão Baixar na aba da loja.
+                            match (0..lib.len()).find(|&i| lib.source[i] != library::Source::Catalogue && lib.target(i) == alvo && lib.baixando[i] == library::SEM_DOWNLOAD) {
+                                Some(i) => {
+                                    if let Some(appid) = alvo.strip_prefix(steam_loja::PREFIXO).and_then(|a| a.parse().ok()) {
+                                        steam.send(steam_loja::Comando::Baixar(appid));
+                                        ui.status = format!("{}: pedindo à Steam", lib.title(i));
+                                    } else if let Some(id) = alvo.strip_prefix(xbox_loja::PREFIXO) {
+                                        let familia = loja_produtos.iter().find(|p| p.id == id).map(|p| p.familia.clone()).unwrap_or_default();
+                                        loja.send(xbox_loja::Comando::Baixar { id: id.into(), familia, pedido: xbox_loja::Pedido::Instalar });
+                                        ui.status = format!("{}: pedindo à Loja do Windows", lib.title(i));
+                                    }
+                                    lib.baixando[i] = 0;
+                                    ui.motion.press();
+                                }
+                                None => ui.status = "esse jogo já está baixando ou instalado: veja em Downloads".into(),
+                            }
+                        } else if let Some(option) = option {
                             let pelo_debrid = layout::sheet_via_debrid(&ui);
                             downloads.send(download::Command::EnfileirarPor {
                                 titulo: lib.title(game).to_string(),
@@ -12820,9 +12841,11 @@ unsafe fn run() -> windows::core::Result<()> {
                 .map(|&i| i as usize)
                 .filter(|&g| g < lib.len() && lib.source[g] == library::Source::Catalogue);
             match catalogue_game {
-                Some(g) if ui.detail_options_key != lib.target(g) => {
+                // As contas chegam depois da abertura: a lista é refeita com elas, e a opção em foco continua nela.
+                Some(g) if opcoes_de != (steam_jogos.len(), loja_produtos.len()) || ui.detail_options_key != lib.target(g) => {
+                    let em_foco = (ui.detail_options_key == lib.target(g)).then(|| ui.detail_options.get(ui.detail_option).map(|o| o.uri.clone())).flatten();
+                    opcoes_de = (steam_jogos.len(), loja_produtos.len());
                     ui.detail_options_key = lib.target(g).to_string();
-                    ui.detail_option = 0;
                     // Catálogo não tem o que sincronizar: o botão (e a posição
                     // dele na navegação) some junto, como em `DetailAction::visible`.
                     ui.steam_unlocked.clear();ui.steam_unlocked_ids.clear();ui.sync_plano=None;
@@ -12841,6 +12864,13 @@ unsafe fn run() -> windows::core::Result<()> {
                                 .collect()
                         })
                         .unwrap_or_default();
+                    // O que já é da pessoa vem primeiro.
+                    if let Some(e) = catalogo_pronto.posicao(lib.target(g)).map(|n| &catalogo[n as usize]).filter(|e| e.de_pc()) {
+                        let instalavel = |alvo: &str| (0..lib.len()).any(|i| lib.source[i] != library::Source::Catalogue && lib.target(i) == alvo && lib.baixando[i] == library::SEM_DOWNLOAD);
+                        let da_conta = da_conta::opcoes(e.appid, lib.title(g), &steam_jogos, &loja_produtos, instalavel);
+                        ui.detail_options.splice(0..0, da_conta);
+                    }
+                    ui.detail_option = em_foco.and_then(|u| ui.detail_options.iter().position(|o| o.uri == u)).unwrap_or(0);
                 }
                 Some(_) => {}
                 None if !ui.detail_options_key.is_empty() => {
