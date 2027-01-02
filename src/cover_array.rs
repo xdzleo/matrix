@@ -132,7 +132,9 @@ fn ler_capa(raiz: &Path, nome: &str, item_bytes: usize, mut buffer: Vec<u8>) -> 
     use std::io::Read;
     if let Ok(mut arquivo) = std::fs::File::open(raiz.join(format!("{nome}.bc7"))) {
         if arquivo.metadata().ok()?.len() != item_bytes as u64 {
-            return None;
+            buffer.clear();
+            arquivo.read_to_end(&mut buffer).ok()?;
+            return covers::do_tamanho_de_antes(&buffer, item_bytes);
         }
         buffer.resize(item_bytes, 0);
         arquivo.read_exact(&mut buffer).ok()?;

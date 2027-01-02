@@ -42,16 +42,49 @@ pub const COVER_BYTES: usize = (COVER_WIDTH * COVER_HEIGHT) as usize;
 
 /// O tamanho do ícone de conquista.
 ///
-/// POR QUE 128 E NÃO O TAMANHO DA CAPA: o ícone aparece num quadrado de trinta
-/// e seis pontos na lista. Guardá-lo em 512 seria reservar vinte e quatro vezes
-/// a memória de vídeo para desenhar a mesma coisa — a placa jogaria fora quase
-/// tudo na filtragem. 128 dá margem de sobra para telas grandes e ainda cabe em
-/// dezesseis kilobytes por ícone.
+/// 256, E NÃO 128: na TV 4K a foto da conquista ocupa uns duzentos pixels, e a de 128 aparecia
+/// borrada. Não o tamanho da capa: seria seis vezes a memória de vídeo para desenhar a mesma
+/// coisa. São sessenta e quatro kilobytes por ícone.
 ///
-/// QUADRADO porque a arte de conquista do Xbox é quadrada, e esticá-la para a
-/// proporção da capa deformaria todas elas.
-pub const ICON_SIDE: u32 = 128;
+/// QUADRADO, DO MEIO DA FOTO: a arte de conquista do Xbox vem em 1920 por 1080, e espremida
+/// inteira no quadrado saía achatada (ver `prepare_sized`).
+pub const ICON_SIDE: u32 = 256;
 pub const ICON_BYTES: usize = (ICON_SIDE * ICON_SIDE) as usize;
+/// O lado dos ícones guardados antes disto. Eles continuam valendo para desenhar, aumentados, até
+/// a arte boa chegar: nem toda tem de onde vir de novo (a foto de uma conversa antiga).
+const LADO_DE_ANTES: u32 = 128;
+const BYTES_DE_ANTES: usize = (LADO_DE_ANTES * LADO_DE_ANTES) as usize;
+
+/// Um ícone do tamanho de antes, no de agora. `None`: não é um deles.
+pub(crate) fn do_tamanho_de_antes(blocos: &[u8], item_bytes: usize) -> Option<Vec<u8>> {
+    if item_bytes != ICON_BYTES || blocos.len() != BYTES_DE_ANTES { return None; }
+    let (de, para) = (LADO_DE_ANTES as usize, ICON_SIDE as usize);
+    let px = crate::bc7::decode(blocos, de, de);
+    let mut out = vec![0u8; para * para * 4];
+    for y in 0..para {
+        for x in 0..para {
+            // O meio de cada ponto novo cai a um quarto ou três quartos do caminho entre dois antigos.
+            let eixo = |v: usize| { let p = (v as f32 + 0.5) * 0.5 - 0.5; let a = p.floor().max(0.0); (a as usize, (a as usize + 1).min(de - 1), (p - a).clamp(0.0, 1.0)) };
+            let ((x0, x1, fx), (y0, y1, fy)) = (eixo(x), eixo(y));
+            for c in 0..4 {
+                let v = |x: usize, y: usize| px[(y * de + x) * 4 + c] as f32;
+                let (a, b) = (v(x0, y0) * (1.0 - fx) + v(x1, y0) * fx, v(x0, y1) * (1.0 - fx) + v(x1, y1) * fx);
+                out[(y * para + x) * 4 + c] = (a * (1.0 - fy) + b * fy).round() as u8;
+            }
+        }
+    }
+    Some(crate::bc7::encode(&out, para, para))
+}
+
+/// Os ícones refeitos no disco desde a última vez: o que está na placa é trocado pelo novo.
+static REFEITOS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+pub fn icones_refeitos() -> Vec<String> { std::mem::take(&mut *REFEITOS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)) }
+
+/// A foto da conquista já reduzida pelo servidor do Xbox: trinta KB, e não os três MB da original.
+/// O tamanho é um dos que ele aceita; outro qualquer volta com erro.
+fn reduzida(url: &str) -> Option<String> {
+    (url.starts_with("https://images-eds-ssl.xboxlive.com/image?url=") && !url.contains('&')).then(|| format!("{url}&w=480&h=270&format=jpg"))
+}
 
 /// Prepara o COM para esta thread.
 ///
@@ -216,6 +249,7 @@ pub fn prepare_sized(bytes: &[u8], width: u32, height: u32) -> windows::core::Re
         let rgba = decode_cover(bytes)?;
         return Ok(crate::bc7::encode(&rgba, width as usize, height as usize));
     }
+    if (width, height) == (ICON_SIDE, ICON_SIDE) { return prepare_square(bytes, ICON_SIDE); }
     let rgba = decode_to_rgba(bytes, width, height)?;
     Ok(crate::bc7::encode(&rgba, width as usize, height as usize))
 }
@@ -506,6 +540,14 @@ where
                 if let Some(imagem) = crate::conquistas_emu::do_disco(&url) {
                     return imagem.map(|b| (url, Some(b)));
                 }
+                if let Some(menor) = reduzida(&url).filter(|_| (width, height) == (ICON_SIDE, ICON_SIDE)) {
+                    // Recusada, vale a original.
+                    if let Ok(r) = client.get(&menor).send().await {
+                        if r.status().is_success() {
+                            if let Ok(b) = r.bytes().await { return Some((url, Some(b.to_vec()))); }
+                        }
+                    }
+                }
                 let response = client.get(&url).send().await.ok()?;
                 if response.status() == reqwest::StatusCode::NOT_FOUND {
                     return Some((url, None));
@@ -537,7 +579,10 @@ where
         let encoded = tokio::task::spawn_blocking(move || {
             let cache = Cache::sized(root, (width * height) as usize);
             prepare_many(&sources, width, height, |key, blocks| {
-                let _ = cache.put(key, blocks);
+                let refeito = cache.item_bytes == ICON_BYTES && cache.path_for(key).is_file();
+                if cache.put(key, blocks).is_ok() && refeito {
+                    REFEITOS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(Cache::file_name(key));
+                }
             })
         })
         .await
@@ -645,7 +690,7 @@ pub fn read_any(path: &Path, item_bytes: usize) -> Option<Vec<u8>> {
             .decompress(&bytes, &mut out)
             .then_some(out);
     }
-    (bytes.len() == item_bytes).then_some(bytes)
+    if bytes.len() == item_bytes { Some(bytes) } else { do_tamanho_de_antes(&bytes, item_bytes) }
 }
 
 /// Reescreve uma capa crua como comprimida, devolvendo o tamanho novo.
@@ -815,8 +860,8 @@ impl Cache {
         }
         let blocks = std::fs::read(self.path_for(key)).ok()?;
         // Tamanho errado é cache de outra versão ou escrita interrompida;
-        // descartar é mais barato que desenhar lixo.
-        (blocks.len() == self.item_bytes).then_some(blocks)
+        // descartar é mais barato que desenhar lixo. O ícone menor de antes ainda serve.
+        if blocks.len() == self.item_bytes { Some(blocks) } else { do_tamanho_de_antes(&blocks, self.item_bytes) }
     }
 
     /// Grava primeiro num nome temporário e só então renomeia.
@@ -1132,6 +1177,30 @@ mod tests {
         // A segunda passada não pede nada.
         assert_eq!(baixar_capas(&lista, &dir), 0);
         assert_eq!(pedidos.lock().unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// O ícone de 128 de antes: aparece aumentado, conta como faltando, e dá lugar ao novo.
+    #[test]
+    fn o_icone_pequeno_de_antes_vale_ate_o_bom_chegar() {
+        init_com();
+        let dir = std::env::temp_dir().join(format!("vitrine-icone-de-antes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = Cache::sized(dir.clone(), ICON_BYTES);
+        let px: Vec<u8> = (0..128 * 128).flat_map(|i| [if i % 128 < 64 { 20 } else { 230 }, (i / 128) as u8, 90, 255]).collect();
+        std::fs::write(cache.path_for("foto"), crate::bc7::encode(&px, 128, 128)).unwrap();
+        assert!(!cache.has("foto"));
+        let t = std::time::Instant::now();
+        let maior = crate::bc7::decode(&cache.get("foto").unwrap(), 256, 256);
+        println!("MEDIDA aumentar um ícone: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+        for (x, y) in [(10, 10), (100, 200), (200, 40), (250, 250)] {
+            for c in 0..3 { assert!(maior[(y * 256 + x) * 4 + c].abs_diff(px[(y / 2 * 128 + x / 2) * 4 + c]) < 12, "{x},{y},{c}"); }
+        }
+        assert!(read_any(&cache.path_for("foto"), ICON_BYTES).is_some());
+        // Capa de tamanho errado continua sendo lixo, e arquivo cortado também.
+        assert!(do_tamanho_de_antes(&[0; 128 * 128], COVER_BYTES).is_none() && do_tamanho_de_antes(&[0; 9000], ICON_BYTES).is_none());
+        assert_eq!(reduzida("https://images-eds-ssl.xboxlive.com/image?url=abc").unwrap(), "https://images-eds-ssl.xboxlive.com/image?url=abc&w=480&h=270&format=jpg");
+        assert!(["https://images-eds-ssl.xboxlive.com/image?url=abc&format=png", "https://images-eds.xboxlive.com/image?url=abc", "https://x/y.png"].iter().all(|u| reduzida(u).is_none()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
