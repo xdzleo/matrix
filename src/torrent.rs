@@ -302,7 +302,8 @@ async fn pelo_hospedeiro(
         }
         if ultimo_byte.elapsed() > SEM_BYTES {
             hospede.parar().await;
-            return Err(Error::SemPares);
+            // Sem internet ninguém manda nada mesmo: não é falta de gente, e volta quando a rede voltar.
+            return Err(if tem_internet().await { Error::SemPares } else { Error::Network });
         }
         let linha = match tokio::time::timeout(Duration::from_millis(250), recebe.recv()).await {
             Err(_) => continue,
@@ -391,7 +392,9 @@ pub async fn transfer(
     } else {
         // Guardado na primeira vez: depois da pausa vale o mesmo torrent, ainda que o link mude.
         let arquivo = root.join(".vitrine-source.torrent");
-        if !arquivo.is_file() {
+        // O que a falta de luz deixou zerado não é um torrent.
+        let guardado = std::fs::File::open(&arquivo).and_then(|mut f| { let mut b = [0u8]; std::io::Read::read_exact(&mut f, &mut b).map(|_| b[0] == b'd') });
+        if !guardado.unwrap_or(false) {
             buscar_torrent(&uri, &arquivo).await?;
         }
         // Sem o `\\?\` do Windows, que a ponte não precisa entender.
@@ -422,8 +425,17 @@ async fn buscar_torrent(uri: &str, destino: &Path) -> Result<(), Error> {
     if bytes.first() != Some(&b'd') {
         return Err(Error::Invalid);
     }
-    let espera = destino.with_extension("novo");
-    std::fs::write(&espera, bytes).and_then(|_| std::fs::rename(&espera, destino)).map_err(|_| Error::Disk)
+    crate::update_store::atomic(destino, &bytes).map_err(|_| Error::Disk)
+}
+
+/// Algum dos servidores de nomes públicos aceita uma conexão?
+async fn tem_internet() -> bool {
+    for endereco in ["1.1.1.1:443", "8.8.8.8:443", "9.9.9.9:443"] {
+        if matches!(tokio::time::timeout(Duration::from_secs(4), tokio::net::TcpStream::connect(endereco)).await, Ok(Ok(_))) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Onde ficam os contatos da rede de pares entre um download e outro.

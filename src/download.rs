@@ -1651,6 +1651,12 @@ fn enfileirar(mundo: &mut Mundo, titulo: &str, uri: &str, pelo_debrid: Option<bo
         .unwrap_or(false);
     let destino = mundo.pasta_destino();
     let _ = agora;
+    // Pronta, mas a pessoa apagou a pasta: é outro download. Sem isto o Baixar não fazia nada.
+    let id = queue::identidade(uri).0;
+    if mundo.fila.get(id).is_some_and(|j| j.state == State::Pronta && !j.pasta.exists()) {
+        mundo.fila.remover(id);
+        apagar_tarefa(mundo, id);
+    }
     /* A escolha só vale para quem ainda não começou, ou parou: uma tarefa que já anda
      * (o mesmo endereço pedido de novo) segue pelo degrau em que está. */
     let recomeca = mundo.fila.get(queue::identidade(uri).0).is_none_or(queue::Job::parada);
@@ -3757,6 +3763,10 @@ fn instalacao_terminou(mundo: &mut Mundo, n: u64, resultado: crate::instalador::
 
     // O repack sai inteiro, com as travas: na dúvida, fica.
     let frase_limpeza = match baixado.as_deref() {
+        Some(baixado) if marcador_no_jogo && crate::instalador::outro_por_instalar(baixado, &setup) => "repack mantido: há outro instalador na pasta que ainda não rodou".to_string(),
+        /* SEM TAREFA, A PASTA É UM PALPITE: a filha da pasta de downloads, com o setup mais fundo nela. Em
+         * `Repacks\\Jogo\\setup.exe` ela é a `Repacks` inteira, com os outros. */
+        Some(baixado) if marcador_no_jogo && tarefa.is_none() && setup.parent() != Some(baixado) => "repack mantido: ele está numa pasta com outras coisas".to_string(),
         Some(baixado) if marcador_no_jogo => match crate::instalador::recusa_apagar(baixado, &raiz, Some(&pasta)) {
             None => {
                 if std::fs::remove_dir_all(baixado).is_ok() {

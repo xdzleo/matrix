@@ -3121,6 +3121,29 @@ pub fn recusa_apagar(baixado: &Path, raiz: &Path, instalado: Option<&Path>) -> O
     None
 }
 
+/// Há na pasta baixada outro instalador que ainda não rodou (a expansão, a correção)? O GOG entrega tudo
+/// lado a lado, e só o principal é instalado: apagar a pasta levava o resto sem uso.
+pub fn outro_por_instalar(baixado: &Path, setup: &Path) -> bool {
+    let mut pastas = vec![baixado.to_path_buf()];
+    for nivel in 0..3 {
+        let mut dentro = Vec::new();
+        for p in pastas.iter().filter_map(|p| std::fs::read_dir(p).ok()).flat_map(|e| e.flatten().map(|e| e.path())) {
+            let nome = p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+            if p.is_dir() {
+                if !nome.contains("redist") && nome != "directx" { dentro.push(p); }
+                continue;
+            }
+            let extensao = nome.rsplit('.').next().unwrap_or("");
+            let instala = matches!(extensao, "msi" | "iso") || extensao == "exe" && (nome_de_instalador(&nome) || nome.starts_with("patch"));
+            if instala && p != setup && !e_redistribuivel(&nome) && std::fs::metadata(&p).is_ok_and(|m| m.len() >= 1 << 20) {
+                return true;
+            }
+        }
+        if nivel < 2 { pastas = dentro; }
+    }
+    false
+}
+
 /// O instalador principal entre vários: o que traz mais bytes, contando os `nome-1.bin` dele. O
 /// GOG entrega o jogo, as expansões e as correções lado a lado, todos chamados `setup_...`.
 pub fn principal(mut instaladores: Vec<PathBuf>) -> Option<PathBuf> {
@@ -3339,6 +3362,23 @@ mod tests {
         std::fs::write(destino.join("som/a.pak"), b"123").unwrap();
         assert_eq!(fechar_de_outro(&indices, &soltos, &destino), Ok(()));
         assert_eq!(std::fs::read(destino.join("cfg/idioma.ini")).unwrap(), b"pt", "os soltos do setup entram");
+        let _ = std::fs::remove_dir_all(&pasta);
+    }
+
+    #[test]
+    fn a_expansao_ao_lado_segura_a_pasta() {
+        let pasta = pasta_de_teste("expansao-ao-lado");
+        let grande = vec![0u8; 1 << 20];
+        let setup = pasta.join("setup_jogo.exe");
+        std::fs::create_dir_all(pasta.join("_Redist")).unwrap();
+        for n in ["setup_jogo.exe", "setup_jogo-1.bin", "QuickSFV.exe", "_Redist/vc_redist.x64.exe", "_Redist/setup_dx.exe"] { std::fs::write(pasta.join(n), &grande).unwrap(); }
+        std::fs::write(pasta.join("setup_pequeno.exe"), b"MZ").unwrap();
+        assert!(!outro_por_instalar(&pasta, &setup), "só o repack");
+        for n in ["setup_jogo_dlc.exe", "patch_jogo_1.1.exe", "extra.iso"] {
+            std::fs::write(pasta.join(n), &grande).unwrap();
+            assert!(outro_por_instalar(&pasta, &setup), "{n}");
+            std::fs::remove_file(pasta.join(n)).unwrap();
+        }
         let _ = std::fs::remove_dir_all(&pasta);
     }
 

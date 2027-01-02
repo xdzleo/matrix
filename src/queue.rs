@@ -804,12 +804,13 @@ impl Queue {
             Why::Rede if job.degrau_atual() == Some(Degrau::Debrid) => TENTATIVAS_SEM_REDE,
             _ => ESPERAS_S.len() as u8,
         };
-        if n >= teto {
+        // `u8::MAX` é "sem teto": depois de um dia sem rede o contador chegava nele e o caminho caía.
+        if teto != u8::MAX && n >= teto {
             // Teto de tentativas gasto: o caminho seguinte, não mais insistência.
             self.cair_de_degrau(id, why, agora);
             return None;
         }
-        job.tentativas += 1;
+        job.tentativas = job.tentativas.saturating_add(1);
         // O tráfego do dia não volta em cinco segundos: insistir logo só gasta pedido.
         let vez = if why == Why::DebridLimite { ESPERAS_S.len() - 1 } else { n as usize };
         let ate = agora + ESPERAS_S[vez.min(ESPERAS_S.len() - 1)];
@@ -830,6 +831,13 @@ impl Queue {
         // prazo devolvido seria o de alguém que já devia ter saído da espera.
         let mut acordar: Vec<u64> = Vec::new();
         let mut travar: Vec<u64> = Vec::new();
+        /* O PC DORMIU COM ELA PREPARANDO: o laço acorda no prazo, e quem passou dele por minutos não teve a
+         * chance de perguntar ao Real-Debrid. Ganha um prazo novo, em vez de acordar travada. */
+        for job in &mut self.jobs {
+            if let State::Preparando { desde, .. } = &mut job.state {
+                if agora.saturating_sub(*desde) >= PARADO_RD_S + 120 { *desde = agora; }
+            }
+        }
         let mut sem_rede: Vec<u64> = Vec::new();
 
         for job in &self.jobs {
@@ -1353,7 +1361,7 @@ pub fn on_boot(jobs: &mut [Job]) {
             job.degraus.insert(index,Degrau::Torrent);
             if job.degrau>index {job.degrau+=1;}
         }
-        if matches!(job.state, State::Transferindo | State::Preparando { .. }) {
+        if matches!(job.state, State::Transferindo | State::Preparando { .. } | State::Travada { .. }) {
             job.state = State::Fila;
         }
         // Espera com prazo do mundo velho não faz sentido no mundo novo: o

@@ -318,7 +318,7 @@ impl Catalogue {
         }
         list.push_str(url);
         list.push('\n');
-        std::fs::write(self.list_path(), list)?;
+        crate::update_store::atomic(&self.list_path(), list.as_bytes()).map_err(std::io::Error::other)?;
         Ok(true)
     }
 
@@ -343,7 +343,7 @@ impl Catalogue {
         if !text.is_empty() {
             text.push('\n');
         }
-        std::fs::write(self.list_path(), text)?;
+        crate::update_store::atomic(&self.list_path(), text.as_bytes()).map_err(std::io::Error::other)?;
         let _ = std::fs::remove_file(self.cache_path(url));
         novidade::esquecer(&self.root, url);
         let mut states = self.states();
