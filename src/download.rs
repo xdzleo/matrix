@@ -3577,10 +3577,26 @@ fn retomar_instalacoes(mundo: &mut Mundo) {
         if mundo.instalacoes.iter().any(|i| i.fim.is_none() && i.setup == setup) {
             continue;
         }
+        /* O JOGO JÁ ESTAVA PRONTO, e o Matrix fechou antes de registrá-lo (baixando um runtime, por
+         * exemplo). Sem as partes e sem o log, parecia uma instalação que não terminou. */
+        if !destino.as_os_str().is_empty() && crate::etapa_final::conferido(&destino) {
+            let tarefa = mundo.fila.jobs().iter().find(|j| j.pasta == pasta).map(|j| j.id);
+            let progresso = Arc::new(crate::instalador::Progresso::default());
+            let n = registrar_instalacao(mundo, &valor("titulo"), &setup, tarefa, &valor("uri"), &destino, progresso.clone());
+            let eu = mundo.eu.clone();
+            let _ = std::thread::Builder::new().name("vitrine-instalador".into()).spawn(move || {
+                let mut resultado = crate::instalador::Resultado { ok: true, codigo: Some(0), pasta: Some(destino), ..Default::default() };
+                crate::instalador::depois_de_instalar(&mut resultado, &setup, &progresso);
+                let _ = eu.send(Command::InstalacaoFim { n, resultado });
+            });
+            continue;
+        }
         /* O CAMINHO DIRETO (DODI, FitGirl) NÃO DEIXA LOG: quem desempacota é a
          * Vitrine. As partes que já saíram estão inteiras no destino; continua
          * das que restam. */
-        if crate::instalador::e_direto(&setup) && crate::instalador::direto_disponivel() {
+        // Com log, quem estava instalando um repack de outro tipo era o instalador dele: segue a conta de baixo.
+        let pelo_setup = Path::new(&valor("log")).exists() && crate::instalador::e_de_outro_repack(&setup);
+        if !pelo_setup && crate::instalador::e_direto(&setup) && crate::instalador::direto_disponivel() {
             let _ = std::fs::remove_file(pasta.join(BILHETE));
             let continuar = (!destino.as_os_str().is_empty() && destino.is_dir()).then(|| destino.clone());
             instalar_em(mundo, valor("titulo"), setup, continuar);
@@ -3692,6 +3708,9 @@ fn instalacao_terminou(mundo: &mut Mundo, n: u64, resultado: crate::instalador::
     let tarefa = mundo.instalacoes[idx].tarefa;
     let baixado = tarefa.and_then(|id| mundo.fila.get(id)).map(|j| j.pasta.clone()).or(repack);
     let pasta = resultado.pasta.clone();
+    if let Some(p) = &pasta {
+        let _ = std::fs::remove_file(p.join(crate::etapa_final::CONFERIDO));
+    }
     let do_atalho = resultado.exe.clone().filter(|e| e.is_file());
 
     /* SEM ACHAR O JOGO, NADA MUDA E NADA SAI. Apagar o repack de um jogo que
@@ -5891,6 +5910,40 @@ mod testes_download_e_instalacao {
         assert_eq!(rotulo, "INSTALADO", "{motivo}");
         let marcador = std::fs::read_to_string(destino.join("vitrine.jogo")).unwrap_or_default();
         assert!(marcador.contains("estado=jogavel") && marcador.contains("Jogo.exe"), "{marcador}");
+        drop(servico);
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    /// O Matrix fechou com o jogo conferido e as partes já fora, antes de registrá-lo (baixando um
+    /// runtime): a abertura seguinte o põe na biblioteca, em vez de dizer "baixe de novo".
+    #[test]
+    fn jogo_conferido_antes_de_fechar_entra_na_biblioteca() {
+        let raiz = temp("conferido-antes");
+        let jogos = raiz.join("Jogos");
+        let (repack, destino) = (jogos.join("Jogo [x]"), jogos.join("Jogo"));
+        std::fs::create_dir_all(&repack).unwrap();
+        std::fs::create_dir_all(&destino).unwrap();
+        let setup = repack.join("setup.exe");
+        std::fs::write(&setup, b"o que sobrou do repack").unwrap();
+        std::fs::write(destino.join("Jogo.exe"), [b"MZ".as_slice(), &[7u8; 1024 * 1024]].concat()).unwrap();
+        std::fs::write(destino.join(crate::etapa_final::CONFERIDO), b"").unwrap();
+        std::fs::write(repack.join("vitrine.jogo"), format!("titulo=Jogo\nuri=\nalvo={}\nestado=instalar\n{TENTOU}\n", setup.display())).unwrap();
+        std::fs::write(repack.join(BILHETE), format!("titulo=Jogo\nuri=\nsetup={}\ndestino={}\nlog=\npartes=2\n", setup.display(), destino.display())).unwrap();
+        let servico = Service::start(raiz.clone());
+        servico.send(Command::Carregar);
+        servico.send(Command::Olhando(true));
+        let (mut visto, mut fim) = (0u64, None);
+        let comeco = std::time::Instant::now();
+        while comeco.elapsed().as_secs() < 60 && fim.is_none() {
+            if let Some(r) = servico.poll(&mut visto) {
+                fim = r.linhas.iter().find(|l| l.titulo == "Jogo" && l.rotulo != "INSTALANDO").map(|l| (l.rotulo.clone(), l.motivo.clone()));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let (rotulo, motivo) = fim.expect("a instalação nunca terminou na tela");
+        assert_eq!(rotulo, "INSTALADO", "{motivo}");
+        assert!(std::fs::read_to_string(destino.join("vitrine.jogo")).unwrap_or_default().contains("estado=jogavel"));
+        assert!(!destino.join(crate::etapa_final::CONFERIDO).exists(), "a marca sai quando o jogo entra");
         drop(servico);
         let _ = std::fs::remove_dir_all(&raiz);
     }

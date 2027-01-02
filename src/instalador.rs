@@ -497,13 +497,182 @@ pub fn e_fitgirl(setup: &Path) -> bool {
     !arquivos_fitgirl(setup).is_empty()
 }
 
-/// DODI ou FitGirl: os dois vão pelo caminho direto.
+/* ------------------------------------------------------------------ */
+/* Os outros repacks de FreeArc                                       */
+/* ------------------------------------------------------------------ */
+
+/* MUITOS REPACKS SÃO A MESMA RECEITA COM OUTROS NOMES: um setup de Inno que traz o `unarc.dll` e, ao
+ * lado, arquivos FreeArc (`data1.arc`, `game-01.bin`, `setup-1.pak`...). Vale o CONTEÚDO, nunca o nome
+ * de quem fez.
+ *
+ * COMO NINGUÉM DISSE O QUE É OPCIONAL, só entra o que não deixa dúvida: uma série numerada sem
+ * buracos (ou um arquivo só), todos os índices abertos, um executável de jogo entre o que vai sair e
+ * nada grande ao lado que não se saiba ler. Qualquer outra coisa é do instalador do repack, como
+ * antes. E aqui nada do repack é gasto antes de o jogo estar inteiro e conferido: se algo não bater, o
+ * instalador dele ainda tem tudo. */
+
+/// Extensões que pedem mais uma etapa depois de desempacotar: correções e fluxos pela metade.
+const PEDE_ETAPA: &[&str] = &["fgpack", "x5", "hdiff", "xdelta", "xdelta3", "vcdiff", "bsdiff", "srep", "pcf"];
+/// O que costuma vir ao lado e não é parte do jogo.
+const AO_LADO: &[&str] = &["txt", "nfo", "url", "md5", "sfv", "jpg", "jpeg", "png", "ico", "pdf", "mp3", "mp4", "html", "torrent"];
+
+/// Um roteiro que o instalador rodaria no fim. Muito jogo traz o seu `.bat` (o Teeworlds abre a pasta de
+/// configuração com um): só conta o que está na pasta de trabalho do repack ou diz que termina a instalação.
+fn roteiro_do_repack(caminho: &str) -> bool {
+    let n = caminho.to_lowercase();
+    let Some(tronco) = n.strip_suffix(".bat").or_else(|| n.strip_suffix(".cmd")) else { return false };
+    let (pasta, nome) = tronco.rsplit_once('/').unwrap_or(("", tronco));
+    matches!(pasta, "work" | "tmp" | "temp") || ["patch", "unpack", "extract", "decode", "decomp", "rebuild", "restore", "setup", "install", "convert"].iter().any(|p| nome.contains(p))
+}
+
+/// São uma série só (`data1`, `data2`...), com o mesmo começo e a mesma extensão, desde 0 ou 1 e sem
+/// buracos? Um arquivo sozinho serve, se o nome não diz que é opcional.
+fn serie_inteira(nomes: &[String]) -> bool {
+    let partir = |n: &String| {
+        let n = n.to_lowercase();
+        let (tronco, extensao) = n.rsplit_once('.').map(|(t, e)| (t.to_string(), e.to_string())).unwrap_or((n, String::new()));
+        let comeco = tronco.trim_end_matches(|c: char| c.is_ascii_digit()).to_string();
+        let numero = tronco[comeco.len()..].parse::<u32>().ok();
+        (comeco, extensao, numero)
+    };
+    let partes: Vec<_> = nomes.iter().map(partir).collect();
+    let Some((comeco, extensao, _)) = partes.first() else { return false };
+    if ["option", "bonus", "select", "lang", "ost", "sound", "extra", "credit", "video"].iter().any(|p| comeco.contains(p)) {
+        return false;
+    }
+    if partes.len() == 1 {
+        // `data2` sozinho é o resto de uma série.
+        return partes[0].2.is_none_or(|n| n <= 1);
+    }
+    let mut numeros: Vec<u32> = partes.iter().filter(|p| &p.0 == comeco && &p.1 == extensao).filter_map(|p| p.2).collect();
+    numeros.sort_unstable();
+    numeros.len() == partes.len() && numeros[0] <= 1 && numeros.windows(2).all(|d| d[1] == d[0] + 1)
+}
+
+fn arquivos_de_outros(setup: &Path) -> Vec<PathBuf> {
+    outros_com_certeza(setup).unwrap_or_default()
+}
+
+fn outros_com_certeza(setup: &Path) -> Option<Vec<PathBuf>> {
+    const GRANDE: u64 = 1 << 20;
+    let extensao = |p: &Path| p.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+    let nome = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    // Algo grande ao lado que não se sabe o que é? O instalador do repack sabe.
+    let estranho = |p: &Path| {
+        std::fs::metadata(p).map_or(0, |m| m.len()) >= GRANDE && !AO_LADO.contains(&extensao(p).as_str()) && !e_redistribuivel(&nome(p))
+    };
+    let mut partes = Vec::new();
+    for p in std::fs::read_dir(setup.parent()?).ok()?.flatten().map(|e| e.path()) {
+        if p == setup {
+            continue;
+        }
+        if p.is_dir() {
+            if !nome(&p).to_lowercase().contains("redist") && std::fs::read_dir(&p).ok()?.flatten().any(|e| e.path().is_dir() || estranho(&e.path()) || e_freearc(&e.path())) {
+                return None;
+            }
+        } else if e_freearc(&p) {
+            partes.push(p);
+        } else if estranho(&p) {
+            return None;
+        }
+    }
+    if !serie_inteira(&partes.iter().map(|p| nome(p)).collect::<Vec<_>>()) || familia(setup) != Familia::Inno {
+        return None;
+    }
+    partes.sort_by_cached_key(|p| chave_natural(&nome(p)));
+    let indices = partes.iter().map(|p| crate::freearc::ler(p)).collect::<Option<Vec<_>>>()?;
+    let mut vistos = std::collections::HashSet::new();
+    let mut tem_jogo = false;
+    for (n, _) in indices.iter().flat_map(|i| &i.arquivos) {
+        let caminho = Path::new(n);
+        // Sai da pasta do jogo, sai duas vezes, ou ainda falta uma etapa nele.
+        let fora = n.contains(':') || caminho.has_root() || caminho.components().any(|c| !matches!(c, std::path::Component::Normal(_)));
+        if fora || !vistos.insert(n.to_lowercase()) || PEDE_ETAPA.contains(&extensao(caminho).as_str()) || roteiro_do_repack(n) {
+            return None;
+        }
+        tem_jogo |= extensao(caminho) == "exe" && !nao_e_o_jogo(&nome(caminho));
+    }
+    tem_jogo.then_some(partes)
+}
+
+/// Repack de FreeArc que não é da DODI nem da FitGirl, reconhecido pelo conteúdo.
+pub fn e_de_outro_repack(setup: &Path) -> bool {
+    !e_dodi(setup) && !e_fitgirl(setup) && !arquivos_de_outros(setup).is_empty()
+}
+
+/// Os arquivos soltos que o próprio setup põe no jogo (`app`). `Err` se ele também mexe fora da pasta do
+/// jogo ou traz um arquivo que as partes trazem: só ele sabe qual vale.
+fn soltos_do_setup(innoextract: &Path, setup: &Path, pasta: &Path, indices: &[Option<crate::freearc::Indice>]) -> Result<PathBuf, String> {
+    use std::os::windows::process::CommandExt;
+    let chamar = |args: &[&str]| {
+        std::process::Command::new(innoextract)
+            .args(args)
+            .arg(pasta)
+            .arg(setup)
+            .creation_flags(0x0800_0000)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|s| s.status.success())
+    };
+    let lista = chamar(&["--list", "-d"]).ok_or("a lista do setup deste repack não abriu")?;
+    if instala_fora(&String::from_utf8_lossy(&lista.stdout)) {
+        return Err("o setup deste repack também instala fora da pasta do jogo".into());
+    }
+    // Nas ferramentas (`tmp`) o mesmo nome se repete, e vale a última; no jogo, não se adivinha.
+    chamar(&["-e", "-q", "-s", "--collisions", "error", "-I", "app", "-d"]).ok_or("o setup deste repack tem mais de um jeito de instalar")?;
+    let app = pasta.join("app");
+    let das_partes: std::collections::HashSet<String> = indices.iter().flatten().flat_map(|i| &i.arquivos).map(|(n, _)| n.to_lowercase()).collect();
+    if arquivos_em(&app).iter().any(|a| das_partes.contains(&a.to_string_lossy().replace('\\', "/").to_lowercase())) {
+        return Err("o setup deste repack troca arquivos que as partes trazem".into());
+    }
+    Ok(app)
+}
+
+/// Na lista do innoextract (` - "app\\jogo.exe" (1 MiB)`), algo vai para outro lugar que não o jogo (`app`)
+/// nem a pasta temporária do setup (`tmp`)?
+fn instala_fora(lista: &str) -> bool {
+    lista.lines()
+        .filter_map(|l| l.trim_start().strip_prefix("- \"")?.split('"').next())
+        .any(|c| !matches!(c.split(['\\', '/']).next().unwrap_or("").to_ascii_lowercase().as_str(), "app" | "tmp"))
+}
+
+/// Todo arquivo debaixo desta pasta, com o caminho a partir dela.
+fn arquivos_em(raiz: &Path) -> Vec<PathBuf> {
+    let (mut achados, mut pilha) = (Vec::new(), vec![raiz.to_path_buf()]);
+    while let Some(p) = pilha.pop() {
+        for e in std::fs::read_dir(p).into_iter().flatten().flatten().map(|e| e.path()) {
+            if e.is_dir() { pilha.push(e); } else if let Ok(r) = e.strip_prefix(raiz) { achados.push(r.to_path_buf()); }
+        }
+    }
+    achados
+}
+
+/// O jogo inteiro: o que os índices prometeram está no disco, no tamanho certo, e há o que abrir.
+/// Depois entram os soltos do setup.
+fn fechar_de_outro(indices: &[Option<crate::freearc::Indice>], soltos: &Path, destino: &Path) -> Result<(), String> {
+    for (n, tamanho) in indices.iter().flatten().flat_map(|i| &i.arquivos) {
+        if std::fs::metadata(destino.join(n)).map(|m| m.len()).ok() != Some(*tamanho) {
+            return Err(format!("o repack não deixou {n} como devia"));
+        }
+    }
+    for a in arquivos_em(soltos) {
+        let para = destino.join(&a);
+        if let Some(pasta) = para.parent() { std::fs::create_dir_all(pasta).map_err(|e| e.to_string())?; }
+        std::fs::copy(soltos.join(&a), para).map_err(|e| e.to_string())?;
+    }
+    executavel(destino).map(|_| ()).ok_or_else(|| "as partes do repack não trazem o jogo".into())
+}
+
+/// DODI, FitGirl ou outro repack de FreeArc: vão pelo caminho direto.
 pub fn e_direto(setup: &Path) -> bool {
-    e_dodi(setup) || e_fitgirl(setup)
+    e_dodi(setup) || e_fitgirl(setup) || e_de_outro_repack(setup)
 }
 
 fn arquivos_diretos(setup: &Path) -> Vec<PathBuf> {
-    if e_dodi(setup) { arquivos_dodi(setup) } else { arquivos_fitgirl(setup) }
+    let conhecidos = if e_dodi(setup) { arquivos_dodi(setup) } else { arquivos_fitgirl(setup) };
+    if conhecidos.is_empty() { arquivos_de_outros(setup) } else { conhecidos }
 }
 
 /// O que veio no download mas o caminho direto não instala.
@@ -657,7 +826,7 @@ fn etapa_no_indice(indice: &crate::freearc::Indice, fitgirl: bool) -> Option<&st
 /// O primeiro arquivo do repack que só o setup dele sabe terminar; `None` se não há (ou se o
 /// índice não abriu: aí vale a conferência do fim, como sempre).
 fn pede_o_setup(setup: &Path, destino: &Path) -> Option<String> {
-    let fitgirl = !e_dodi(setup);
+    let fitgirl = e_fitgirl(setup);
     let indices: Vec<_> = arquivos_diretos(setup).iter().map(|a| crate::freearc::ler(a)).collect();
     let sobra = indices.iter().flatten().find_map(|i| etapa_no_indice(i, fitgirl).map(str::to_string));
     sobra.filter(|_| de_outro(destino) || etapa_daqui(&indices, fitgirl, livre_para(destino).unwrap_or(0)).is_none())
@@ -807,7 +976,7 @@ fn ordem_das_partes(indices: &[Option<crate::freearc::Indice>], tamanhos: &[u64]
 }
 const POR_FAZER: &str = "este repack tem uma última etapa que só o instalador dele faz";
 
-/// Instala um repack da DODI ou da FitGirl sem o setup dele.
+/// Instala um repack da DODI, da FitGirl ou de outro que use FreeArc, sem o setup dele.
 ///
 /// CADA `.doi` SAI ASSIM QUE TERMINA DE SER DESEMPACOTADO, e aqui isso é certeza,
 /// não dedução: é o próprio descompactador que diz que passou para o próximo.
@@ -833,7 +1002,7 @@ pub fn instalar_direto(setup: &Path, destino: &Path, apagar_partes: bool, progre
                 progresso.liberados.fetch_add(bytes, Ordering::Relaxed);
             }
         }
-        let _ = std::fs::remove_file(destino.join(crate::etapa_final::CONFERIDO));
+        // A marca fica: quem a tira é quem registra o jogo (`download::instalacao_terminou`).
         progresso.fase.store(1, Ordering::Release);
         return Resultado { ok: true, codigo: Some(0), pasta: Some(destino.to_path_buf()), ..Default::default() };
     }
@@ -858,7 +1027,8 @@ pub fn instalar_direto(setup: &Path, destino: &Path, apagar_partes: bool, progre
     let de_antes = desempacotador_de_antes(&std::env::temp_dir(), &arquivos);
     // Desempacotado, mas parado no meio da última etapa: não é um jogo pronto.
     let por_terminar = crate::etapa_final::por_terminar(destino);
-    let ja_terminou = !por_terminar && de_antes.iter().any(|(_, fim)| *fim) && executavel(destino).is_some();
+    // Nos outros repacks falta conferir e pôr os soltos do setup: o fim do desempacotador não basta.
+    let ja_terminou = !por_terminar && !e_de_outro_repack(setup) && de_antes.iter().any(|(_, fim)| *fim) && executavel(destino).is_some();
     for (pasta, _) in &de_antes {
         let _ = std::fs::remove_dir_all(pasta);
     }
@@ -899,7 +1069,22 @@ pub fn instalar_direto(setup: &Path, destino: &Path, apagar_partes: bool, progre
         let _ = std::fs::create_dir_all(destino);
         let indices: Vec<_> = arquivos.iter().map(|a| crate::freearc::ler(a)).collect();
         let (livre, memoria) = (livre_para(destino).unwrap_or(0), memoria_para(destino));
-        let fitgirl = !e_dodi(setup);
+        let fitgirl = e_fitgirl(setup);
+        let soltos = if fitgirl || e_dodi(setup) { None } else {
+            if traz_etapa_final(&trabalho.join("tmp")) { return Err(POR_FAZER.into()); }
+            let soltos = soltos_do_setup(&innoextract, setup, &trabalho.join("setup"), &indices)?;
+            if era_de_outro {
+                return Err("a pasta do jogo já tinha outras coisas".into());
+            }
+            // O repack fica inteiro até o fim: sem lugar para os dois, o instalador dele, que gasta as partes.
+            let aberto: u64 = indices.iter().flatten().map(|i| i.aberto()).sum();
+            if livre < aberto.saturating_add(APERTADO) {
+                return Err("não há disco para o jogo com o repack inteiro ao lado".into());
+            }
+            // Parado no meio, recomeça do zero: enquanto a marca estiver ali, isto não é um jogo.
+            std::fs::write(destino.join(crate::etapa_final::MARCA), b"").map_err(|e| e.to_string())?;
+            Some(soltos)
+        };
         let mut obra = None;
         if indices.iter().flatten().any(|i| etapa_no_indice(i, fitgirl).is_some()) {
             let plano = etapa_daqui(&indices, fitgirl, livre).filter(|_| !era_de_outro).ok_or(POR_FAZER)?;
@@ -922,7 +1107,7 @@ pub fn instalar_direto(setup: &Path, destino: &Path, apagar_partes: bool, progre
             obra = Some((nova.ok_or(POR_FAZER)?, roteiro));
         }
         // Com a etapa final à vista, o repack fica inteiro até o fim (ver `traz_etapa_final`).
-        let ate_o_fim = apagar_partes && (obra.is_some() || traz_etapa_final(&trabalho.join("tmp")));
+        let ate_o_fim = apagar_partes && (obra.is_some() || soltos.is_some() || traz_etapa_final(&trabalho.join("tmp")));
         let apagar_partes = apagar_partes && !ate_o_fim;
         /* OS OPCIONAIS SAEM QUANDO O CAMINHO DIRETO SE COMPROMETE, na primeira parte
          * liberada, e não antes de o descompactador mostrar que abre o repack: se ele não
@@ -1138,9 +1323,16 @@ pub fn instalar_direto(setup: &Path, destino: &Path, apagar_partes: bool, progre
         if etapa_por_fazer(destino).is_some() {
             return Err(POR_FAZER.into());
         }
+        if let Some(soltos) = &soltos {
+            fechar_de_outro(&indices, soltos, destino)?;
+        }
         let conferido = destino.join(crate::etapa_final::CONFERIDO);
+        /* DITO ANTES DE A ÚLTIMA PARTE SAIR, e só tirado quando o jogo entra na biblioteca: entre um e outro
+         * ainda há runtimes a baixar, e fechar o Matrix ali dava o jogo pronto por não instalado. */
         if crate::etapa_final::por_terminar(destino) {
             std::fs::rename(destino.join(crate::etapa_final::MARCA), &conferido).map_err(|e| e.to_string())?;
+        } else {
+            let _ = std::fs::write(&conferido, b"");
         }
         pronto.set(true);
         for i in 0..arquivos.len() {
@@ -1148,7 +1340,6 @@ pub fn instalar_direto(setup: &Path, destino: &Path, apagar_partes: bool, progre
                 apagar(i, &liberado);
             }
         }
-        let _ = std::fs::remove_file(conferido);
         Ok(())
     })();
     apagar_pasta(&trabalho);
@@ -2079,6 +2270,9 @@ fn instalar_aqui(setup: &Path, destino: &Path, log: &Path, apagar_partes: bool, 
     progresso.fase.store(if ok { 1 } else { 2 }, Ordering::Release);
     // O log fica quando deu errado: é o único rastro de onde o instalador parou.
     if ok {
+        if pasta.as_deref() == Some(destino) {
+            let _ = std::fs::write(destino.join(crate::etapa_final::CONFERIDO), b"");
+        }
         let _ = std::fs::remove_file(&log);
         let _ = std::fs::remove_file(log.with_extension("inf"));
     }
@@ -3074,6 +3268,77 @@ mod tests {
         // Uma parte que não é FreeArc: o caminho direto não sabe, vale o setup.
         std::fs::write(pasta.join("fg-03.bin"), b"Rar!").unwrap();
         assert!(!e_fitgirl(&setup));
+        let _ = std::fs::remove_dir_all(&pasta);
+    }
+
+    #[test]
+    fn so_a_serie_inteira_dispensa_o_instalador() {
+        let s = |v: &[&str]| serie_inteira(&v.iter().map(|n| n.to_string()).collect::<Vec<_>>());
+        assert!(s(&["data1.arc", "data2.arc"]) && s(&["Game-02.bin", "Game-01.bin", "Game-03.bin"]) && s(&["jogo.arc"]) && s(&["p0.bin", "p1.bin"]));
+        assert!(!s(&["data1.arc", "data3.arc"]), "falta uma parte");
+        assert!(!s(&["data2.arc", "data3.arc"]) && !s(&["data2.arc"]), "falta a primeira");
+        assert!(!s(&["data1.arc", "data2.bin"]) && !s(&["data1.arc", "russian.arc"]) && !s(&["bonus1.arc"]) && !s(&[]));
+    }
+
+    #[test]
+    fn outro_repack_de_freearc_e_reconhecido_pelo_conteudo() {
+        use crate::freearc::testes::guardado;
+        let pasta = pasta_de_teste("outro-repack");
+        let setup = pasta.join("setup.exe");
+        let jogo: &[(&str, &[u8])] = &[("jogo.exe", b"MZ"), ("dados.pak", b"dados")];
+        let som: &[(&str, &[u8])] = &[("som.pak", b"som")];
+        std::fs::write(&setup, pe_de_teste(b".text\0\0\0", b"Inno Setup Setup Data (5.5.1)", b"")).unwrap();
+        std::fs::write(pasta.join("data1.arc"), guardado("", jogo)).unwrap();
+        std::fs::write(pasta.join("data2.arc"), guardado("som", som)).unwrap();
+        std::fs::write(pasta.join("leia.txt"), b"oi").unwrap();
+        assert_eq!(familia(&setup), Familia::Inno);
+        let nomes = || arquivos_diretos(&setup).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
+        assert_eq!(nomes(), ["data1.arc", "data2.arc"]);
+        assert!(e_de_outro_repack(&setup) && e_direto(&setup) && !e_dodi(&setup) && !e_fitgirl(&setup));
+        // Cada dúvida devolve o repack ao instalador dele.
+        let com = |nome: &str, dado: &[u8]| {
+            std::fs::write(pasta.join(nome), dado).unwrap();
+            let direto = e_direto(&setup);
+            std::fs::remove_file(pasta.join(nome)).unwrap();
+            direto
+        };
+        assert!(!com("russian.arc", &guardado("", &[("ru.pak", b"ru")])), "um idioma à parte: quem escolhe é o instalador");
+        assert!(!com("setup-1.bin", &vec![7u8; 2 << 20]), "uma parte grande que não se sabe ler");
+        assert!(!com("data3.arc", &guardado("", &[("jogo.exe.xdelta", b"c")])), "falta aplicar a correção");
+        assert!(!com("data3.arc", &guardado("work", &[("fim.bat", b"x")])) && !com("data3.arc", &guardado("", &[("Unpack audio.bat", b"x")])), "o roteiro que o instalador roda");
+        assert!(com("data3.arc", &guardado("", &[("config_directory.bat", b"x")])), "o do próprio jogo não atrapalha");
+        assert!(!com("data3.arc", &guardado("", &[("JOGO.exe", b"MZ")])), "duas partes com o mesmo arquivo");
+        assert!(!com("data3.arc", &guardado("..", &[("fora.dll", b"MZ")])), "escreveria fora da pasta do jogo");
+        assert!(!com("data3.arc", b"ArC\x01estragado"), "o índice não abre");
+        assert!(e_direto(&setup));
+        std::fs::write(&setup, pe_de_teste(b".text\0\0\0", b"outro instalador", b"")).unwrap();
+        assert!(!e_direto(&setup), "não é Inno");
+        let _ = std::fs::remove_dir_all(&pasta);
+    }
+
+    #[test]
+    fn a_lista_do_setup_diz_se_ele_sai_da_pasta_do_jogo() {
+        assert!(!instala_fora("Listing \"Jogo\"\n - \"tmp\\unarc.dll\" [temp] (300 KiB)\n - \"app\\cfg\\a.ini\" (1 KiB)\nDone."));
+        assert!(instala_fora(" - \"tmp\\unarc.dll\" [temp] (300 KiB)\n - \"userdocs\\Jogo\\save.dat\" (1 KiB)"));
+        assert!(!instala_fora(""));
+    }
+
+    #[test]
+    fn o_jogo_de_outro_repack_so_vale_conferido() {
+        let pasta = pasta_de_teste("outro-conferido");
+        let (soltos, destino) = (pasta.join("app"), pasta.join("jogo"));
+        std::fs::create_dir_all(soltos.join("cfg")).unwrap();
+        std::fs::create_dir_all(destino.join("som")).unwrap();
+        std::fs::write(soltos.join("cfg/idioma.ini"), b"pt").unwrap();
+        std::fs::write(destino.join("jogo.exe"), vec![0u8; 300]).unwrap();
+        let indices = [Some(crate::freearc::Indice { arquivos: vec![("jogo.exe".into(), 300), ("som/a.pak".into(), 3)], ..Default::default() })];
+        assert!(fechar_de_outro(&indices, &soltos, &destino).is_err(), "falta um arquivo");
+        std::fs::write(destino.join("som/a.pak"), b"12").unwrap();
+        assert!(fechar_de_outro(&indices, &soltos, &destino).is_err(), "saiu pela metade");
+        assert!(!destino.join("cfg").exists());
+        std::fs::write(destino.join("som/a.pak"), b"123").unwrap();
+        assert_eq!(fechar_de_outro(&indices, &soltos, &destino), Ok(()));
+        assert_eq!(std::fs::read(destino.join("cfg/idioma.ini")).unwrap(), b"pt", "os soltos do setup entram");
         let _ = std::fs::remove_dir_all(&pasta);
     }
 
